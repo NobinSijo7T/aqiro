@@ -1,0 +1,20 @@
+[package]
+name = "aqiro-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+eframe.workspace = true
+egui.workspace = true
+aqiro-core.workspace = true
+aqiro-indexer.workspace = true
+aqiro-platform.workspace = true
+aqiro-providers.workspace = true
+aqiro-search.workspace = true
+global-hotkey.workspace = true
+raw-window-handle.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tray-icon.workspace = true

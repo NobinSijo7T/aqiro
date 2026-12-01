@@ -1,0 +1,154 @@
+use aqiro_core::{
+    ActionKind, AppConfig, CategoryFilter, FilePreviewInfo, IconHint, LayoutDensity, ResultAction,
+    ResultCategory, SearchResult,
+};
+use aqiro_indexer::IndexStats;
+use aqiro_ui::fonts::install_editorial_fonts;
+use aqiro_ui::theme::ThemePalette;
+use aqiro_ui::views::launcher::{LauncherViewState, render_launcher_view};
+use aqiro_ui::views::settings::{SettingsTab, SettingsViewState, render_settings_view};
+use egui::RawInput;
+use std::path::PathBuf;
+
+#[test]
+fn renders_launcher_and_settings_frames_cleanly() {
+    let ctx = egui::Context::default();
+    install_editorial_fonts(&ctx);
+    let mut cfg = AppConfig::default();
+    let palette = ThemePalette::from_config(&cfg, &ctx);
+
+    let sample_results = vec![SearchResult {
+        provider_id: "files".to_string(),
+        result_id: "/tmp/annual_report_2026.pdf".to_string(),
+        title: "annual_report_2026.pdf".to_string(),
+        description: "/tmp — 1.2 MB".to_string(),
+        icon: IconHint::File {
+            extension: Some("pdf".to_string()),
+        },
+        category: ResultCategory::Document,
+        relevance_score: 180.0,
+        usage_score: 20.0,
+        uri_or_payload: "/tmp/annual_report_2026.pdf".to_string(),
+        title_match_indices: vec![0, 1, 7, 8, 9],
+        actions: vec![ResultAction {
+            id: "open".to_string(),
+            label: "Open File".to_string(),
+            shortcut_hint: Some("Enter".to_string()),
+            requires_confirmation: false,
+            is_destructive: false,
+            kind: ActionKind::OpenPath {
+                path: PathBuf::from("/tmp/annual_report_2026.pdf"),
+            },
+        }],
+        preview: Some(FilePreviewInfo {
+            path: PathBuf::from("/tmp/annual_report_2026.pdf"),
+            size_bytes: 1_250_000,
+            modified_epoch_secs: 1_796_000_000,
+            extension: Some("pdf".to_string()),
+            is_dir: false,
+        }),
+    }];
+
+    let mut query = "report".to_string();
+    let mut selected = 0_usize;
+    let mut show_actions = false;
+    let mut request_focus = true;
+    let mut preview_path = None;
+    let mut preview_text = None;
+
+    let mut output = ctx.run_ui(RawInput::default(), |ui| {
+        let mut state = LauncherViewState {
+            query: &mut query,
+            active_tab: CategoryFilter::All,
+            results: &sample_results,
+            selected_index: &mut selected,
+            show_actions_drawer: &mut show_actions,
+            show_preview_pane: true,
+            show_category_tabs: true,
+            density: LayoutDensity::Expanded,
+            row_height: 46.0,
+            icon_size: 26.0,
+            last_elapsed_ms: 1.4,
+            is_indexing: false,
+            is_watching: true,
+            indexed_files_count: 1000,
+            discovered_apps_count: 35,
+            hotkey_badge: "Portal: Alt+Space",
+            status_banner: None,
+            request_focus_input: &mut request_focus,
+            preview_cache_path: &mut preview_path,
+            preview_cache_text: &mut preview_text,
+        };
+        let cmds = render_launcher_view(ui, &palette, &mut state);
+        assert!(cmds.is_empty());
+    });
+    assert!(!output.shapes.is_empty());
+    output.textures_delta.clear();
+
+    let stats = IndexStats {
+        total_entries: 1000,
+        tantivy_docs: 1000,
+        is_indexing: false,
+        is_watching: true,
+        incremental_updates: 4,
+        last_indexed_epoch: None,
+        indexed_roots: vec![],
+    };
+    let mut new_dir = String::new();
+    let mut new_excl = String::new();
+    for mut tab in [
+        SettingsTab::Appearance,
+        SettingsTab::Layout,
+        SettingsTab::Search,
+        SettingsTab::Behavior,
+    ] {
+        let mut settings_out = ctx.run_ui(RawInput::default(), |ui| {
+            let mut s = SettingsViewState {
+                config: &mut cfg,
+                tab: &mut tab,
+                new_dir_input: &mut new_dir,
+                new_excl_input: &mut new_excl,
+                index_stats: &stats,
+                apps_count: 35,
+                hotkey_status: "Active",
+            };
+            let cmds = render_settings_view(ui, &palette, &mut s);
+            assert!(cmds.is_empty());
+        });
+        assert!(!settings_out.shapes.is_empty());
+        settings_out.textures_delta.clear();
+    }
+
+    // Verify Dark Editorial mode also renders cleanly
+    cfg.appearance.theme = aqiro_core::ThemeMode::Dark;
+    let dark_palette = ThemePalette::from_config(&cfg, &ctx);
+    assert!(dark_palette.is_dark);
+    let mut dark_out = ctx.run_ui(RawInput::default(), |ui| {
+        let mut state = LauncherViewState {
+            query: &mut query,
+            active_tab: CategoryFilter::All,
+            results: &sample_results,
+            selected_index: &mut selected,
+            show_actions_drawer: &mut show_actions,
+            show_preview_pane: true,
+            show_category_tabs: true,
+            density: LayoutDensity::Expanded,
+            row_height: 54.0,
+            icon_size: 24.0,
+            last_elapsed_ms: 1.4,
+            is_indexing: false,
+            is_watching: true,
+            indexed_files_count: 1000,
+            discovered_apps_count: 35,
+            hotkey_badge: "Portal: Alt+Space",
+            status_banner: None,
+            request_focus_input: &mut request_focus,
+            preview_cache_path: &mut preview_path,
+            preview_cache_text: &mut preview_text,
+        };
+        let cmds = render_launcher_view(ui, &dark_palette, &mut state);
+        assert!(cmds.is_empty());
+    });
+    assert!(!dark_out.shapes.is_empty());
+    dark_out.textures_delta.clear();
+}

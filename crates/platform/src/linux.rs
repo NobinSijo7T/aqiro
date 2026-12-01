@@ -1,0 +1,421 @@
+use crate::actions::ActionOutcome;
+use crate::app_discovery::DiscoveredApp;
+use crate::error::{PlatformError, Result};
+use crate::ipc::IpcCommand;
+use aqiro_core::ActionKind;
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::Sender;
+use walkdir::WalkDir;
+
+pub struct UnixIpcGuard {
+    socket_path: PathBuf,
+}
+
+impl Drop for UnixIpcGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+fn ipc_socket_path() -> PathBuf {
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        PathBuf::from(runtime_dir).join("aqiro.sock")
+    } else {
+        let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
+        PathBuf::from(format!("/tmp/aqiro-{user}.sock"))
+    }
+}
+
+pub fn start_ipc_listener(sender: Sender<IpcCommand>) -> Option<UnixIpcGuard> {
+    let socket_path = ipc_socket_path();
+    let _ = std::fs::remove_file(&socket_path);
+    let listener = match UnixListener::bind(&socket_path) {
+        Ok(l) => l,
+        Err(err) => {
+            tracing::warn!(?err, path = %socket_path.display(), "failed to bind IPC socket");
+            return None;
+        }
+    };
+
+    std::thread::Builder::new()
+        .name("aqiro-ipc".to_string())
+        .spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0_u8; 32];
+                if let Ok(n) = stream.read(&mut buf) {
+                    let msg = String::from_utf8_lossy(&buf[..n]);
+                    let cmd = match msg.trim() {
+                        "toggle" => Some(IpcCommand::Toggle),
+                        "show" => Some(IpcCommand::Show),
+                        "settings" => Some(IpcCommand::OpenSettings),
+                        _ => None,
+                    };
+                    if let Some(cmd) = cmd {
+                        let _ = sender.send(cmd);
+                    }
+                }
+            }
+        })
+        .ok()?;
+
+    Some(UnixIpcGuard { socket_path })
+}
+
+pub fn send_ipc_command(cmd: IpcCommand) -> bool {
+    let socket_path = ipc_socket_path();
+    let Ok(mut stream) = UnixStream::connect(&socket_path) else {
+        return false;
+    };
+    let payload = match cmd {
+        IpcCommand::Toggle => b"toggle".as_slice(),
+        IpcCommand::Show => b"show".as_slice(),
+        IpcCommand::OpenSettings => b"settings".as_slice(),
+    };
+    stream.write_all(payload).is_ok()
+}
+
+pub fn discover_applications() -> Vec<DiscoveredApp> {
+    let mut dirs = vec![
+        PathBuf::from("/usr/share/applications"),
+        PathBuf::from("/usr/local/share/applications"),
+        PathBuf::from("/var/lib/flatpak/exports/share/applications"),
+    ];
+
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        dirs.push(home.join(".local/share/applications"));
+        dirs.push(home.join(".local/share/flatpak/exports/share/applications"));
+    }
+
+    let mut seen_ids = HashSet::new();
+    let mut apps = Vec::new();
+
+    for dir in dirs {
+        if !dir.exists() {
+            continue;
+        }
+        for entry in WalkDir::new(&dir).max_depth(3).into_iter().flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            if let Some(app) = parse_desktop_file(path)
+                && seen_ids.insert(app.id.clone())
+            {
+                apps.push(app);
+            }
+        }
+    }
+
+    apps.sort_by_key(|a| a.name.to_lowercase());
+    apps
+}
+
+fn parse_desktop_file(path: &Path) -> Option<DiscoveredApp> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let mut in_desktop_entry = false;
+    let mut name: Option<String> = None;
+    let mut generic_name: Option<String> = None;
+    let mut exec_raw: Option<String> = None;
+    let mut icon: Option<String> = None;
+    let mut working_dir: Option<PathBuf> = None;
+    let mut no_display = false;
+    let mut hidden = false;
+    let mut entry_type: Option<String> = None;
+
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_desktop_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        match key {
+            "Type" => entry_type = Some(val.to_string()),
+            "Name" if name.is_none() => name = Some(val.to_string()),
+            "GenericName" if generic_name.is_none() => generic_name = Some(val.to_string()),
+            "Exec" => exec_raw = Some(val.to_string()),
+            "Icon" => icon = Some(val.to_string()),
+            "Path" if !val.is_empty() => working_dir = Some(PathBuf::from(val)),
+            "NoDisplay" => no_display = val.eq_ignore_ascii_case("true"),
+            "Hidden" => hidden = val.eq_ignore_ascii_case("true"),
+            _ => {}
+        }
+    }
+
+    if no_display || hidden || entry_type.as_deref() != Some("Application") {
+        return None;
+    }
+
+    let name = name?;
+    let exec_raw = exec_raw?;
+    let mut parts = split_exec_line(&exec_raw);
+    if parts.is_empty() {
+        return None;
+    }
+    let executable = PathBuf::from(parts.remove(0));
+    let id = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| name.clone());
+
+    Some(DiscoveredApp {
+        id,
+        name,
+        generic_name,
+        executable,
+        args: parts,
+        working_dir,
+        icon_hint: icon,
+        source_path: path.to_path_buf(),
+    })
+}
+
+fn split_exec_line(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut quote_char = '"';
+
+    for ch in raw.chars() {
+        if in_quotes {
+            if ch == quote_char {
+                in_quotes = false;
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            in_quotes = true;
+            quote_char = ch;
+        } else if ch.is_whitespace() {
+            if !current.is_empty() {
+                push_cleaned_arg(&mut out, std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        push_cleaned_arg(&mut out, current);
+    }
+    out
+}
+
+fn push_cleaned_arg(out: &mut Vec<String>, token: String) {
+    if matches!(
+        token.as_str(),
+        "%f" | "%F" | "%u" | "%U" | "%i" | "%c" | "%k" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m"
+    ) {
+        return;
+    }
+    out.push(token);
+}
+
+pub fn execute_action(kind: &ActionKind) -> Result<ActionOutcome> {
+    match kind {
+        ActionKind::LaunchApp {
+            executable,
+            args,
+            working_dir,
+            run_as_admin,
+        } => {
+            let mut cmd = if *run_as_admin {
+                let mut c = Command::new("pkexec");
+                c.arg(executable);
+                c
+            } else {
+                Command::new(executable)
+            };
+            cmd.args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Some(dir) = working_dir
+                && dir.exists()
+            {
+                cmd.current_dir(dir);
+            }
+            cmd.spawn()?;
+            Ok(ActionOutcome::Launched(executable.display().to_string()))
+        }
+        ActionKind::OpenPath { path } | ActionKind::OpenWith { path } => {
+            Command::new("xdg-open")
+                .arg(path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            Ok(ActionOutcome::Launched(path.display().to_string()))
+        }
+        ActionKind::RevealInFileManager { path } => {
+            let uri = format!("file://{}", path.display());
+            let dbus_ok = Command::new("dbus-send")
+                .args([
+                    "--session",
+                    "--dest=org.freedesktop.FileManager1",
+                    "--type=method_call",
+                    "/org/freedesktop/FileManager1",
+                    "org.freedesktop.FileManager1.ShowItems",
+                    &format!("array:string:{uri}"),
+                    "string:",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+
+            if !dbus_ok {
+                let target = if path.is_dir() {
+                    path.as_path()
+                } else {
+                    path.parent().unwrap_or(path.as_path())
+                };
+                Command::new("xdg-open")
+                    .arg(target)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?;
+            }
+            Ok(ActionOutcome::Launched(path.display().to_string()))
+        }
+        ActionKind::CopyText { text } => {
+            copy_text_linux(text);
+            Ok(ActionOutcome::CopiedToClipboard(text.clone()))
+        }
+        ActionKind::DeletePath { path } => {
+            let gio_ok = Command::new("gio")
+                .arg("trash")
+                .arg(path)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !gio_ok {
+                if path.is_dir() {
+                    std::fs::remove_dir_all(path)?;
+                } else {
+                    std::fs::remove_file(path)?;
+                }
+            }
+            Ok(ActionOutcome::Deleted(path.display().to_string()))
+        }
+        ActionKind::OpenUrl { url } => {
+            if !(url.starts_with("https://") || url.starts_with("http://")) {
+                return Err(PlatformError::ActionFailed(
+                    "only http/https URLs are supported".to_string(),
+                ));
+            }
+            Command::new("xdg-open")
+                .arg(url)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            Ok(ActionOutcome::Launched(url.clone()))
+        }
+    }
+}
+
+fn copy_text_linux(text: &str) {
+    for (bin, args) in [
+        ("wl-copy", &[][..]),
+        ("xclip", &["-selection", "clipboard"][..]),
+        ("xsel", &["--clipboard", "--input"][..]),
+    ] {
+        if let Ok(mut child) = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            return;
+        }
+    }
+}
+
+pub fn install_gnome_shortcut_binding(spec: &str) -> Result<String> {
+    let exe = std::env::current_exe()?;
+    let binding = to_gsettings_accel(spec);
+    let slot_path = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/aqiro/";
+    let schema = "org.gnome.settings-daemon.plugins.media-keys";
+
+    let existing_out = Command::new("gsettings")
+        .args(["get", schema, "custom-keybindings"])
+        .output()?;
+    if !existing_out.status.success() {
+        return Err(PlatformError::ActionFailed(
+            "gsettings unavailable (not running GNOME desktop)".to_string(),
+        ));
+    }
+
+    let existing = String::from_utf8_lossy(&existing_out.stdout)
+        .trim()
+        .to_string();
+    let updated_list = if existing == "@as []" || existing.is_empty() {
+        format!("['{slot_path}']")
+    } else if existing.contains(slot_path) {
+        existing
+    } else if let Some(prefix) = existing.strip_suffix(']') {
+        format!("{prefix}, '{slot_path}']")
+    } else {
+        format!("['{slot_path}']")
+    };
+
+    let slot_schema = format!("{schema}.custom-keybinding:{slot_path}");
+    let cmd_str = format!("{} --toggle", exe.display());
+
+    for args in [
+        vec!["set", schema, "custom-keybindings", &updated_list],
+        vec!["set", &slot_schema, "name", "AQIRO Launcher"],
+        vec!["set", &slot_schema, "command", &cmd_str],
+        vec!["set", &slot_schema, "binding", &binding],
+    ] {
+        let status = Command::new("gsettings").args(&args).status()?;
+        if !status.success() {
+            return Err(PlatformError::ActionFailed(format!(
+                "gsettings command failed: {:?}",
+                args
+            )));
+        }
+    }
+
+    Ok(format!(
+        "Installed GNOME shortcut '{binding}' -> `{cmd_str}`"
+    ))
+}
+
+fn to_gsettings_accel(spec: &str) -> String {
+    let mut mods = String::new();
+    let mut key = "space".to_string();
+    for raw in spec.split('+').map(str::trim).filter(|p| !p.is_empty()) {
+        match raw.to_ascii_lowercase().as_str() {
+            "alt" | "option" => mods.push_str("<Alt>"),
+            "ctrl" | "control" => mods.push_str("<Control>"),
+            "shift" => mods.push_str("<Shift>"),
+            "super" | "meta" | "win" | "cmd" => mods.push_str("<Super>"),
+            k => key = k.to_ascii_lowercase(),
+        }
+    }
+    format!("{mods}{key}")
+}

@@ -1,0 +1,19 @@
+[package]
+name = "aqiro"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+eframe.workspace = true
+egui.workspace = true
+aqiro-core.workspace = true
+aqiro-indexer.workspace = true
+aqiro-platform.workspace = true
+aqiro-providers.workspace = true
+aqiro-search.workspace = true
+aqiro-ui.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tray-icon.workspace = true

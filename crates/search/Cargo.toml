@@ -1,0 +1,14 @@
+[package]
+name = "aqiro-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aqiro-core.workspace = true
+aqiro-providers.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+aqiro-indexer.workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "aqiro-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aqiro-core.workspace = true
+global-hotkey.workspace = true
+raw-window-handle.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+walkdir.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio.workspace = true
+zbus.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
