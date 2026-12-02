@@ -1,4 +1,6 @@
 use crate::error::Result;
+#[cfg(windows)]
+use directories::BaseDirs;
 use directories::{ProjectDirs, UserDirs};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -180,6 +182,26 @@ impl Default for SearchConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct OnboardingConfig {
+    pub onboarding_completed: bool,
+    pub onboarding_version: u32,
+    pub last_completed_step: u8,
+    pub reduced_motion_override: Option<bool>,
+}
+
+impl Default for OnboardingConfig {
+    fn default() -> Self {
+        Self {
+            onboarding_completed: false,
+            onboarding_version: 1,
+            last_completed_step: 0,
+            reduced_motion_override: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 #[derive(Default)]
 pub struct AppConfig {
     pub profile_name: String,
@@ -188,27 +210,192 @@ pub struct AppConfig {
     pub hotkeys: HotkeyConfig,
     pub behavior: BehaviorConfig,
     pub search: SearchConfig,
+    pub onboarding: OnboardingConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppPaths {
+    pub root_dir: PathBuf,
+    pub config_dir: PathBuf,
+    pub database_dir: PathBuf,
+    pub index_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub logs_dir: PathBuf,
+}
+
+impl AppPaths {
+    pub fn resolve() -> Self {
+        #[cfg(windows)]
+        {
+            let root_dir = BaseDirs::new()
+                .map(|b| b.data_local_dir().join("AQIRO"))
+                .or_else(|| {
+                    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("AQIRO"))
+                })
+                .unwrap_or_else(|| std::env::temp_dir().join("AQIRO"));
+            Self::from_windows_root(root_dir)
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some(proj) = ProjectDirs::from("io", "aqiro", "AQIRO") {
+                let data_dir = proj.data_local_dir().to_path_buf();
+                Self {
+                    root_dir: data_dir.clone(),
+                    config_dir: proj.config_dir().to_path_buf(),
+                    database_dir: data_dir.clone(),
+                    index_dir: data_dir.join("tantivy_index"),
+                    cache_dir: proj.cache_dir().to_path_buf(),
+                    logs_dir: data_dir.join("logs"),
+                }
+            } else {
+                let root_dir = PathBuf::from(".aqiro");
+                Self {
+                    config_dir: root_dir.join("config"),
+                    database_dir: root_dir.join("database"),
+                    index_dir: root_dir.join("index"),
+                    cache_dir: root_dir.join("cache"),
+                    logs_dir: root_dir.join("logs"),
+                    root_dir,
+                }
+            }
+        }
+    }
+
+    pub fn from_windows_root(root_dir: PathBuf) -> Self {
+        Self {
+            config_dir: root_dir.join("config"),
+            database_dir: root_dir.join("database"),
+            index_dir: root_dir.join("index"),
+            cache_dir: root_dir.join("cache"),
+            logs_dir: root_dir.join("logs"),
+            root_dir,
+        }
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        self.config_dir.join("config.toml")
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.database_dir.join("state.db")
+    }
+
+    pub fn ensure_all(&self) -> Result<()> {
+        for dir in [
+            &self.config_dir,
+            &self.database_dir,
+            &self.index_dir,
+            &self.cache_dir,
+            &self.logs_dir,
+        ] {
+            std::fs::create_dir_all(dir)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MigrationReport {
+    pub migrated_config: Option<PathBuf>,
+    pub migrated_database: Option<PathBuf>,
+    pub migrated_index: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LegacyLocations {
+    pub config_candidates: Vec<PathBuf>,
+    pub db_candidates: Vec<PathBuf>,
+    pub index_candidates: Vec<PathBuf>,
 }
 
 impl AppConfig {
+    pub fn paths() -> AppPaths {
+        AppPaths::resolve()
+    }
+
     pub fn data_dir() -> PathBuf {
-        if let Some(proj) = ProjectDirs::from("io", "aqiro", "AQIRO") {
-            proj.data_local_dir().to_path_buf()
-        } else {
-            PathBuf::from(".aqiro")
-        }
+        Self::paths().root_dir
+    }
+
+    pub fn config_dir() -> PathBuf {
+        Self::paths().config_dir
     }
 
     pub fn config_path() -> PathBuf {
-        if let Some(proj) = ProjectDirs::from("io", "aqiro", "AQIRO") {
-            proj.config_dir().join("config.toml")
-        } else {
-            PathBuf::from("aqiro.toml")
-        }
+        Self::paths().config_path()
+    }
+
+    pub fn database_dir() -> PathBuf {
+        Self::paths().database_dir
     }
 
     pub fn db_path() -> PathBuf {
-        Self::data_dir().join("state.db")
+        Self::paths().db_path()
+    }
+
+    pub fn index_dir() -> PathBuf {
+        Self::paths().index_dir
+    }
+
+    pub fn cache_dir() -> PathBuf {
+        Self::paths().cache_dir
+    }
+
+    pub fn logs_dir() -> PathBuf {
+        Self::paths().logs_dir
+    }
+
+    pub fn ensure_data_dirs() -> Result<()> {
+        Self::paths().ensure_all()
+    }
+
+    pub fn migrate_legacy_data_if_needed() -> MigrationReport {
+        let dest = Self::paths();
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut legacy = LegacyLocations::default();
+
+        #[cfg(windows)]
+        {
+            // 1. Previous ProjectDirs::from("io", "aqiro", "AQIRO") Roaming & Local locations
+            if let Some(proj) = ProjectDirs::from("io", "aqiro", "AQIRO") {
+                legacy
+                    .config_candidates
+                    .push(proj.config_dir().join("config.toml"));
+                legacy
+                    .db_candidates
+                    .push(proj.data_local_dir().join("state.db"));
+                legacy
+                    .index_candidates
+                    .push(proj.data_local_dir().join("tantivy_index"));
+            }
+
+            // 2. Flat root layout if an earlier build placed files directly in %LOCALAPPDATA%\AQIRO
+            legacy
+                .config_candidates
+                .push(dest.root_dir.join("config.toml"));
+            legacy.db_candidates.push(dest.root_dir.join("state.db"));
+            legacy
+                .index_candidates
+                .push(dest.root_dir.join("tantivy_index"));
+
+            // 3. Portable / exe-adjacent files from standalone aqiro.exe runs
+            if let Ok(exe_path) = std::env::current_exe()
+                && let Some(exe_dir) = exe_path.parent()
+            {
+                legacy.config_candidates.push(exe_dir.join("aqiro.toml"));
+                legacy
+                    .config_candidates
+                    .push(exe_dir.join(".aqiro").join("config.toml"));
+                legacy
+                    .db_candidates
+                    .push(exe_dir.join(".aqiro").join("state.db"));
+                legacy
+                    .index_candidates
+                    .push(exe_dir.join(".aqiro").join("tantivy_index"));
+            }
+        }
+
+        migrate_legacy_data_to(&dest, &legacy)
     }
 
     pub fn load_or_default() -> Self {
@@ -268,6 +455,162 @@ impl AppConfig {
         {
             return [r, g, b];
         }
-        [79, 140, 255]
+        [30, 30, 30]
+    }
+}
+
+pub fn migrate_legacy_data_to(dest: &AppPaths, legacy: &LegacyLocations) -> MigrationReport {
+    let mut report = MigrationReport::default();
+
+    let dest_cfg = dest.config_path();
+    if !is_non_empty_file(&dest_cfg) {
+        for src in &legacy.config_candidates {
+            if src != &dest_cfg && is_non_empty_file(src) {
+                if copy_file_atomically(src, &dest_cfg).is_ok() {
+                    report.migrated_config = Some(src.clone());
+                }
+                break;
+            }
+        }
+    }
+
+    let dest_db = dest.db_path();
+    if !is_non_empty_file(&dest_db) {
+        for src in &legacy.db_candidates {
+            if src != &dest_db && is_non_empty_file(src) {
+                if copy_file_atomically(src, &dest_db).is_ok() {
+                    report.migrated_database = Some(src.clone());
+                }
+                break;
+            }
+        }
+    }
+
+    if !dest.index_dir.join("meta.json").exists() {
+        for src in &legacy.index_candidates {
+            if src != &dest.index_dir && src.join("meta.json").exists() {
+                if copy_tantivy_dir(src, &dest.index_dir).is_ok() {
+                    report.migrated_index = Some(src.clone());
+                }
+                break;
+            }
+        }
+    }
+
+    report
+}
+
+fn is_non_empty_file(path: &Path) -> bool {
+    path.is_file()
+        && std::fs::metadata(path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false)
+}
+
+fn copy_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = dst.with_extension("migrating.tmp");
+    std::fs::copy(src, &tmp)?;
+    std::fs::rename(&tmp, dst)?;
+    Ok(())
+}
+
+fn copy_tantivy_dir(src_dir: &Path, dst_dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst_dir)?;
+    for entry in std::fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        // Skip Tantivy lock files so stale locks are never carried over
+        if name_str.ends_with(".lock") {
+            continue;
+        }
+        let target = dst_dir.join(&name);
+        if !target.exists() {
+            std::fs::copy(&path, &target)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn onboarding_config_persists_and_resumes() {
+        let tmp = std::env::temp_dir().join(format!("aqiro-cfg-test-{}.toml", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+
+        let mut cfg = AppConfig {
+            profile_name: "Default".to_string(),
+            ..AppConfig::default()
+        };
+        cfg.behavior.start_on_login = true;
+        cfg.onboarding.last_completed_step = 2;
+        cfg.onboarding.onboarding_completed = false;
+        cfg.save_to(&tmp).expect("save config");
+
+        let raw = std::fs::read_to_string(&tmp).expect("read config");
+        let loaded: AppConfig = toml::from_str(&raw).expect("parse config");
+        assert!(loaded.behavior.start_on_login);
+        assert_eq!(loaded.onboarding.last_completed_step, 2);
+        assert!(!loaded.onboarding.onboarding_completed);
+        assert_eq!(loaded.onboarding.onboarding_version, 1);
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn legacy_migration_is_idempotent_and_never_overwrites() {
+        let base = std::env::temp_dir().join(format!("aqiro-migrate-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let dest = AppPaths::from_windows_root(base.join("local_aqiro"));
+        let legacy_root = base.join("legacy");
+        let legacy_cfg = legacy_root.join("config.toml");
+        let legacy_db = legacy_root.join("state.db");
+        let legacy_idx = legacy_root.join("tantivy_index");
+
+        std::fs::create_dir_all(&legacy_idx).expect("create legacy index");
+        std::fs::write(&legacy_cfg, "profile_name = \"Migrated\"\n").expect("write legacy cfg");
+        std::fs::write(&legacy_db, b"sqlite-placeholder").expect("write legacy db");
+        std::fs::write(legacy_idx.join("meta.json"), b"{}").expect("write meta.json");
+        std::fs::write(legacy_idx.join(".tantivy-writer.lock"), b"lock").expect("write lock");
+
+        let legacy = LegacyLocations {
+            config_candidates: vec![legacy_cfg.clone()],
+            db_candidates: vec![legacy_db.clone()],
+            index_candidates: vec![legacy_idx.clone()],
+        };
+
+        let first = migrate_legacy_data_to(&dest, &legacy);
+        assert_eq!(first.migrated_config, Some(legacy_cfg.clone()));
+        assert_eq!(first.migrated_database, Some(legacy_db.clone()));
+        assert_eq!(first.migrated_index, Some(legacy_idx.clone()));
+        assert!(dest.config_path().exists());
+        assert!(dest.db_path().exists());
+        assert!(dest.index_dir.join("meta.json").exists());
+        assert!(!dest.index_dir.join(".tantivy-writer.lock").exists());
+
+        // Modify destination config to verify second run never overwrites valid user data
+        std::fs::write(dest.config_path(), "profile_name = \"UserEdited\"\n")
+            .expect("edit dest cfg");
+        let second = migrate_legacy_data_to(&dest, &legacy);
+        assert!(second.migrated_config.is_none());
+        assert!(second.migrated_database.is_none());
+        assert!(second.migrated_index.is_none());
+        assert_eq!(
+            std::fs::read_to_string(dest.config_path()).expect("read dest cfg"),
+            "profile_name = \"UserEdited\"\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

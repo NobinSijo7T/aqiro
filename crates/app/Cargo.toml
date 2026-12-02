@@ -4,9 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Developer-only feature to attach to a parent console when launching from a terminal on Windows.
+dev-console = []
+
 [dependencies]
 eframe.workspace = true
 egui.workspace = true
+image.workspace = true
 aqiro-core.workspace = true
 aqiro-indexer.workspace = true
 aqiro-platform.workspace = true

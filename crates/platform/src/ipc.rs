@@ -5,6 +5,25 @@ pub enum IpcCommand {
     Toggle,
     Show,
     OpenSettings,
+    Quit,
+}
+
+pub struct InstanceLock {
+    #[cfg(windows)]
+    _guard: Option<crate::windows_impl::WinInstanceGuard>,
+}
+
+pub fn acquire_single_instance_lock() -> InstanceLock {
+    #[cfg(windows)]
+    {
+        InstanceLock {
+            _guard: crate::windows_impl::acquire_single_instance_lock(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        InstanceLock {}
+    }
 }
 
 pub struct IpcListener {

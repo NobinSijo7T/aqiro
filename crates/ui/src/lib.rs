@@ -1,5 +1,7 @@
 pub mod app;
+pub mod assets;
 pub mod fonts;
+pub mod onboarding;
 pub mod theme;
 pub mod views;
 

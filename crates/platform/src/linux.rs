@@ -2,6 +2,7 @@ use crate::actions::ActionOutcome;
 use crate::app_discovery::DiscoveredApp;
 use crate::error::{PlatformError, Result};
 use crate::ipc::IpcCommand;
+use crate::startup::StartupRegistrationState;
 use aqiro_core::ActionKind;
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -53,6 +54,7 @@ pub fn start_ipc_listener(sender: Sender<IpcCommand>) -> Option<UnixIpcGuard> {
                         "toggle" => Some(IpcCommand::Toggle),
                         "show" => Some(IpcCommand::Show),
                         "settings" => Some(IpcCommand::OpenSettings),
+                        "quit" => Some(IpcCommand::Quit),
                         _ => None,
                     };
                     if let Some(cmd) = cmd {
@@ -75,6 +77,7 @@ pub fn send_ipc_command(cmd: IpcCommand) -> bool {
         IpcCommand::Toggle => b"toggle".as_slice(),
         IpcCommand::Show => b"show".as_slice(),
         IpcCommand::OpenSettings => b"settings".as_slice(),
+        IpcCommand::Quit => b"quit".as_slice(),
     };
     stream.write_all(payload).is_ok()
 }
@@ -418,4 +421,97 @@ fn to_gsettings_accel(spec: &str) -> String {
         }
     }
     format!("{mods}{key}")
+}
+
+fn autostart_dir() -> Result<PathBuf> {
+    if let Some(cfg) = std::env::var_os("XDG_CONFIG_HOME") {
+        return Ok(PathBuf::from(cfg).join("autostart"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return Ok(PathBuf::from(home).join(".config/autostart"));
+    }
+    Err(PlatformError::ActionFailed(
+        "could not determine XDG autostart directory".to_string(),
+    ))
+}
+
+pub fn set_launch_at_login_in(dir: &Path, enabled: bool) -> Result<StartupRegistrationState> {
+    let desktop_file = dir.join("aqiro.desktop");
+    if enabled {
+        std::fs::create_dir_all(dir)?;
+        let exe = std::env::current_exe()?;
+        let body = format!(
+            "[Desktop Entry]\nType=Application\nName=AQIRO\nComment=Everything, one search away.\nExec=\"{}\" --hidden\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+            exe.display()
+        );
+        std::fs::write(&desktop_file, body)?;
+        Ok(StartupRegistrationState::Enabled(format!(
+            "Linux XDG autostart registered at {}",
+            desktop_file.display()
+        )))
+    } else {
+        if desktop_file.exists() {
+            std::fs::remove_file(&desktop_file)?;
+        }
+        Ok(StartupRegistrationState::Disabled(
+            "Autostart entry removed".to_string(),
+        ))
+    }
+}
+
+pub fn set_launch_at_login(enabled: bool) -> Result<StartupRegistrationState> {
+    let dir = autostart_dir()?;
+    set_launch_at_login_in(&dir, enabled)
+}
+
+pub fn query_launch_at_login() -> Result<StartupRegistrationState> {
+    let dir = autostart_dir()?;
+    let desktop_file = dir.join("aqiro.desktop");
+    if desktop_file.exists() {
+        Ok(StartupRegistrationState::Enabled(format!(
+            "Linux XDG autostart active at {}",
+            desktop_file.display()
+        )))
+    } else {
+        Ok(StartupRegistrationState::Disabled(
+            "Autostart is disabled".to_string(),
+        ))
+    }
+}
+
+pub fn prefers_reduced_motion() -> bool {
+    let Ok(out) = Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "enable-animations"])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&out.stdout).trim() == "false"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xdg_autostart_creates_and_removes_desktop_entry() {
+        let dir = std::env::temp_dir().join(format!("aqiro-autostart-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let enabled = set_launch_at_login_in(&dir, true).expect("enable autostart");
+        assert!(matches!(enabled, StartupRegistrationState::Enabled(_)));
+        let entry = dir.join("aqiro.desktop");
+        assert!(entry.exists());
+        let contents = std::fs::read_to_string(&entry).expect("read desktop");
+        assert!(contents.contains("--hidden"));
+
+        let disabled = set_launch_at_login_in(&dir, false).expect("disable autostart");
+        assert!(matches!(disabled, StartupRegistrationState::Disabled(_)));
+        assert!(!entry.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

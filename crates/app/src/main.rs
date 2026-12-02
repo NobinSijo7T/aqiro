@@ -1,24 +1,77 @@
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-use aqiro_core::{AppConfig, CategoryFilter, UsageStore};
+use aqiro_core::{
+    AppConfig, CategoryFilter, DEFAULT_MAX_LOG_BYTES, DEFAULT_MAX_LOG_FILES, LogSinkWriter,
+    RotatingLogFile, UsageStore, install_panic_hook,
+};
 use aqiro_indexer::FileIndex;
-use aqiro_platform::{IpcCommand, send_ipc_command};
+use aqiro_platform::{
+    IpcCommand, acquire_single_instance_lock, send_ipc_command, set_app_user_model_id,
+    show_fatal_error_dialog, sync_launch_at_login_if_enabled,
+};
 use aqiro_providers::{AppProvider, FileProvider, SearchProvider};
 use aqiro_search::SearchEngine;
 use aqiro_ui::{LauncherApp, LauncherLaunchArgs};
 use std::sync::Arc;
+use tracing_subscriber::fmt::writer::MakeWriter;
 use tray_icon::menu::{Menu, MenuId, MenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-fn main() -> eframe::Result<()> {
-    tracing_subscriber::fmt()
+#[derive(Clone)]
+struct RotatingMakeWriter {
+    sink: Arc<RotatingLogFile>,
+}
+
+impl<'a> MakeWriter<'a> for RotatingMakeWriter {
+    type Writer = LogSinkWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        LogSinkWriter::new(self.sink.clone())
+    }
+}
+
+#[cfg(all(windows, feature = "dev-console"))]
+fn attach_dev_console_if_present() {
+    unsafe extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+fn init_logging() -> Arc<RotatingLogFile> {
+    #[cfg(all(windows, feature = "dev-console"))]
+    attach_dev_console_if_present();
+
+    let logs_dir = AppConfig::logs_dir();
+    let also_stderr = cfg!(not(windows)) || cfg!(feature = "dev-console");
+    let sink = Arc::new(RotatingLogFile::new(
+        &logs_dir,
+        "aqiro.log",
+        DEFAULT_MAX_LOG_BYTES,
+        DEFAULT_MAX_LOG_FILES,
+        also_stderr,
+    ));
+
+    let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
-        .init();
+        .with_ansi(false)
+        .with_writer(RotatingMakeWriter { sink: sink.clone() })
+        .try_init();
 
+    install_panic_hook(sink.clone());
+    sink
+}
+
+fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+
+    // Fast IPC path for secondary invocations (no log file lock or duplicate setup needed)
     if args.iter().any(|a| a == "--toggle") && send_ipc_command(IpcCommand::Toggle) {
         return Ok(());
     }
@@ -28,8 +81,34 @@ fn main() -> eframe::Result<()> {
     if args.iter().any(|a| a == "--settings") && send_ipc_command(IpcCommand::OpenSettings) {
         return Ok(());
     }
+    if args.iter().any(|a| a == "--quit") {
+        let _ = send_ipc_command(IpcCommand::Quit);
+        return Ok(());
+    }
+
+    set_app_user_model_id("AQIRO.DesktopLauncher");
+    let log_sink = init_logging();
+
+    if let Err(err) = AppConfig::ensure_data_dirs() {
+        tracing::error!(?err, "failed to create AQIRO user data directories");
+    }
+
+    let migration = AppConfig::migrate_legacy_data_if_needed();
+    if migration.migrated_config.is_some()
+        || migration.migrated_database.is_some()
+        || migration.migrated_index.is_some()
+    {
+        tracing::info!(?migration, "migrated legacy AQIRO user data");
+    }
 
     let config = AppConfig::load_or_default();
+
+    if !args.iter().any(|a| a == "--check-headless")
+        && let Err(err) = sync_launch_at_login_if_enabled(config.behavior.start_on_login)
+    {
+        tracing::warn!(?err, "failed to sync Windows startup registration path");
+    }
+
     let usage_store = UsageStore::open(&AppConfig::db_path()).unwrap_or_else(|err| {
         tracing::warn!(
             ?err,
@@ -38,7 +117,7 @@ fn main() -> eframe::Result<()> {
         UsageStore::open_in_memory().expect("in-memory sqlite store")
     });
 
-    let index_dir = AppConfig::data_dir().join("tantivy_index");
+    let index_dir = AppConfig::index_dir();
     let file_index = FileIndex::with_index_dir(Some(&index_dir));
     let app_provider = Arc::new(AppProvider::new());
     let file_provider = Arc::new(FileProvider::new(file_index.clone()));
@@ -68,32 +147,65 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
-    // Start background discovery and file indexing without blocking UI startup
-    app_provider.spawn_refresh();
-    file_index.spawn_rebuild(config.search.clone());
+    let _instance_lock = acquire_single_instance_lock();
 
     let start_hidden = args.iter().any(|a| a == "--hidden");
     let start_in_settings = args.iter().any(|a| a == "--settings");
+    let force_onboarding = args.iter().any(|a| a == "--onboarding");
+    let force_launcher = args.iter().any(|a| a == "--launcher");
     let quit_on_escape = args.iter().any(|a| a == "--quit-on-esc");
+    let start_in_onboarding = force_onboarding
+        || (!config.onboarding.onboarding_completed
+            && !start_in_settings
+            && !force_launcher
+            && !start_hidden);
+
+    // Defer background indexing until first-run onboarding finishes so users choose scope first
+    if !start_in_onboarding {
+        if config.search.enable_app_provider {
+            app_provider.spawn_refresh();
+        }
+        if config.search.enable_file_provider {
+            file_index.spawn_rebuild(config.search.clone());
+        }
+    }
 
     let (tray_icon, tray_ids) = init_tray_icon();
 
+    let initial_size = if start_in_onboarding {
+        [
+            aqiro_ui::app::ONBOARDING_WINDOW_WIDTH,
+            aqiro_ui::app::ONBOARDING_WINDOW_HEIGHT,
+        ]
+    } else {
+        [config.layout.window_width, config.layout.window_height]
+    };
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("AQIRO")
-        .with_inner_size([config.layout.window_width, config.layout.window_height])
+        .with_inner_size(initial_size)
         .with_decorations(false)
         .with_transparent(true)
         .with_always_on_top()
         .with_resizable(false)
         .with_visible(!start_hidden);
 
-    let has_saved_pos =
-        if let (Some(x), Some(y)) = (config.layout.remembered_x, config.layout.remembered_y) {
-            viewport = viewport.with_position([x, y]);
-            true
-        } else {
-            false
-        };
+    if let Some((rgba, width, height)) = aqiro_ui::assets::decode_ico_rgba(256, true) {
+        viewport = viewport.with_icon(Arc::new(eframe::egui::IconData {
+            rgba,
+            width,
+            height,
+        }));
+    }
+
+    let has_saved_pos = if !start_in_onboarding
+        && let (Some(x), Some(y)) = (config.layout.remembered_x, config.layout.remembered_y)
+    {
+        viewport = viewport.with_position([x, y]);
+        true
+    } else {
+        false
+    };
 
     let options = eframe::NativeOptions {
         viewport,
@@ -101,7 +213,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let res = eframe::run_native(
         "AQIRO",
         options,
         Box::new(move |cc| {
@@ -116,13 +228,28 @@ fn main() -> eframe::Result<()> {
                 LauncherLaunchArgs {
                     start_visible: !start_hidden,
                     start_in_settings,
+                    start_in_onboarding,
                     quit_on_escape,
                 },
                 tray_icon,
                 tray_ids,
             )))
         }),
-    )
+    );
+
+    if let Err(err) = &res {
+        let log_path = log_sink.active_log_path();
+        tracing::error!(?err, log_path = %log_path.display(), "AQIRO failed to start GUI");
+        show_fatal_error_dialog(
+            "AQIRO Startup Error",
+            &format!(
+                "AQIRO failed to initialize its desktop window:\n\n{err}\n\nDiagnostic logs were saved to:\n{}",
+                log_path.display()
+            ),
+        );
+    }
+
+    res
 }
 
 fn init_tray_icon() -> (Option<TrayIcon>, Option<(MenuId, MenuId, MenuId)>) {
@@ -151,7 +278,7 @@ fn init_tray_icon() -> (Option<TrayIcon>, Option<(MenuId, MenuId, MenuId)>) {
         return (None, None);
     }
 
-    let Ok(icon) = create_tray_icon_bitmap() else {
+    let Some(icon) = create_tray_icon_bitmap() else {
         return (None, None);
     };
 
@@ -169,30 +296,7 @@ fn init_tray_icon() -> (Option<TrayIcon>, Option<(MenuId, MenuId, MenuId)>) {
     }
 }
 
-fn create_tray_icon_bitmap() -> Result<Icon, tray_icon::BadIcon> {
-    let size = 32_u32;
-    let mut rgba = vec![0_u8; (size * size * 4) as usize];
-    for y in 0..size {
-        for x in 0..size {
-            let idx = ((y * size + x) * 4) as usize;
-            let dx = x as f32 - 15.5;
-            let dy = y as f32 - 15.5;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist <= 14.0 {
-                let is_ring = (dist - 7.5).abs() <= 2.0 && dx <= 3.0 && dy <= 3.0;
-                if is_ring {
-                    rgba[idx] = 255;
-                    rgba[idx + 1] = 255;
-                    rgba[idx + 2] = 255;
-                    rgba[idx + 3] = 255;
-                } else {
-                    rgba[idx] = 79;
-                    rgba[idx + 1] = 140;
-                    rgba[idx + 2] = 255;
-                    rgba[idx + 3] = 255;
-                }
-            }
-        }
-    }
-    Icon::from_rgba(rgba, size, size)
+fn create_tray_icon_bitmap() -> Option<Icon> {
+    let (rgba, width, height) = aqiro_ui::assets::decode_ico_rgba(32, true)?;
+    Icon::from_rgba(rgba, width, height).ok()
 }

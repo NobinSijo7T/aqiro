@@ -30,6 +30,7 @@ eframe = { version = "0.37.0", default-features = false, features = [
 ] }
 egui = "0.37.0"
 global-hotkey = "0.10.0"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 notify = "9.0.0"
 nucleo-matcher = "0.3.1"
 raw-window-handle = "0.6"
@@ -52,6 +53,7 @@ zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",

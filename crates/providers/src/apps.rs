@@ -213,14 +213,21 @@ impl SearchProvider for AppProvider {
                     },
                 ];
 
+                let icon_path = if cfg!(windows) {
+                    Some(app.source_path.clone())
+                } else {
+                    app.icon_hint
+                        .as_deref()
+                        .map(std::path::PathBuf::from)
+                        .or_else(|| Some(app.executable.clone()))
+                };
+
                 results.push(SearchResult {
                     provider_id: "apps".to_string(),
                     result_id: app.id.clone(),
                     title: app.name.clone(),
                     description: subtitle,
-                    icon: IconHint::App {
-                        path: Some(app.executable.clone()),
-                    },
+                    icon: IconHint::App { path: icon_path },
                     category: ResultCategory::Application,
                     relevance_score: score + (ctx.app_priority as f64),
                     usage_score: 0.0,
@@ -236,7 +243,12 @@ impl SearchProvider for AppProvider {
                     .total_cmp(&a.relevance_score)
                     .then_with(|| a.title.cmp(&b.title))
             });
-            results.truncate(ctx.max_results);
+            let browse_all_apps = (q_lower.is_empty()
+                && matches!(query.category, CategoryFilter::All | CategoryFilter::Apps))
+                || query.category == CategoryFilter::Apps;
+            if !browse_all_apps {
+                results.truncate(ctx.max_results);
+            }
             results
         })
     }

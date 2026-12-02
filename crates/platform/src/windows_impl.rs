@@ -2,6 +2,7 @@ use crate::actions::ActionOutcome;
 use crate::app_discovery::DiscoveredApp;
 use crate::error::{PlatformError, Result};
 use crate::ipc::IpcCommand;
+use crate::startup::StartupRegistrationState;
 use aqiro_core::{ActionKind, AppearanceConfig};
 use raw_window_handle::RawWindowHandle;
 use std::collections::HashSet;
@@ -12,37 +13,55 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 use walkdir::WalkDir;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, MAX_PATH, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, HWND, MAX_PATH, WAIT_OBJECT_0,
+};
 use windows::Win32::Graphics::Dwm::{
     DWM_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
 };
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, GetDIBits, GetObjectW, HDC,
+};
+use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoUninitialize, IPersistFile, STGM_READ,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
-    RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE,
+    REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
+    RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, INFINITE, OpenEventW, SYNCHRONIZATION_ACCESS_RIGHTS, SetEvent,
-    WaitForSingleObject,
+    CreateEventW, CreateMutexW, INFINITE, OpenEventW, SYNCHRONIZATION_ACCESS_RIGHTS, SetEvent,
+    WaitForMultipleObjects,
 };
 use windows::Win32::UI::Shell::{
-    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, IShellLinkW, SHFILEOPSTRUCTW,
-    SHFileOperationW, SLGP_RAWPATH, ShellExecuteW, ShellLink,
+    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, IShellLinkW, SHFILEINFOW,
+    SHFILEOPSTRUCTW, SHFileOperationW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW, SLGP_RAWPATH,
+    SetCurrentProcessExplicitAppUserModelID, ShellExecuteW, ShellLink,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, GetIconInfo, HICON, ICONINFO, MB_ICONERROR, MB_OK, MessageBoxW,
+    SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SystemParametersInfoW,
+};
 use windows::core::{HSTRING, Interface, PCWSTR, PWSTR};
 
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const INSTANCE_MUTEX_NAME: &str = "Local\\AqiroRunningMutex";
 const TOGGLE_EVENT_NAME: &str = "Local\\AqiroToggleEvent";
+const SHOW_EVENT_NAME: &str = "Local\\AqiroShowEvent";
+const SETTINGS_EVENT_NAME: &str = "Local\\AqiroSettingsEvent";
+const QUIT_EVENT_NAME: &str = "Local\\AqiroQuitEvent";
 
-pub struct WinIpcGuard {
+pub struct WinInstanceGuard {
     handle: usize,
 }
 
-impl Drop for WinIpcGuard {
+impl Drop for WinInstanceGuard {
     fn drop(&mut self) {
         unsafe {
             let _ = CloseHandle(HANDLE(self.handle as *mut _));
@@ -50,19 +69,93 @@ impl Drop for WinIpcGuard {
     }
 }
 
+pub fn acquire_single_instance_lock() -> Option<WinInstanceGuard> {
+    let mutex_name = HSTRING::from(INSTANCE_MUTEX_NAME);
+    let handle = unsafe { CreateMutexW(None, false, &mutex_name) }.ok()?;
+    Some(WinInstanceGuard {
+        handle: handle.0 as usize,
+    })
+}
+
+pub fn set_app_user_model_id(app_id: &str) {
+    let wide = HSTRING::from(app_id);
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(&wide);
+    }
+}
+
+pub fn show_fatal_error_dialog(title: &str, message: &str) {
+    let wide_title = HSTRING::from(title);
+    let wide_msg = HSTRING::from(message);
+    unsafe {
+        let _ = MessageBoxW(
+            HWND::default(),
+            &wide_msg,
+            &wide_title,
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+pub struct WinIpcGuard {
+    handles: [usize; 4],
+}
+
+impl Drop for WinIpcGuard {
+    fn drop(&mut self) {
+        for raw in self.handles {
+            unsafe {
+                let _ = CloseHandle(HANDLE(raw as *mut _));
+            }
+        }
+    }
+}
+
+fn ipc_event_name(cmd: IpcCommand) -> &'static str {
+    match cmd {
+        IpcCommand::Toggle => TOGGLE_EVENT_NAME,
+        IpcCommand::Show => SHOW_EVENT_NAME,
+        IpcCommand::OpenSettings => SETTINGS_EVENT_NAME,
+        IpcCommand::Quit => QUIT_EVENT_NAME,
+    }
+}
+
 pub fn start_ipc_listener(sender: Sender<IpcCommand>) -> Option<WinIpcGuard> {
-    let event_name = HSTRING::from(TOGGLE_EVENT_NAME);
-    let handle = unsafe { CreateEventW(None, false, false, &event_name) }.ok()?;
-    let raw = handle.0 as usize;
+    let cmds = [
+        IpcCommand::Toggle,
+        IpcCommand::Show,
+        IpcCommand::OpenSettings,
+        IpcCommand::Quit,
+    ];
+    let mut created = Vec::with_capacity(4);
+    for cmd in cmds {
+        let event_name = HSTRING::from(ipc_event_name(cmd));
+        let Ok(handle) = (unsafe { CreateEventW(None, false, false, &event_name) }) else {
+            for h in created {
+                unsafe {
+                    let _ = CloseHandle(HANDLE(h as *mut _));
+                }
+            }
+            return None;
+        };
+        created.push(handle.0 as usize);
+    }
+    let handles: [usize; 4] = [created[0], created[1], created[2], created[3]];
 
     std::thread::Builder::new()
         .name("aqiro-win-ipc".to_string())
         .spawn(move || {
-            let h = HANDLE(raw as *mut _);
+            let wait_handles = [
+                HANDLE(handles[0] as *mut _),
+                HANDLE(handles[1] as *mut _),
+                HANDLE(handles[2] as *mut _),
+                HANDLE(handles[3] as *mut _),
+            ];
             loop {
-                let wait = unsafe { WaitForSingleObject(h, INFINITE) };
-                if wait == WAIT_OBJECT_0 {
-                    if sender.send(IpcCommand::Toggle).is_err() {
+                let wait = unsafe { WaitForMultipleObjects(&wait_handles, false, INFINITE) };
+                let idx = wait.0.wrapping_sub(WAIT_OBJECT_0.0);
+                if let Some(&cmd) = cmds.get(idx as usize) {
+                    if sender.send(cmd).is_err() || cmd == IpcCommand::Quit {
                         break;
                     }
                 } else {
@@ -72,11 +165,11 @@ pub fn start_ipc_listener(sender: Sender<IpcCommand>) -> Option<WinIpcGuard> {
         })
         .ok()?;
 
-    Some(WinIpcGuard { handle: raw })
+    Some(WinIpcGuard { handles })
 }
 
-pub fn send_ipc_command(_cmd: IpcCommand) -> bool {
-    let event_name = HSTRING::from(TOGGLE_EVENT_NAME);
+pub fn send_ipc_command(cmd: IpcCommand) -> bool {
+    let event_name = HSTRING::from(ipc_event_name(cmd));
     // EVENT_MODIFY_STATE = 0x0002
     let Ok(handle) =
         (unsafe { OpenEventW(SYNCHRONIZATION_ACCESS_RIGHTS(0x0002), false, &event_name) })
@@ -401,12 +494,16 @@ pub fn execute_action(kind: &ActionKind) -> Result<ActionOutcome> {
             Ok(ActionOutcome::Launched(path.display().to_string()))
         }
         ActionKind::CopyText { text } => {
-            // Note: UI also mirrors copy via egui::Context::copy_text; PowerShell fallback for non-UI callers.
+            // Note: UI also mirrors copy via egui::Context::copy_text; hidden cmd.exe fallback for non-UI callers.
             let _ = Command::new("cmd.exe")
+                .creation_flags(CREATE_NO_WINDOW)
                 .args([
                     "/C",
                     &format!("echo | set /p=\"{}\" | clip", text.replace('"', "")),
                 ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .spawn();
             Ok(ActionOutcome::CopiedToClipboard(text.clone()))
         }
@@ -464,4 +561,374 @@ fn shell_open(target: &OsStr) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+const RUN_SUBKEY: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_VALUE_NAME: &str = "AQIRO";
+
+pub fn set_launch_at_login(enabled: bool) -> Result<StartupRegistrationState> {
+    let subkey = HSTRING::from(RUN_SUBKEY);
+    let val_name = HSTRING::from(RUN_VALUE_NAME);
+
+    if enabled {
+        let exe = std::env::current_exe()?;
+        let cmd_str = format!("\"{}\" --hidden", exe.display());
+        let mut wide: Vec<u16> = OsStr::new(&cmd_str).encode_wide().collect();
+        wide.push(0);
+        let bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
+
+        let mut hkey = HKEY::default();
+        let open_res = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                &subkey,
+                0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE | KEY_QUERY_VALUE,
+                None,
+                &raw mut hkey,
+                None,
+            )
+        };
+        if open_res.is_err() {
+            return Err(PlatformError::ActionFailed(format!(
+                "failed to open HKCU Run registry key: {:?}",
+                open_res
+            )));
+        }
+
+        let set_res = unsafe { RegSetValueExW(hkey, &val_name, 0, REG_SZ, Some(&bytes)) };
+        let mut verify_type = REG_VALUE_TYPE::default();
+        let mut verify_len = 0_u32;
+        let verify_res = unsafe {
+            RegQueryValueExW(
+                hkey,
+                &val_name,
+                None,
+                Some(&raw mut verify_type),
+                None,
+                Some(&raw mut verify_len),
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+
+        if set_res.is_err() || verify_res.is_err() || verify_type != REG_SZ || verify_len == 0 {
+            return Err(PlatformError::ActionFailed(
+                "Windows startup registry write verification failed".to_string(),
+            ));
+        }
+
+        Ok(StartupRegistrationState::Enabled(format!(
+            "Registered in HKCU\\{RUN_SUBKEY}\\{RUN_VALUE_NAME}"
+        )))
+    } else {
+        let mut hkey = HKEY::default();
+        let open_res =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &subkey, 0, KEY_SET_VALUE, &raw mut hkey) };
+        if open_res == ERROR_FILE_NOT_FOUND {
+            return Ok(StartupRegistrationState::Disabled(
+                "Windows startup entry is not present".to_string(),
+            ));
+        }
+        if open_res.is_err() {
+            return Err(PlatformError::ActionFailed(format!(
+                "failed to open HKCU Run key for removal: {:?}",
+                open_res
+            )));
+        }
+
+        let del_res = unsafe { RegDeleteValueW(hkey, &val_name) };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        if del_res.is_err() && del_res != ERROR_FILE_NOT_FOUND {
+            return Err(PlatformError::ActionFailed(format!(
+                "failed to remove Windows startup registry entry: {:?}",
+                del_res
+            )));
+        }
+        Ok(StartupRegistrationState::Disabled(
+            "Removed from Windows startup (HKCU Run)".to_string(),
+        ))
+    }
+}
+
+pub fn query_launch_at_login() -> Result<StartupRegistrationState> {
+    let subkey = HSTRING::from(RUN_SUBKEY);
+    let val_name = HSTRING::from(RUN_VALUE_NAME);
+    let mut hkey = HKEY::default();
+    let open_res = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            &subkey,
+            0,
+            KEY_QUERY_VALUE,
+            &raw mut hkey,
+        )
+    };
+    if open_res.is_err() {
+        return Ok(StartupRegistrationState::Disabled(
+            "Windows startup is disabled".to_string(),
+        ));
+    }
+    let mut val_type = REG_VALUE_TYPE::default();
+    let mut data_len = 0_u32;
+    let query_res = unsafe {
+        RegQueryValueExW(
+            hkey,
+            &val_name,
+            None,
+            Some(&raw mut val_type),
+            None,
+            Some(&raw mut data_len),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if query_res.is_ok() && val_type == REG_SZ && data_len > 0 {
+        Ok(StartupRegistrationState::Enabled(format!(
+            "Registered in HKCU\\{RUN_SUBKEY}\\{RUN_VALUE_NAME}"
+        )))
+    } else {
+        Ok(StartupRegistrationState::Disabled(
+            "Windows startup is disabled".to_string(),
+        ))
+    }
+}
+
+/// Ensures the HKCU Run entry points to the current installed executable when the user
+/// has opted into launch-at-login (e.g. after upgrading or moving from a standalone binary).
+pub fn sync_launch_at_login_if_enabled(enabled_in_config: bool) -> Result<()> {
+    if !enabled_in_config {
+        return Ok(());
+    }
+    let exe = std::env::current_exe()?;
+    let expected = format!("\"{}\" --hidden", exe.display());
+
+    let subkey = HSTRING::from(RUN_SUBKEY);
+    let val_name = HSTRING::from(RUN_VALUE_NAME);
+    let mut hkey = HKEY::default();
+    let open_res = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            &subkey,
+            0,
+            KEY_QUERY_VALUE,
+            &raw mut hkey,
+        )
+    };
+    let needs_update = if open_res.is_err() {
+        true
+    } else {
+        let mut val_type = REG_VALUE_TYPE::default();
+        let mut buf = vec![0u8; 1024];
+        let mut data_len = buf.len() as u32;
+        let query_ok = unsafe {
+            RegQueryValueExW(
+                hkey,
+                &val_name,
+                None,
+                Some(&raw mut val_type),
+                Some(buf.as_mut_ptr()),
+                Some(&raw mut data_len),
+            )
+        }
+        .is_ok();
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        if query_ok && val_type == REG_SZ && data_len >= 2 {
+            let u16_len = (data_len as usize) / 2;
+            let (chunks, _) = buf.as_chunks::<2>();
+            let u16_slice: Vec<u16> = chunks
+                .iter()
+                .take(u16_len)
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            utf16_z_to_string(&u16_slice) != expected
+        } else {
+            true
+        }
+    };
+
+    if needs_update {
+        let _ = set_launch_at_login(true)?;
+    }
+    Ok(())
+}
+
+pub fn extract_icon_rgba(path: &Path) -> Option<(Vec<u8>, u32, u32)> {
+    let com_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let mut sfi = SHFILEINFOW::default();
+    let wide_path = HSTRING::from(path.as_os_str());
+    let ok = unsafe {
+        SHGetFileInfoW(
+            &wide_path,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&raw mut sfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        )
+    };
+    let result = if ok != 0 && !sfi.hIcon.is_invalid() {
+        hicon_to_rgba(sfi.hIcon)
+    } else {
+        None
+    };
+    if com_init.is_ok() {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+    result
+}
+
+fn hicon_to_rgba(hicon: HICON) -> Option<(Vec<u8>, u32, u32)> {
+    let mut icon_info = ICONINFO::default();
+    if unsafe { GetIconInfo(hicon, &raw mut icon_info) }.is_err() {
+        unsafe {
+            let _ = DestroyIcon(hicon);
+        }
+        return None;
+    }
+
+    let rgba_opt = extract_icon_bitmaps(&icon_info);
+
+    unsafe {
+        if !icon_info.hbmColor.is_invalid() {
+            let _ = DeleteObject(icon_info.hbmColor);
+        }
+        if !icon_info.hbmMask.is_invalid() {
+            let _ = DeleteObject(icon_info.hbmMask);
+        }
+        let _ = DestroyIcon(hicon);
+    }
+
+    rgba_opt
+}
+
+fn extract_icon_bitmaps(icon_info: &ICONINFO) -> Option<(Vec<u8>, u32, u32)> {
+    if icon_info.hbmColor.is_invalid() {
+        return None;
+    }
+
+    let mut bm = BITMAP::default();
+    let got_bm = unsafe {
+        GetObjectW(
+            icon_info.hbmColor,
+            std::mem::size_of::<BITMAP>() as i32,
+            Some((&raw mut bm).cast()),
+        )
+    };
+    if got_bm == 0 {
+        return None;
+    }
+
+    let width = u32::try_from(bm.bmWidth)
+        .ok()
+        .filter(|&w| w > 0 && w <= 512)?;
+    let height = u32::try_from(bm.bmHeight)
+        .ok()
+        .filter(|&h| h > 0 && h <= 512)?;
+
+    let hdc = unsafe { CreateCompatibleDC(HDC::default()) };
+    if hdc.is_invalid() {
+        return None;
+    }
+
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let byte_len = (width as usize) * (height as usize) * 4;
+    let mut bgra = vec![0_u8; byte_len];
+    let lines = unsafe {
+        GetDIBits(
+            hdc,
+            icon_info.hbmColor,
+            0,
+            height,
+            Some(bgra.as_mut_ptr().cast()),
+            &raw mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
+    if lines == 0 {
+        unsafe {
+            let _ = DeleteDC(hdc);
+        }
+        return None;
+    }
+
+    let has_alpha = bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
+    if !has_alpha && !icon_info.hbmMask.is_invalid() {
+        let mut mask_bgra = vec![0_u8; byte_len];
+        let mask_lines = unsafe {
+            GetDIBits(
+                hdc,
+                icon_info.hbmMask,
+                0,
+                height,
+                Some(mask_bgra.as_mut_ptr().cast()),
+                &raw mut bmi,
+                DIB_RGB_COLORS,
+            )
+        };
+        if mask_lines != 0 {
+            for (px, mask_px) in bgra
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(mask_bgra.as_chunks::<4>().0.iter())
+            {
+                px[3] = if mask_px[0] == 0 { 255 } else { 0 };
+            }
+        } else {
+            for px in bgra.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+        }
+    } else if !has_alpha {
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+    }
+
+    unsafe {
+        let _ = DeleteDC(hdc);
+    }
+
+    // Convert BGRA to RGBA
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+
+    Some((bgra, width, height))
+}
+
+pub fn prefers_reduced_motion() -> bool {
+    let mut client_area_animation: i32 = 1;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut client_area_animation).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    ok && client_area_animation == 0
 }

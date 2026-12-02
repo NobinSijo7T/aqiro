@@ -2,14 +2,15 @@ use crate::fonts::{
     broad_sans_family, mono_family, mono_medium_family, serif_family, serif_italic_family,
 };
 use crate::theme::ThemePalette;
-use aqiro_core::{CategoryFilter, LayoutDensity, ResultAction, SearchResult};
+use aqiro_core::{CategoryFilter, IconHint, LayoutDensity, ResultAction, SearchResult};
 use aqiro_providers::files::format_bytes;
 use chrono::{Local, TimeZone};
 use egui::text::LayoutJob;
 use egui::{
-    Align, Color32, CornerRadius, FontId, Key, Layout, Margin, RichText, Stroke, TextFormat, Vec2,
+    Align, Color32, CornerRadius, FontId, Key, Layout, Margin, RichText, Stroke, TextFormat,
+    TextureHandle, Vec2,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub enum LauncherUiCommand {
@@ -22,6 +23,7 @@ pub enum LauncherUiCommand {
     OpenSettings,
     RebuildIndex,
     ClearQuery,
+    CloseRequested,
 }
 
 pub struct LauncherViewState<'a> {
@@ -45,6 +47,7 @@ pub struct LauncherViewState<'a> {
     pub request_focus_input: &'a mut bool,
     pub preview_cache_path: &'a mut Option<String>,
     pub preview_cache_text: &'a mut Option<String>,
+    pub app_icons: &'a HashMap<String, TextureHandle>,
 }
 
 const TABS: &[(CategoryFilter, &str)] = &[
@@ -62,9 +65,9 @@ pub fn render_launcher_view(
     state: &mut LauncherViewState<'_>,
 ) -> Vec<LauncherUiCommand> {
     let mut cmds = Vec::new();
-    handle_keyboard_navigation(ui.ctx(), state, &mut cmds);
+    let scroll_to_selected = handle_keyboard_navigation(ui.ctx(), state, &mut cmds);
 
-    // Corner navigation header (DESIGN.md: compact brand mark left, two-hairline menu control right)
+    // Corner navigation header (DESIGN.md: compact brand mark left, settings & close controls right)
     ui.add_space(12.0);
     ui.horizontal(|ui| {
         ui.add_space(24.0);
@@ -84,6 +87,10 @@ pub fn render_launcher_view(
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(24.0);
+            if render_close_button(ui, palette).clicked() {
+                cmds.push(LauncherUiCommand::CloseRequested);
+            }
+            ui.add_space(8.0);
             if render_two_hairline_menu_button(ui, palette).clicked() {
                 cmds.push(LauncherUiCommand::OpenSettings);
             }
@@ -244,7 +251,10 @@ pub fn render_launcher_view(
                                         item,
                                         is_selected,
                                         state.row_height,
+                                        state.icon_size,
                                         state.density,
+                                        state.app_icons,
+                                        is_selected && scroll_to_selected,
                                     );
                                     if clicked == RowClick::Select {
                                         *state.selected_index = idx;
@@ -341,9 +351,11 @@ fn handle_keyboard_navigation(
     ctx: &egui::Context,
     state: &mut LauncherViewState<'_>,
     cmds: &mut Vec<LauncherUiCommand>,
-) {
+) -> bool {
     let mut down = false;
     let mut up = false;
+    let mut page_down = false;
+    let mut page_up = false;
     let mut activate = false;
     let mut admin_activate = false;
     let mut toggle_actions = false;
@@ -357,6 +369,8 @@ fn handle_keyboard_navigation(
     ctx.input(|i| {
         down = i.key_pressed(Key::ArrowDown);
         up = i.key_pressed(Key::ArrowUp);
+        page_down = i.key_pressed(Key::PageDown);
+        page_up = i.key_pressed(Key::PageUp);
         activate = i.key_pressed(Key::Enter) && !i.modifiers.ctrl && !i.modifiers.shift;
         admin_activate = i.key_pressed(Key::Enter) && i.modifiers.ctrl && i.modifiers.shift;
         toggle_actions = i.key_pressed(Key::K) && i.modifiers.ctrl;
@@ -370,7 +384,7 @@ fn handle_keyboard_navigation(
 
     if open_settings {
         cmds.push(LauncherUiCommand::OpenSettings);
-        return;
+        return false;
     }
 
     if tab_next || tab_prev {
@@ -390,13 +404,24 @@ fn handle_keyboard_navigation(
         *state.show_actions_drawer = !*state.show_actions_drawer;
     }
 
+    let mut scrolled = false;
     if !state.results.is_empty() {
         if down {
             *state.selected_index = (*state.selected_index + 1) % state.results.len();
+            scrolled = true;
         }
         if up {
             *state.selected_index =
                 (*state.selected_index + state.results.len() - 1) % state.results.len();
+            scrolled = true;
+        }
+        if page_down {
+            *state.selected_index = (*state.selected_index + 8).min(state.results.len() - 1);
+            scrolled = true;
+        }
+        if page_up {
+            *state.selected_index = state.selected_index.saturating_sub(8);
+            scrolled = true;
         }
         if let Some(item) = state.results.get(*state.selected_index).cloned() {
             let chosen_action = if admin_activate {
@@ -423,6 +448,7 @@ fn handle_keyboard_navigation(
             }
         }
     }
+    scrolled
 }
 
 #[derive(PartialEq, Eq)]
@@ -432,6 +458,7 @@ enum RowClick {
     Activate,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_result_row(
     ui: &mut egui::Ui,
     palette: &ThemePalette,
@@ -439,7 +466,10 @@ fn render_result_row(
     item: &SearchResult,
     is_selected: bool,
     row_height: f32,
+    icon_size: f32,
     density: LayoutDensity,
+    app_icons: &HashMap<String, TextureHandle>,
+    scroll_to_me: bool,
 ) -> RowClick {
     let h = if density == LayoutDensity::Compact {
         (row_height - 12.0).max(36.0)
@@ -449,6 +479,9 @@ fn render_result_row(
     let w = ui.available_width().max(200.0);
 
     let (row_rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::click());
+    if scroll_to_me {
+        ui.scroll_to_rect(row_rect, None);
+    }
 
     // DESIGN.md Archive tile: reversal to charcoal with white text on selection
     let (bg, title_col, sub_col, num_col, match_col) = if is_selected {
@@ -481,17 +514,35 @@ fn render_result_row(
         ui.painter().rect_filled(row_rect, CornerRadius::ZERO, bg);
     }
 
-    // Broad-sans two-digit marker (DESIGN.md process/editorial numbering)
+    // Broad-sans index marker (DESIGN.md process/editorial numbering)
     let marker = format!("{:02}", idx + 1);
     ui.painter().text(
-        egui::pos2(row_rect.left() + 24.0, row_rect.center().y),
+        egui::pos2(row_rect.left() + 18.0, row_rect.center().y),
         egui::Align2::LEFT_CENTER,
         marker,
-        FontId::new(12.0, broad_sans_family()),
+        FontId::new(11.5, broad_sans_family()),
         num_col,
     );
 
-    let text_left = row_rect.left() + 58.0;
+    // Application / entry icon
+    let icon_side = icon_size.clamp(18.0, 28.0);
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(
+            row_rect.left() + 50.0 + icon_side * 0.5,
+            row_rect.center().y,
+        ),
+        Vec2::splat(icon_side),
+    );
+    paint_result_icon(
+        ui.painter(),
+        icon_rect,
+        item,
+        is_selected,
+        palette,
+        app_icons,
+    );
+
+    let text_left = icon_rect.right() + 12.0;
     let right_limit = row_rect.right() - 48.0;
     let clip_rect = egui::Rect::from_min_max(
         egui::pos2(text_left, row_rect.top()),
@@ -590,11 +641,37 @@ fn render_preview_and_actions(
                             .color(palette.ink_muted),
                     );
                     ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(&item.title)
-                            .font(FontId::new(28.0, serif_family()))
-                            .color(palette.ink),
-                    );
+                    let preview_tex = match &item.icon {
+                        IconHint::App { path: Some(p) } => {
+                            let key = p.to_string_lossy();
+                            state.app_icons.get(key.as_ref())
+                        }
+                        _ => None,
+                    };
+                    if let Some(tex) = preview_tex {
+                        ui.horizontal(|ui| {
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
+                            ui.painter().image(
+                                tex.id(),
+                                icon_rect,
+                                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new(&item.title)
+                                    .font(FontId::new(28.0, serif_family()))
+                                    .color(palette.ink),
+                            );
+                        });
+                    } else {
+                        ui.label(
+                            RichText::new(&item.title)
+                                .font(FontId::new(28.0, serif_family()))
+                                .color(palette.ink),
+                        );
+                    }
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(&item.uri_or_payload)
@@ -843,6 +920,129 @@ fn render_capsule_button(
     .corner_radius(palette.capsule_radius)
     .min_size(Vec2::new(72.0, 32.0));
     ui.add(btn)
+}
+
+fn render_close_button(ui: &mut egui::Ui, palette: &ThemePalette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), egui::Sense::click());
+    let fill = if resp.hovered() {
+        palette.canvas_hover
+    } else {
+        palette.capsule_alt_bg
+    };
+    let fg = if resp.hovered() {
+        palette.danger
+    } else {
+        palette.ink
+    };
+    ui.painter().rect(
+        rect,
+        palette.capsule_radius,
+        fill,
+        palette.hairline_stroke(),
+        egui::StrokeKind::Inside,
+    );
+    let r = 4.5;
+    let c = rect.center();
+    let stroke = Stroke::new(1.5, fg);
+    ui.painter().line_segment(
+        [egui::pos2(c.x - r, c.y - r), egui::pos2(c.x + r, c.y + r)],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [egui::pos2(c.x + r, c.y - r), egui::pos2(c.x - r, c.y + r)],
+        stroke,
+    );
+    resp.on_hover_text("Close (Esc)")
+}
+
+fn paint_result_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    item: &SearchResult,
+    is_selected: bool,
+    palette: &ThemePalette,
+    app_icons: &HashMap<String, TextureHandle>,
+) {
+    if let IconHint::App { path: Some(p) } = &item.icon {
+        let key = p.to_string_lossy();
+        if let Some(tex) = app_icons.get(key.as_ref()) {
+            painter.image(
+                tex.id(),
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            return;
+        }
+    }
+
+    let fg = if is_selected {
+        palette.capsule_ink
+    } else {
+        palette.ink_muted
+    };
+    let stroke = Stroke::new(1.3, fg);
+    match &item.icon {
+        IconHint::Folder => {
+            let body = rect.shrink2(Vec2::new(2.0, 4.0));
+            painter.rect_stroke(
+                body,
+                CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            let tab_y = body.top() - 2.5;
+            painter.line_segment(
+                [
+                    egui::pos2(body.left() + 1.0, tab_y),
+                    egui::pos2(body.left() + body.width() * 0.45, tab_y),
+                ],
+                stroke,
+            );
+        }
+        IconHint::File { .. } => {
+            let doc = rect.shrink2(Vec2::new(4.0, 2.0));
+            painter.rect_stroke(doc, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            let y1 = doc.top() + doc.height() * 0.38;
+            let y2 = doc.top() + doc.height() * 0.64;
+            painter.line_segment(
+                [
+                    egui::pos2(doc.left() + 3.0, y1),
+                    egui::pos2(doc.right() - 3.0, y1),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(doc.left() + 3.0, y2),
+                    egui::pos2(doc.right() - 5.0, y2),
+                ],
+                stroke,
+            );
+        }
+        _ => {
+            let badge = rect.shrink(1.5);
+            painter.rect_stroke(
+                badge,
+                CornerRadius::same(5),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            let initial = item
+                .title
+                .chars()
+                .next()
+                .map(|c| c.to_ascii_uppercase().to_string())
+                .unwrap_or_else(|| "A".to_string());
+            painter.text(
+                badge.center(),
+                egui::Align2::CENTER_CENTER,
+                initial,
+                FontId::new(11.0, broad_sans_family()),
+                fg,
+            );
+        }
+    }
 }
 
 fn render_two_hairline_menu_button(ui: &mut egui::Ui, palette: &ThemePalette) -> egui::Response {

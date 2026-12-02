@@ -11,7 +11,9 @@ DIST_DIR="$ROOT_DIR/dist"
 (
   cd "$DIST_DIR"
   rm -f SHA256SUMS.windows.txt SHA256SUMS.rpm.txt SHA256SUMS.deb.txt
-  sha256sum aqiro aqiro.exe aqiro-*-windows-x86_64-portable.zip aqiro-*.rpm aqiro_*.deb > SHA256SUMS.txt
+  shopt -s nullglob
+  FILES=(aqiro aqiro.exe AQIRO-Portable-*-x64.zip AQIRO-Setup-*-x64.exe aqiro-*.rpm aqiro_*.deb)
+  sha256sum "${FILES[@]}" > SHA256SUMS.txt
 )
 
 echo ""

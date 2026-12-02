@@ -8,6 +8,7 @@ license.workspace = true
 chrono.workspace = true
 eframe.workspace = true
 egui.workspace = true
+image.workspace = true
 aqiro-core.workspace = true
 aqiro-indexer.workspace = true
 aqiro-platform.workspace = true

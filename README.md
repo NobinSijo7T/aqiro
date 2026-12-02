@@ -33,10 +33,18 @@ cargo run -p aqiro
 
 - `./scripts/dev.sh` — runs formatting check, Clippy, tests, and launches AQIRO locally.
 - `./scripts/check-windows-gnu.sh` — runs Windows GNU Clippy + build check.
-- `./scripts/build-windows.sh` — builds stripped Windows release executable (`dist/aqiro.exe`) and portable ZIP (`dist/aqiro-<version>-windows-x86_64-portable.zip`).
+- `./scripts/build-windows.sh` — builds stripped Windows release executable (`dist/aqiro.exe`), stages runtime assets, builds `dist/AQIRO-Portable-<version>-x64.zip`, and compiles `installer/windows/aqiro.iss` when Inno Setup (`iscc`) is available.
+- `python3 scripts/verify-windows-pe.py dist/aqiro.exe` — verifies Windows GUI subsystem (`Subsystem=2`), `asInvoker` manifest, embedded icon, and version resources.
 - `./scripts/build-linux-rpm.sh` — builds stripped Linux release binary (`dist/aqiro`) and RPM package (`dist/aqiro-<version>-1.x86_64.rpm`).
 - `./scripts/build-linux-deb.sh` — builds stripped Linux release binary (`dist/aqiro`) and Debian package (`dist/aqiro_<version>_amd64.deb`).
-- `./scripts/build-all.sh` — builds Windows (`exe` + `zip`) and Linux (binary + `rpm` + `deb`) artifacts into `dist/` and generates `dist/SHA256SUMS.txt`.
+- `./scripts/build-all.sh` — builds Windows and Linux artifacts into `dist/` and generates `dist/SHA256SUMS.txt`.
+
+## Windows Installation & Data Layout
+
+- **Installer script**: `installer/windows/aqiro.iss` (Inno Setup 6, compiled on `windows-latest` via `.github/workflows/release.yml` into `AQIRO-Setup-<version>-x64.exe`).
+- **Install location**: `{autopf}\AQIRO` (`C:\Program Files\AQIRO\`) with `asInvoker` manifest for standard-user execution.
+- **User data (`%LOCALAPPDATA%\AQIRO\`)**: `config\`, `database\`, `index\`, `cache\`, and rotating `logs\`.
+- **Developer console logging (Windows)**: `cargo build -p aqiro --features dev-console --target x86_64-pc-windows-msvc` attaches to a parent terminal when available without changing the GUI subsystem.
 
 ## CLI Usage
 
@@ -44,3 +52,4 @@ cargo run -p aqiro
 - `aqiro --hidden` — starts minimized/hidden in the background, waiting for the global hotkey (`Alt + Space`) or `--toggle`.
 - `aqiro --toggle` — toggles an already-running instance via local IPC.
 - `aqiro --settings` — opens directly on the Settings view.
+- `aqiro --quit` — gracefully closes an already-running instance via local IPC.

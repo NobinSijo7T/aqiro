@@ -19,6 +19,15 @@ pub struct HotkeyHandle {
 }
 
 impl HotkeyHandle {
+    pub fn empty() -> Self {
+        Self {
+            manager: None,
+            hotkey: None,
+            portal_rx: None,
+            status: HotkeyStatus::Failed("no hotkey registered".to_string()),
+        }
+    }
+
     pub fn hotkey_id(&self) -> Option<u32> {
         self.hotkey.map(|hk| hk.id())
     }
@@ -195,19 +204,25 @@ pub fn register_global_hotkey(spec: &str) -> HotkeyHandle {
                     status,
                 }
             }
-            Err(err) => HotkeyHandle {
-                manager: Some(manager),
+            Err(err) => {
+                tracing::warn!(%spec, %err, "failed to register global hotkey");
+                HotkeyHandle {
+                    manager: Some(manager),
+                    hotkey: None,
+                    portal_rx: None,
+                    status: HotkeyStatus::Failed(format!("failed to register '{spec}': {err}")),
+                }
+            }
+        },
+        Err(err) => {
+            tracing::warn!(%spec, %err, "hotkey manager init failed");
+            HotkeyHandle {
+                manager: None,
                 hotkey: None,
                 portal_rx: None,
-                status: HotkeyStatus::Failed(format!("failed to register '{spec}': {err}")),
-            },
-        },
-        Err(err) => HotkeyHandle {
-            manager: None,
-            hotkey: None,
-            portal_rx: None,
-            status: HotkeyStatus::Failed(format!("hotkey manager init failed: {err}")),
-        },
+                status: HotkeyStatus::Failed(format!("hotkey manager init failed: {err}")),
+            }
+        }
     }
 }
 

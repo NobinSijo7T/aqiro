@@ -1,5 +1,5 @@
 // Hallmark · shape: app screen · genre: editorial · theme: Wallpaper Projects (DESIGN.md locked) · v2.0.0
-// Critique: Replaced dark glassmorphism, colored icon tiles, and rounded floating cards with warm ivory #fbf9f3, charcoal #1e1e1e, 1px hairline rules, 20px action capsules, and Instrument Serif / Archivo Expanded / IBM Plex Mono hierarchy.
+// Critique: Warm ivory #fbf9f3, charcoal #1e1e1e, white #ffffff, and terracotta/caramel/espresso accents drawn from the AQIRO icon and onboarding artwork.
 
 use aqiro_core::{AppConfig, ThemeMode};
 use egui::{Color32, CornerRadius, Stroke};
@@ -10,6 +10,7 @@ pub struct ThemePalette {
     // Locked DESIGN.md surface & ink tokens
     pub canvas: Color32,          // #fbf9f3 (light) / #1e1e1e (dark)
     pub canvas_hover: Color32,    // subtle warm tint on hover
+    pub parchment: Color32,       // subtle warm editorial band (#f2ece1 / #262320)
     pub ink: Color32,             // #1e1e1e (light) / #fbf9f3 (dark)
     pub ink_muted: Color32,       // subdued ink for paths & hints
     pub reverse: Color32,         // #ffffff (reversed text & light capsules)
@@ -22,7 +23,11 @@ pub struct ThemePalette {
     pub capsule_alt_bg: Color32,  // light capsule fill (#ffffff)
     pub capsule_alt_ink: Color32, // light capsule ink (#1e1e1e)
     pub accent: Color32,          // configurable highlight / match accent
-    pub danger: Color32,          // restrained terracotta-red for destructive confirmations
+    // AQIRO artwork-derived warm editorial accents
+    pub terracotta: Color32, // #b8472a sun accent
+    pub caramel: Color32,    // #b98a5c warm ribbon accent
+    pub espresso: Color32,   // #3b241a deep brown
+    pub danger: Color32,     // restrained terracotta-red for destructive confirmations
     pub panel_radius: CornerRadius,
     pub capsule_radius: CornerRadius,
     pub font_size: f32,
@@ -43,6 +48,10 @@ impl ThemePalette {
         let capsule_radius = CornerRadius::same(20);
         let font_size = config.appearance.font_size.clamp(12.0, 18.0);
 
+        let terracotta = Color32::from_rgb(184, 71, 42);
+        let caramel = Color32::from_rgb(185, 138, 92);
+        let espresso = Color32::from_rgb(59, 36, 26);
+
         if is_dark {
             let charcoal = Color32::from_rgba_unmultiplied(30, 30, 30, alpha);
             let ivory = Color32::from_rgb(251, 249, 243);
@@ -56,18 +65,22 @@ impl ThemePalette {
                 is_dark: true,
                 canvas: charcoal,
                 canvas_hover: Color32::from_rgba_unmultiplied(44, 43, 41, alpha),
+                parchment: Color32::from_rgb(38, 35, 32),
                 ink: ivory,
-                ink_muted: Color32::from_rgb(168, 164, 156),
+                ink_muted: Color32::from_rgb(176, 170, 160),
                 reverse: Color32::from_rgb(30, 30, 30),
                 closing_bg: Color32::from_rgb(18, 18, 18),
                 closing_ink: white,
                 closing_muted: Color32::from_rgb(176, 173, 166),
-                rule: Color32::from_rgba_unmultiplied(251, 249, 243, 55),
+                rule: Color32::from_rgba_unmultiplied(251, 249, 243, 60),
                 capsule_bg: white,
                 capsule_ink: Color32::from_rgb(30, 30, 30),
                 capsule_alt_bg: charcoal,
                 capsule_alt_ink: white,
                 accent,
+                terracotta: Color32::from_rgb(206, 94, 62),
+                caramel,
+                espresso,
                 danger: Color32::from_rgb(214, 92, 74),
                 panel_radius,
                 capsule_radius,
@@ -81,8 +94,9 @@ impl ThemePalette {
                 is_dark: false,
                 canvas: ivory,
                 canvas_hover: Color32::from_rgba_unmultiplied(240, 236, 226, alpha),
+                parchment: Color32::from_rgb(242, 236, 225),
                 ink: charcoal,
-                ink_muted: Color32::from_rgb(104, 100, 93),
+                ink_muted: Color32::from_rgb(96, 89, 80),
                 reverse: white,
                 closing_bg: charcoal,
                 closing_ink: white,
@@ -93,6 +107,9 @@ impl ThemePalette {
                 capsule_alt_bg: white,
                 capsule_alt_ink: charcoal,
                 accent: Color32::from_rgb(ar, ag, ab),
+                terracotta,
+                caramel,
+                espresso,
                 danger: Color32::from_rgb(176, 48, 36),
                 panel_radius,
                 capsule_radius,
@@ -115,8 +132,8 @@ impl ThemePalette {
         visuals.window_fill = self.canvas;
         visuals.window_stroke = self.hairline_stroke();
         visuals.window_corner_radius = self.panel_radius;
-        visuals.selection.bg_fill = self.ink;
-        visuals.selection.stroke = Stroke::new(1.0, self.ink);
+        visuals.selection.bg_fill = self.capsule_bg;
+        visuals.selection.stroke = Stroke::new(1.0, self.capsule_ink);
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.ink);
         visuals.widgets.noninteractive.bg_stroke = self.hairline_stroke();
         visuals.widgets.inactive.bg_fill = self.capsule_alt_bg;

@@ -20,6 +20,9 @@ pub enum SettingsCommand {
     RebuildIndex,
     ReapplyHotkey,
     InstallDesktopShortcut,
+    SetStartupEnabled(bool),
+    ReopenOnboarding,
+    OpenLogsDir,
 }
 
 pub struct SettingsViewState<'a> {
@@ -30,6 +33,7 @@ pub struct SettingsViewState<'a> {
     pub index_stats: &'a IndexStats,
     pub apps_count: usize,
     pub hotkey_status: &'a str,
+    pub startup_status: Option<&'a str>,
 }
 
 pub fn render_settings_view(
@@ -44,6 +48,7 @@ pub fn render_settings_view(
     let index_stats = state.index_stats;
     let apps_count = state.apps_count;
     let hotkey_status = state.hotkey_status;
+    let startup_status = state.startup_status;
 
     let mut cmds = Vec::new();
 
@@ -144,9 +149,14 @@ pub fn render_settings_view(
                             apps_count,
                             &mut cmds,
                         ),
-                        SettingsTab::Behavior => {
-                            render_behavior_tab(ui, palette, config, hotkey_status, &mut cmds)
-                        }
+                        SettingsTab::Behavior => render_behavior_tab(
+                            ui,
+                            palette,
+                            config,
+                            hotkey_status,
+                            startup_status,
+                            &mut cmds,
+                        ),
                     }
                 });
             });
@@ -409,6 +419,7 @@ fn render_behavior_tab(
     palette: &ThemePalette,
     config: &mut AppConfig,
     hotkey_status: &str,
+    startup_status: Option<&str>,
     cmds: &mut Vec<SettingsCommand>,
 ) {
     section_title(ui, palette, "Shortcuts & Behavior");
@@ -441,8 +452,24 @@ fn render_behavior_tab(
             .color(palette.ink_muted),
     );
     ui.add_space(12.0);
+    if ui
+        .checkbox(&mut config.behavior.start_on_login, "Start AQIRO at Login")
+        .changed()
+    {
+        cmds.push(SettingsCommand::SetStartupEnabled(
+            config.behavior.start_on_login,
+        ));
+    }
+    if let Some(status) = startup_status {
+        ui.label(
+            RichText::new(status)
+                .font(FontId::new(11.0, mono_family()))
+                .color(palette.ink_muted),
+        );
+    }
+    ui.add_space(10.0);
     ui.add(
-        egui::Slider::new(&mut config.behavior.max_results, 10..=100).text("Max Search Results"),
+        egui::Slider::new(&mut config.behavior.max_results, 10..=500).text("Max Search Results"),
     );
     ui.add(
         egui::Slider::new(&mut config.behavior.search_debounce_ms, 0..=250)
@@ -457,6 +484,27 @@ fn render_behavior_tab(
         &mut config.behavior.track_usage_history,
         "Track Usage Frequency for Smarter Ranking",
     );
+    ui.add_space(12.0);
+    if render_capsule(ui, palette, "RE-OPEN ONBOARDING", false).clicked() {
+        cmds.push(SettingsCommand::ReopenOnboarding);
+    }
+
+    ui.add_space(16.0);
+    draw_hairline(ui, palette.rule);
+    ui.add_space(12.0);
+    section_title(ui, palette, "Diagnostics & Logs");
+    ui.label(
+        RichText::new(format!(
+            "Log directory: {}",
+            AppConfig::logs_dir().display()
+        ))
+        .font(FontId::new(11.5, mono_family()))
+        .color(palette.ink_muted),
+    );
+    ui.add_space(8.0);
+    if render_capsule(ui, palette, "OPEN LOGS FOLDER", false).clicked() {
+        cmds.push(SettingsCommand::OpenLogsDir);
+    }
 }
 
 fn section_title(ui: &mut egui::Ui, palette: &ThemePalette, text: &str) {

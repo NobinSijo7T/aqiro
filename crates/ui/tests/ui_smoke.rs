@@ -3,7 +3,9 @@ use aqiro_core::{
     ResultCategory, SearchResult,
 };
 use aqiro_indexer::IndexStats;
+use aqiro_ui::assets::BrandAssets;
 use aqiro_ui::fonts::install_editorial_fonts;
+use aqiro_ui::onboarding::{OnboardingState, OnboardingStep, render_onboarding_view};
 use aqiro_ui::theme::ThemePalette;
 use aqiro_ui::views::launcher::{LauncherViewState, render_launcher_view};
 use aqiro_ui::views::settings::{SettingsTab, SettingsViewState, render_settings_view};
@@ -55,6 +57,7 @@ fn renders_launcher_and_settings_frames_cleanly() {
     let mut request_focus = true;
     let mut preview_path = None;
     let mut preview_text = None;
+    let app_icons = std::collections::HashMap::new();
 
     let mut output = ctx.run_ui(RawInput::default(), |ui| {
         let mut state = LauncherViewState {
@@ -78,6 +81,7 @@ fn renders_launcher_and_settings_frames_cleanly() {
             request_focus_input: &mut request_focus,
             preview_cache_path: &mut preview_path,
             preview_cache_text: &mut preview_text,
+            app_icons: &app_icons,
         };
         let cmds = render_launcher_view(ui, &palette, &mut state);
         assert!(cmds.is_empty());
@@ -111,6 +115,7 @@ fn renders_launcher_and_settings_frames_cleanly() {
                 index_stats: &stats,
                 apps_count: 35,
                 hotkey_status: "Active",
+                startup_status: None,
             };
             let cmds = render_settings_view(ui, &palette, &mut s);
             assert!(cmds.is_empty());
@@ -145,10 +150,80 @@ fn renders_launcher_and_settings_frames_cleanly() {
             request_focus_input: &mut request_focus,
             preview_cache_path: &mut preview_path,
             preview_cache_text: &mut preview_text,
+            app_icons: &app_icons,
         };
         let cmds = render_launcher_view(ui, &dark_palette, &mut state);
         assert!(cmds.is_empty());
     });
     assert!(!dark_out.shapes.is_empty());
     dark_out.textures_delta.clear();
+}
+
+#[test]
+fn renders_all_onboarding_screens_and_assets_cleanly() {
+    let ctx = egui::Context::default();
+    install_editorial_fonts(&ctx);
+    let mut cfg = AppConfig::default();
+    let mut state = OnboardingState::from_config(&cfg);
+    let mut assets = BrandAssets::default();
+
+    assert!(assets.bg_texture(&ctx).is_some());
+    assert!(assets.logo_texture(&ctx).is_some());
+
+    let raw = || RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(920.0, 600.0),
+        )),
+        ..Default::default()
+    };
+
+    // Welcome (normal + reduced motion + explore overlay)
+    for (reduced, explore) in [(false, false), (true, false), (true, true)] {
+        state.step = OnboardingStep::Welcome;
+        state.explore_open = explore;
+        let palette = ThemePalette::from_config(&cfg, &ctx);
+        let mut out = ctx.run_ui(raw(), |ui| {
+            let cmds = render_onboarding_view(
+                ui,
+                &palette,
+                &mut cfg,
+                &mut state,
+                &mut assets,
+                reduced,
+                "Active global shortcut: Alt+Space",
+            );
+            assert!(cmds.is_empty());
+        });
+        assert!(!out.shapes.is_empty());
+        out.textures_delta.clear();
+    }
+
+    // Remaining steps (Startup, SearchScope, Personalize, Ready)
+    for step in [
+        OnboardingStep::Startup,
+        OnboardingStep::SearchScope,
+        OnboardingStep::Personalize,
+        OnboardingStep::Ready,
+    ] {
+        state.step = step;
+        state.explore_open = false;
+        let palette = ThemePalette::from_config(&cfg, &ctx);
+        let mut out = ctx.run_ui(raw(), |ui| {
+            let cmds = render_onboarding_view(
+                ui,
+                &palette,
+                &mut cfg,
+                &mut state,
+                &mut assets,
+                true,
+                "Active global shortcut: Alt+Space",
+            );
+            assert!(cmds.is_empty());
+        });
+        assert!(!out.shapes.is_empty());
+        out.textures_delta.clear();
+    }
+
+    assets.release_onboarding_bg();
 }

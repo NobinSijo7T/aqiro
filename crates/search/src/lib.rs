@@ -134,7 +134,12 @@ impl SearchEngine {
                 .total_cmp(&a.combined_score())
                 .then_with(|| a.title.cmp(&b.title))
         });
-        merged.truncate(config.behavior.max_results.max(1));
+        let browse_all_apps = (raw_query.trim().is_empty()
+            && matches!(active_tab, CategoryFilter::All | CategoryFilter::Apps))
+            || active_tab == CategoryFilter::Apps;
+        if !browse_all_apps {
+            merged.truncate(config.behavior.max_results.max(1));
+        }
 
         SearchResponse {
             generation,

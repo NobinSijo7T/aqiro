@@ -1,40 +1,59 @@
+use crate::assets::BrandAssets;
 use crate::fonts::install_editorial_fonts;
+use crate::onboarding::{
+    OnboardingCommand, OnboardingState, OnboardingStep, render_onboarding_view,
+};
 use crate::theme::ThemePalette;
 use crate::views::launcher::{LauncherUiCommand, LauncherViewState, render_launcher_view};
 use crate::views::settings::{
     SettingsCommand, SettingsTab, SettingsViewState, render_settings_view,
 };
-use aqiro_core::{ActionKind, AppConfig, CategoryFilter, ResultAction, SearchResult, UsageStore};
+use aqiro_core::{
+    ActionKind, AppConfig, CategoryFilter, IconHint, ResultAction, SearchResult, UsageStore,
+};
 use aqiro_indexer::{FileIndex, LiveFileWatcher};
 use aqiro_platform::{
-    HotkeyHandle, HotkeyStatus, IpcCommand, IpcListener, apply_native_window_effects,
-    execute_action, install_desktop_shortcut_binding, register_global_hotkey,
+    HotkeyHandle, HotkeyStatus, IpcCommand, IpcListener, StartupRegistrationState,
+    apply_native_window_effects, execute_action, install_desktop_shortcut_binding,
+    parse_hotkey_string, prefers_reduced_motion, query_launch_at_login, register_global_hotkey,
+    set_launch_at_login,
 };
 use aqiro_providers::AppProvider;
 use aqiro_search::{SearchEngine, SearchResponse};
 use eframe::egui;
-use egui::{Color32, Key, Margin, Shadow, Vec2, ViewportCommand};
+use egui::{
+    Color32, ColorImage, Key, Margin, Shadow, TextureHandle, TextureOptions, Vec2, ViewportCommand,
+};
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use raw_window_handle::HasWindowHandle;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc as tokio_mpsc;
 use tray_icon::TrayIcon;
 use tray_icon::menu::{MenuEvent, MenuId};
 
+pub const ONBOARDING_WINDOW_WIDTH: f32 = 920.0;
+pub const ONBOARDING_WINDOW_HEIGHT: f32 = 600.0;
+
 pub struct LauncherLaunchArgs {
     pub start_visible: bool,
     pub start_in_settings: bool,
+    pub start_in_onboarding: bool,
     pub quit_on_escape: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActiveScreen {
+    Onboarding,
     Launcher,
     Settings,
 }
+
+type IconLoadResult = (String, Option<(Vec<u8>, u32, u32)>);
 
 struct PendingConfirmation {
     result: SearchResult,
@@ -79,6 +98,15 @@ pub struct LauncherApp {
     preview_cache_text: Option<String>,
     new_dir_input: String,
     new_excl_input: String,
+
+    brand_assets: BrandAssets,
+    app_icons: HashMap<String, TextureHandle>,
+    icon_requested: HashSet<String>,
+    icon_req_tx: Sender<(String, PathBuf)>,
+    icon_res_rx: Receiver<IconLoadResult>,
+    onboarding_state: OnboardingState,
+    startup_status_msg: Option<String>,
+    reduced_motion_os: bool,
 }
 
 impl LauncherApp {
@@ -97,9 +125,42 @@ impl LauncherApp {
     ) -> Self {
         let (search_tx, search_rx) = tokio_mpsc::unbounded_channel();
         let (ipc_tx, ipc_rx) = channel();
+        let (icon_req_tx, icon_req_rx) = channel::<(String, PathBuf)>();
+        let (icon_res_tx, icon_res_rx) = channel::<IconLoadResult>();
+        let _ = std::thread::Builder::new()
+            .name("aqiro-icon-loader".to_string())
+            .spawn(move || {
+                while let Ok((key, path)) = icon_req_rx.recv() {
+                    let rgba = crate::assets::decode_app_icon_rgba(&path);
+                    if icon_res_tx.send((key, rgba)).is_err() {
+                        break;
+                    }
+                }
+            });
         let ipc_listener = IpcListener::start(ipc_tx);
         let hotkey_handle = register_global_hotkey(&config.hotkeys.toggle_launcher);
-        let file_watcher = LiveFileWatcher::start(file_index.clone(), config.search.clone());
+        let reduced_motion_os = prefers_reduced_motion();
+        let file_watcher = if !launch.start_in_onboarding && config.search.enable_file_provider {
+            LiveFileWatcher::start(file_index.clone(), config.search.clone())
+        } else {
+            None
+        };
+
+        let initial_screen = if launch.start_in_onboarding {
+            ActiveScreen::Onboarding
+        } else if launch.start_in_settings {
+            ActiveScreen::Settings
+        } else {
+            ActiveScreen::Launcher
+        };
+
+        let onboarding_state = OnboardingState::from_config(&config);
+        let startup_status_msg = match query_launch_at_login() {
+            Ok(StartupRegistrationState::Enabled(msg)) => Some(msg),
+            Ok(StartupRegistrationState::Disabled(_)) => None,
+            Ok(StartupRegistrationState::Unsupported(msg)) => Some(msg),
+            Err(err) => Some(err.to_string()),
+        };
 
         install_editorial_fonts(&cc.egui_ctx);
         let palette = ThemePalette::from_config(&config, &cc.egui_ctx);
@@ -122,11 +183,7 @@ impl LauncherApp {
             tray_toggle_id: tray_ids.as_ref().map(|t| t.0.clone()),
             tray_settings_id: tray_ids.as_ref().map(|t| t.1.clone()),
             tray_quit_id: tray_ids.as_ref().map(|t| t.2.clone()),
-            screen: if launch.start_in_settings {
-                ActiveScreen::Settings
-            } else {
-                ActiveScreen::Launcher
-            },
+            screen: initial_screen,
             settings_tab: SettingsTab::Appearance,
             is_visible: launch.start_visible,
             quit_on_escape: launch.quit_on_escape,
@@ -136,7 +193,7 @@ impl LauncherApp {
             selected_index: 0,
             last_elapsed_ms: 0.0,
             show_actions_drawer: false,
-            request_focus_input: launch.start_visible,
+            request_focus_input: launch.start_visible && initial_screen == ActiveScreen::Launcher,
             pending_confirm: None,
             status_banner: None,
             debounce_deadline: None,
@@ -146,11 +203,19 @@ impl LauncherApp {
             preview_cache_text: None,
             new_dir_input: String::new(),
             new_excl_input: String::new(),
+            brand_assets: BrandAssets::default(),
+            app_icons: HashMap::new(),
+            icon_requested: HashSet::new(),
+            icon_req_tx,
+            icon_res_rx,
+            onboarding_state,
+            startup_status_msg,
+            reduced_motion_os,
         };
 
-        if launch.start_visible {
+        if launch.start_visible && app.screen == ActiveScreen::Launcher {
             app.dispatch_search();
-        } else {
+        } else if !launch.start_visible {
             cc.egui_ctx
                 .send_viewport_cmd(ViewportCommand::Visible(false));
         }
@@ -193,12 +258,117 @@ impl LauncherApp {
         ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
         if visible {
             ctx.send_viewport_cmd(ViewportCommand::Focus);
-            self.request_focus_input = true;
-            self.dispatch_search();
+            if self.screen == ActiveScreen::Launcher {
+                self.request_focus_input = true;
+                self.dispatch_search();
+            }
         } else {
             self.pending_confirm = None;
             self.show_actions_drawer = false;
         }
+    }
+
+    fn is_reduced_motion(&self) -> bool {
+        self.reduced_motion_os
+            || !self.config.appearance.show_animations
+            || self.config.onboarding.reduced_motion_override == Some(true)
+    }
+
+    fn apply_startup_registration(&mut self, enabled: bool) -> (bool, String) {
+        let outcome = match set_launch_at_login(enabled) {
+            Ok(StartupRegistrationState::Enabled(msg)) => {
+                self.config.behavior.start_on_login = true;
+                (true, msg)
+            }
+            Ok(StartupRegistrationState::Disabled(msg)) => {
+                self.config.behavior.start_on_login = false;
+                (true, msg)
+            }
+            Ok(StartupRegistrationState::Unsupported(reason)) => {
+                self.config.behavior.start_on_login = false;
+                (false, reason)
+            }
+            Err(err) => {
+                self.config.behavior.start_on_login = false;
+                (false, format!("Startup registration error: {err}"))
+            }
+        };
+        self.startup_status_msg = Some(outcome.1.clone());
+        let _ = self.config.save();
+        outcome
+    }
+
+    fn apply_hotkey_setting(&mut self, spec: &str) -> (bool, String) {
+        let trimmed = spec.trim();
+        if let Err(err) = parse_hotkey_string(trimmed) {
+            return (false, format!("Invalid shortcut: {err}"));
+        }
+
+        // Drop the previous hotkey registration before registering the new one so
+        // re-applying the same shortcut (e.g. Alt+Space) does not self-collide.
+        self.hotkey_handle = HotkeyHandle::empty();
+        self.hotkey_handle = register_global_hotkey(trimmed);
+        self.config.hotkeys.toggle_launcher = trimmed.to_string();
+        let _ = self.config.save();
+
+        match &self.hotkey_handle.status {
+            HotkeyStatus::Registered(s) => (true, format!("Active global shortcut: {s}")),
+            HotkeyStatus::WaylandPortal(s) => (
+                true,
+                format!("Saved {s} via Wayland GlobalShortcuts portal."),
+            ),
+            HotkeyStatus::UnavailableWayland(msg) => (true, format!("Saved \"{trimmed}\" ({msg})")),
+            HotkeyStatus::Failed(err) => {
+                (false, format!("Could not register \"{trimmed}\": {err}"))
+            }
+        }
+    }
+
+    fn finish_onboarding(&mut self, ctx: &egui::Context) {
+        if self.config.behavior.start_on_login {
+            let feedback = self.apply_startup_registration(true);
+            self.onboarding_state.startup_feedback = Some(feedback);
+        } else {
+            let _ = set_launch_at_login(false);
+        }
+
+        let target_hotkey = self.config.hotkeys.toggle_launcher.clone();
+        let already_active = matches!(
+            &self.hotkey_handle.status,
+            HotkeyStatus::Registered(s) if s.eq_ignore_ascii_case(target_hotkey.trim())
+        );
+        if !already_active && parse_hotkey_string(&target_hotkey).is_ok() {
+            self.hotkey_handle = HotkeyHandle::empty();
+            self.hotkey_handle = register_global_hotkey(&target_hotkey);
+        }
+
+        self.config.onboarding.onboarding_completed = true;
+        self.config.onboarding.last_completed_step = OnboardingStep::Ready.index();
+        let _ = self.config.save();
+
+        if self.config.search.enable_app_provider {
+            self.app_provider.spawn_refresh();
+        }
+        if self.config.search.enable_file_provider {
+            self.file_index.spawn_rebuild(self.config.search.clone());
+            if let Some(w) = &self.file_watcher {
+                w.reconfigure(&self.config.search.indexed_directories);
+            } else {
+                self.file_watcher =
+                    LiveFileWatcher::start(self.file_index.clone(), self.config.search.clone());
+            }
+        }
+
+        self.brand_assets.release_onboarding_bg();
+        self.screen = ActiveScreen::Launcher;
+        self.effects_applied = false;
+        self.request_focus_input = true;
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
+            self.config.layout.window_width,
+            self.config.layout.window_height,
+        )));
+        self.dispatch_search();
+        ctx.request_repaint();
     }
 
     fn toggle_visible(&mut self, ctx: &egui::Context) {
@@ -210,7 +380,19 @@ impl LauncherApp {
         self.status_banner = Some((msg.into(), Instant::now() + Duration::from_secs(3)));
     }
 
+    fn queue_missing_icons(&mut self) {
+        for item in &self.results {
+            if let IconHint::App { path: Some(path) } = &item.icon {
+                let key = path.to_string_lossy().into_owned();
+                if self.icon_requested.insert(key.clone()) {
+                    let _ = self.icon_req_tx.send((key, path.clone()));
+                }
+            }
+        }
+    }
+
     fn poll_background_events(&mut self, ctx: &egui::Context) {
+        let mut results_updated = false;
         while let Ok(resp) = self.search_rx.try_recv() {
             if resp.generation == self.search_engine.current_generation() {
                 self.results = resp.results;
@@ -218,7 +400,28 @@ impl LauncherApp {
                 if self.selected_index >= self.results.len() {
                     self.selected_index = 0;
                 }
+                results_updated = true;
             }
+        }
+        if results_updated {
+            self.queue_missing_icons();
+        }
+
+        let mut loaded_icons = false;
+        while let Ok((key, decoded)) = self.icon_res_rx.try_recv() {
+            if let Some((rgba, w, h)) = decoded {
+                let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                let tex = ctx.load_texture(
+                    format!("aqiro_app_icon::{key}"),
+                    img,
+                    TextureOptions::LINEAR,
+                );
+                self.app_icons.insert(key, tex);
+                loaded_icons = true;
+            }
+        }
+        if loaded_icons {
+            ctx.request_repaint();
         }
 
         while let Ok(cmd) = self.ipc_rx.try_recv() {
@@ -228,6 +431,12 @@ impl LauncherApp {
                 IpcCommand::OpenSettings => {
                     self.screen = ActiveScreen::Settings;
                     self.set_visible(ctx, true);
+                }
+                IpcCommand::Quit => {
+                    tracing::info!("received IPC quit command; shutting down cleanly");
+                    let _ = self.config.save();
+                    self.file_watcher = None;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }
         }
@@ -348,6 +557,16 @@ impl eframe::App for LauncherApp {
         if esc_pressed {
             if self.pending_confirm.is_some() {
                 self.pending_confirm = None;
+            } else if self.screen == ActiveScreen::Onboarding {
+                if self.onboarding_state.capturing_shortcut {
+                    self.onboarding_state.capturing_shortcut = false;
+                } else if self.onboarding_state.explore_open {
+                    self.onboarding_state.explore_open = false;
+                } else if self.quit_on_escape {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                } else {
+                    self.set_visible(&ctx, false);
+                }
             } else if self.screen == ActiveScreen::Settings {
                 self.screen = ActiveScreen::Launcher;
                 self.request_focus_input = true;
@@ -361,11 +580,18 @@ impl eframe::App for LauncherApp {
         }
 
         // Keep window dimensions synced with layout config and remember position
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
-            self.config.layout.window_width,
-            self.config.layout.window_height,
-        )));
-        if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
+        let target_size = if self.screen == ActiveScreen::Onboarding {
+            Vec2::new(ONBOARDING_WINDOW_WIDTH, ONBOARDING_WINDOW_HEIGHT)
+        } else {
+            Vec2::new(
+                self.config.layout.window_width,
+                self.config.layout.window_height,
+            )
+        };
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(target_size));
+        if self.screen != ActiveScreen::Onboarding
+            && let Some(outer) = ctx.input(|i| i.viewport().outer_rect)
+        {
             self.config.layout.remembered_x = Some(outer.min.x);
             self.config.layout.remembered_y = Some(outer.min.y);
         }
@@ -404,6 +630,49 @@ impl eframe::App for LauncherApp {
                 }
 
                 match self.screen {
+                    ActiveScreen::Onboarding => {
+                        let reduced_motion = self.is_reduced_motion();
+                        let hotkey_detail = self.hotkey_detail();
+                        let cmds = render_onboarding_view(
+                            ui,
+                            &palette,
+                            &mut self.config,
+                            &mut self.onboarding_state,
+                            &mut self.brand_assets,
+                            reduced_motion,
+                            &hotkey_detail,
+                        );
+                        for cmd in cmds {
+                            match cmd {
+                                OnboardingCommand::StepChanged(step) => {
+                                    self.config.onboarding.last_completed_step = step.index();
+                                    let _ = self.config.save();
+                                }
+                                OnboardingCommand::SetStartupEnabled(enabled) => {
+                                    let feedback = self.apply_startup_registration(enabled);
+                                    self.onboarding_state.startup_feedback = Some(feedback);
+                                }
+                                OnboardingCommand::ApplyHotkey(spec) => {
+                                    let feedback = self.apply_hotkey_setting(&spec);
+                                    self.onboarding_state.shortcut_feedback = Some(feedback);
+                                }
+                                OnboardingCommand::RestoreDefaultHotkey => {
+                                    let feedback = self.apply_hotkey_setting("Alt+Space");
+                                    self.onboarding_state.shortcut_feedback = Some(feedback);
+                                }
+                                OnboardingCommand::ThemeChanged => {
+                                    self.effects_applied = false;
+                                    let _ = self.config.save();
+                                }
+                                OnboardingCommand::SaveProgress => {
+                                    let _ = self.config.save();
+                                }
+                                OnboardingCommand::CompleteOnboarding => {
+                                    self.finish_onboarding(&ctx);
+                                }
+                            }
+                        }
+                    }
                     ActiveScreen::Launcher => {
                         let stats = self.file_index.stats();
                         let hotkey_badge = self.hotkey_summary();
@@ -429,6 +698,7 @@ impl eframe::App for LauncherApp {
                             request_focus_input: &mut self.request_focus_input,
                             preview_cache_path: &mut self.preview_cache_path,
                             preview_cache_text: &mut self.preview_cache_text,
+                            app_icons: &self.app_icons,
                         };
 
                         let cmds = render_launcher_view(ui, &palette, &mut view_state);
@@ -465,6 +735,13 @@ impl eframe::App for LauncherApp {
                                     self.request_focus_input = true;
                                     self.dispatch_search();
                                 }
+                                LauncherUiCommand::CloseRequested => {
+                                    if self.quit_on_escape {
+                                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                                    } else {
+                                        self.set_visible(&ctx, false);
+                                    }
+                                }
                             }
                         }
                     }
@@ -479,6 +756,7 @@ impl eframe::App for LauncherApp {
                             index_stats: &stats,
                             apps_count: self.app_provider.count(),
                             hotkey_status: &detail,
+                            startup_status: self.startup_status_msg.as_deref(),
                         };
                         let cmds = render_settings_view(ui, &palette, &mut settings_state);
                         for cmd in cmds {
@@ -514,10 +792,11 @@ impl eframe::App for LauncherApp {
                                     }
                                 }
                                 SettingsCommand::ReapplyHotkey => {
-                                    self.hotkey_handle = register_global_hotkey(
-                                        &self.config.hotkeys.toggle_launcher,
-                                    );
-                                    let _ = self.config.save();
+                                    let spec = self.config.hotkeys.toggle_launcher.clone();
+                                    let (ok, msg) = self.apply_hotkey_setting(&spec);
+                                    if !ok {
+                                        self.set_status(msg);
+                                    }
                                 }
                                 SettingsCommand::InstallDesktopShortcut => {
                                     match install_desktop_shortcut_binding(
@@ -527,6 +806,27 @@ impl eframe::App for LauncherApp {
                                         Err(err) => {
                                             self.set_status(format!("Shortcut error: {err}"))
                                         }
+                                    }
+                                }
+                                SettingsCommand::SetStartupEnabled(enabled) => {
+                                    let (_ok, msg) = self.apply_startup_registration(enabled);
+                                    self.set_status(msg);
+                                }
+                                SettingsCommand::ReopenOnboarding => {
+                                    self.config.onboarding.last_completed_step = 0;
+                                    self.onboarding_state =
+                                        OnboardingState::from_config(&self.config);
+                                    self.screen = ActiveScreen::Onboarding;
+                                    let _ = self.config.save();
+                                }
+                                SettingsCommand::OpenLogsDir => {
+                                    let logs_dir = AppConfig::logs_dir();
+                                    let _ = std::fs::create_dir_all(&logs_dir);
+                                    if let Err(err) =
+                                        execute_action(&ActionKind::OpenPath { path: logs_dir })
+                                    {
+                                        tracing::warn!(?err, "failed to open logs directory");
+                                        self.set_status(format!("Failed to open logs: {err}"));
                                     }
                                 }
                             }
