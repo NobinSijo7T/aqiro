@@ -1,0 +1,10 @@
+{
+  "id": "kage_protocol",
+  "name": "Kage Protocol",
+  "subtitle": "Cyberpunk Samurai",
+  "description": "Precision meets the neon night.",
+  "default_polarity": "dark",
+  "default_pattern": "brushstroke",
+  "pattern_asset": "patterns/katana_grid.svg",
+  "adaptive_compatible": true
+}

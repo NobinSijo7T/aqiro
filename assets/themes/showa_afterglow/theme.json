@@ -1,0 +1,10 @@
+{
+  "id": "showa_afterglow",
+  "name": "Shōwa Afterglow",
+  "subtitle": "Retro / Nostalgic Japan",
+  "description": "Search through a timeless digital world.",
+  "default_polarity": "dark",
+  "default_pattern": "retro_grid",
+  "pattern_asset": "patterns/retro_horizon.svg",
+  "adaptive_compatible": true
+}

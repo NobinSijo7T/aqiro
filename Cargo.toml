@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/core",
+    "crates/theme",
     "crates/platform",
     "crates/indexer",
     "crates/providers",
@@ -32,7 +33,7 @@ eframe = { version = "0.37.0", default-features = false, features = [
 egui = "0.37.0"
 futures-util = "0.3"
 global-hotkey = "0.10.0"
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "webp"] }
 keyring = { version = "3", features = ["windows-native", "sync-secret-service", "crypto-rust"] }
 notify = "9.0.0"
 nucleo-matcher = "0.3.1"
@@ -71,6 +72,7 @@ windows = { version = "0.58", features = [
 ] }
 
 aqiro-core = { path = "crates/core" }
+aqiro-theme = { path = "crates/theme" }
 aqiro-platform = { path = "crates/platform" }
 aqiro-indexer = { path = "crates/indexer" }
 aqiro-providers = { path = "crates/providers" }

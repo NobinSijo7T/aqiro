@@ -5,7 +5,9 @@ use crate::fonts::{
 };
 use crate::onboarding::motion::{ScreenTransition, WelcomeTimeline};
 use crate::theme::ThemePalette;
+use crate::views::theme_studio::{ThemeCardAction, render_theme_card_preview};
 use aqiro_core::{AiProviderKind, AppConfig, SearchMode, ThemeMode, WebSearchEngine};
+use aqiro_theme::{ThemeManager, ThemeRegistry};
 use egui::{
     Align, Color32, CornerRadius, FontId, Key, Layout, Margin, Pos2, Rect, RichText, Stroke,
     TextureHandle, Vec2,
@@ -112,6 +114,9 @@ pub enum OnboardingCommand {
     SaveSerpApiKey(String),
     TestSerpApiConnection,
     OpenUrl(String),
+    SelectTheme(String),
+    PreviewTheme(Option<String>),
+    ToggleAdaptive(bool),
     ThemeChanged,
     SaveProgress,
     CompleteOnboarding,
@@ -128,6 +133,7 @@ pub struct OnboardingState {
     pub mode_shortcut_feedback: Option<(bool, String)>,
     pub custom_folder_input: String,
     pub exclude_folder_input: String,
+    pub preview_theme_id: Option<String>,
 }
 
 impl OnboardingState {
@@ -143,6 +149,7 @@ impl OnboardingState {
             mode_shortcut_feedback: None,
             custom_folder_input: String::new(),
             exclude_folder_input: String::new(),
+            preview_theme_id: None,
         }
     }
 
@@ -173,6 +180,8 @@ pub fn render_onboarding_view(
     hotkey_status_detail: &str,
     secrets_ui: &mut SecretUiState,
     ai_state: &AiRuntimeUiState,
+    theme_registry: &ThemeRegistry,
+    system_is_dark: bool,
 ) -> Vec<OnboardingCommand> {
     let mut cmds = Vec::new();
     let ctx = ui.ctx().clone();
@@ -349,11 +358,20 @@ pub fn render_onboarding_view(
                         config,
                         state,
                         hotkey_status_detail,
+                        theme_registry,
+                        system_is_dark,
                         &mut cmds,
                     );
                 }
                 OnboardingStep::Ready => {
-                    render_ready_screen(ui, palette, config, secrets_ui, logo_tex.as_ref());
+                    render_ready_screen(
+                        ui,
+                        palette,
+                        config,
+                        secrets_ui,
+                        theme_registry,
+                        logo_tex.as_ref(),
+                    );
                 }
             });
     });
@@ -1763,101 +1781,162 @@ fn render_search_modes_screen(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_personalize_screen(
     ui: &mut egui::Ui,
     palette: &ThemePalette,
     config: &mut AppConfig,
     state: &mut OnboardingState,
     hotkey_status_detail: &str,
+    theme_registry: &ThemeRegistry,
+    system_is_dark: bool,
     cmds: &mut Vec<OnboardingCommand>,
 ) {
     ui.horizontal(|ui| {
         ui.add_space(28.0);
         ui.vertical(|ui| {
-            ui.set_max_width((ui.available_width() - 28.0).max(320.0));
+            let max_w = (ui.available_width() - 36.0).max(320.0);
+            ui.set_max_width(max_w);
             ui.add_space(10.0);
             ui.label(
-                RichText::new("Make AQIRO yours.")
+                RichText::new("Make AQIRO feel like yours.")
                     .font(FontId::new(34.0, serif_family()))
                     .color(palette.ink),
             );
-            ui.add_space(16.0);
-
+            ui.add_space(4.0);
             ui.label(
-                RichText::new("APPEARANCE THEME")
+                RichText::new(
+                    "Choose from five Japanese-inspired themes and customize your brightness mode. You can change this anytime in Settings.",
+                )
+                .font(FontId::new(12.0, mono_family()))
+                .color(palette.ink_muted),
+            );
+            ui.add_space(12.0);
+
+            // Brightness mode pills
+            let follow_label = if cfg!(windows) {
+                "Follow Windows"
+            } else {
+                "Follow System"
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("BRIGHTNESS")
+                        .font(FontId::new(10.5, broad_sans_family()))
+                        .color(palette.ink_muted),
+                );
+                ui.add_space(10.0);
+                for (mode, label) in [
+                    (ThemeMode::System, follow_label),
+                    (ThemeMode::Light, "Light"),
+                    (ThemeMode::Dark, "Dark"),
+                ] {
+                    let selected = config.appearance.theme == mode;
+                    let (fill, fg, stroke) = if selected {
+                        (palette.capsule_bg, palette.capsule_ink, Stroke::NONE)
+                    } else {
+                        (
+                            palette.capsule_alt_bg,
+                            palette.capsule_alt_ink,
+                            palette.hairline_stroke(),
+                        )
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(label)
+                                    .font(FontId::new(10.5, mono_medium_family()))
+                                    .color(fg),
+                            )
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(palette.capsule_radius)
+                            .min_size(Vec2::new(72.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        config.appearance.theme = mode;
+                        cmds.push(OnboardingCommand::ThemeChanged);
+                    }
+                    ui.add_space(4.0);
+                }
+            });
+
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("JAPANESE THEME COLLECTION")
                     .font(FontId::new(10.5, broad_sans_family()))
                     .color(palette.ink_muted),
             );
             ui.add_space(8.0);
 
-            ui.horizontal(|ui| {
-                for (mode, title, preview_bg, preview_ink) in [
-                    (
-                        ThemeMode::System,
-                        "System default",
-                        palette.parchment,
-                        palette.ink,
-                    ),
-                    (
-                        ThemeMode::Light,
-                        "Warm Ivory (Light)",
-                        Color32::from_rgb(251, 249, 243),
-                        Color32::from_rgb(30, 30, 30),
-                    ),
-                    (
-                        ThemeMode::Dark,
-                        "Charcoal (Dark)",
-                        Color32::from_rgb(30, 30, 30),
-                        Color32::from_rgb(251, 249, 243),
-                    ),
-                ] {
-                    let selected = config.appearance.theme == mode;
-                    let stroke = if selected {
-                        Stroke::new(1.5, palette.terracotta)
-                    } else {
-                        palette.hairline_stroke()
-                    };
-                    let resp = egui::Frame::new()
-                        .fill(preview_bg)
-                        .stroke(stroke)
-                        .corner_radius(CornerRadius::ZERO)
-                        .inner_margin(Margin::same(14))
-                        .show(ui, |ui| {
-                            ui.set_min_width(210.0);
-                            ui.label(
-                                RichText::new("Aa")
-                                    .font(FontId::new(26.0, serif_family()))
-                                    .color(preview_ink),
-                            );
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(title)
-                                    .font(FontId::new(12.0, mono_medium_family()))
-                                    .color(preview_ink),
-                            );
-                            ui.label(
-                                RichText::new(if selected { "ACTIVE" } else { "SELECT" })
-                                    .font(FontId::new(10.0, broad_sans_family()))
-                                    .color(if selected {
-                                        palette.terracotta
-                                    } else {
-                                        preview_ink
-                                    }),
-                            );
-                        })
-                        .response
-                        .interact(egui::Sense::click());
-                    if resp.clicked() {
-                        config.appearance.theme = mode;
-                        cmds.push(OnboardingCommand::ThemeChanged);
+            let effective_is_dark =
+                ThemeManager::resolve_is_dark(&config.appearance, system_is_dark);
+            let jp_themes = theme_registry.japanese_themes();
+            let grid_w = (max_w - 16.0).max(260.0);
+            let cols = if grid_w >= 580.0 { 2 } else { 1 };
+            let gap = 12.0;
+            let card_w = ((grid_w - gap * (cols as f32 - 1.0)) / cols as f32)
+                .floor()
+                .max(240.0);
+            for row in jp_themes.chunks(cols) {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for def in row {
+                        let is_active = config.appearance.active_theme_id == def.id;
+                        let is_preview = state.preview_theme_id.as_deref() == Some(def.id.as_str());
+                        match render_theme_card_preview(
+                            ui,
+                            palette,
+                            def,
+                            effective_is_dark,
+                            card_w,
+                            is_active,
+                            is_preview,
+                        ) {
+                            ThemeCardAction::Apply => {
+                                state.preview_theme_id = None;
+                                cmds.push(OnboardingCommand::SelectTheme(def.id.clone()));
+                            }
+                            ThemeCardAction::Preview => {
+                                state.preview_theme_id = Some(def.id.clone());
+                                cmds.push(OnboardingCommand::PreviewTheme(Some(def.id.clone())));
+                            }
+                            ThemeCardAction::None => {}
+                        }
                     }
-                    ui.add_space(10.0);
-                }
-            });
+                });
+                ui.add_space(8.0);
+            }
 
-            ui.add_space(20.0);
-            draw_hairline(ui, palette.rule);
+            // Optional Adaptive Theme opt-in (off by default; requires explicit user consent)
+            ui.add_space(8.0);
+            egui::Frame::new()
+                .fill(palette.parchment)
+                .stroke(palette.hairline_stroke())
+                .corner_radius(CornerRadius::ZERO)
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    let mut adaptive_on = config.appearance.adaptive.enabled;
+                    if ui
+                        .checkbox(&mut adaptive_on, "Enable Adaptive Theme (optional)")
+                        .changed()
+                    {
+                        config.appearance.adaptive.enabled = adaptive_on;
+                        cmds.push(OnboardingCommand::ToggleAdaptive(adaptive_on));
+                    }
+                    ui.label(
+                        RichText::new(
+                            "AQIRO can adapt its colours to your desktop wallpaper while keeping your chosen visual style.",
+                        )
+                        .font(FontId::new(11.0, mono_family()))
+                        .color(palette.ink_muted),
+                    );
+                });
+
             ui.add_space(16.0);
+            draw_hairline(ui, palette.rule);
+            ui.add_space(14.0);
 
             ui.label(
                 RichText::new("GLOBAL KEYBOARD SHORTCUT")
@@ -1943,6 +2022,7 @@ fn render_ready_screen(
     palette: &ThemePalette,
     config: &AppConfig,
     secrets_ui: &SecretUiState,
+    theme_registry: &ThemeRegistry,
     logo_tex: Option<&TextureHandle>,
 ) {
     ui.horizontal(|ui| {
@@ -2012,8 +2092,19 @@ fn render_ready_screen(
                     "{} / {}",
                     config.hotkeys.prev_mode, config.hotkeys.next_mode
                 );
+                let theme_name = theme_registry
+                    .get(&config.appearance.active_theme_id)
+                    .name
+                    .as_str();
+                let adaptive_str = if config.appearance.adaptive.enabled {
+                    "Enabled (wallpaper synced)"
+                } else {
+                    "Off (manual theme palette)"
+                };
 
                 for (k, v) in [
+                    ("THEME", theme_name),
+                    ("ADAPTIVE", adaptive_str),
                     ("SHORTCUT", config.hotkeys.toggle_launcher.as_str()),
                     ("MODE SWITCH", mode_keys.as_str()),
                     (

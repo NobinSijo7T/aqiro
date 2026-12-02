@@ -3,6 +3,7 @@ use crate::app_discovery::DiscoveredApp;
 use crate::error::{PlatformError, Result};
 use crate::ipc::IpcCommand;
 use crate::startup::StartupRegistrationState;
+use crate::wallpaper::{WallpaperDescriptor, build_wallpaper_source_key};
 use aqiro_core::ActionKind;
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -490,6 +491,230 @@ pub fn prefers_reduced_motion() -> bool {
         return false;
     }
     String::from_utf8_lossy(&out.stdout).trim() == "false"
+}
+
+pub fn query_desktop_wallpaper(
+    prefer_dark: bool,
+    _selected_monitor: Option<usize>,
+) -> WallpaperDescriptor {
+    // 1. GNOME / Cinnamon / Budgie via gsettings
+    if let Some(desc) = try_gsettings_wallpaper(prefer_dark) {
+        return desc;
+    }
+
+    // 2. KDE Plasma wallpaper config
+    if let Some(desc) = try_kde_wallpaper() {
+        return desc;
+    }
+
+    // 3. XFCE desktop backdrop
+    if let Some(desc) = try_xfce_wallpaper() {
+        return desc;
+    }
+
+    WallpaperDescriptor::unavailable(
+        "Automatic desktop wallpaper detection is unavailable for this Linux session. Choose a manual image instead.",
+        false,
+    )
+}
+
+fn try_gsettings_wallpaper(prefer_dark: bool) -> Option<WallpaperDescriptor> {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let desktop_lower = desktop.to_ascii_lowercase();
+    if !(desktop_lower.contains("gnome")
+        || desktop_lower.contains("unity")
+        || desktop_lower.contains("cinnamon")
+        || desktop_lower.contains("budgie")
+        || desktop_lower.is_empty())
+    {
+        return None;
+    }
+
+    let keys = if prefer_dark {
+        ["picture-uri-dark", "picture-uri"]
+    } else {
+        ["picture-uri", "picture-uri-dark"]
+    };
+
+    for key in keys {
+        let Ok(out) = Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.background", key])
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let unquoted = raw.trim().trim_matches('\'').trim_matches('"');
+        if let Some(path) = parse_file_uri(unquoted)
+            && path.is_file()
+        {
+            return Some(WallpaperDescriptor {
+                source_key: build_wallpaper_source_key(&path),
+                path: Some(path),
+                monitor_label: "GNOME Desktop".to_string(),
+                status_detail: format!("Wallpaper detected (gsettings {key})"),
+                auto_detection_available: true,
+            });
+        }
+    }
+    None
+}
+
+fn try_kde_wallpaper() -> Option<WallpaperDescriptor> {
+    let cfg_home = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    let plasma_cfg = cfg_home.join("plasma-org.kde.plasma.desktop-appletsrc");
+    let raw = std::fs::read_to_string(plasma_cfg).ok()?;
+    for line in raw.lines() {
+        if let Some(val) = line.trim().strip_prefix("Image=")
+            && let Some(path) = parse_file_uri(val.trim())
+            && path.is_file()
+        {
+            return Some(WallpaperDescriptor {
+                source_key: build_wallpaper_source_key(&path),
+                path: Some(path),
+                monitor_label: "KDE Plasma".to_string(),
+                status_detail: "Wallpaper detected (KDE Plasma config)".to_string(),
+                auto_detection_available: true,
+            });
+        }
+    }
+    None
+}
+
+fn try_xfce_wallpaper() -> Option<WallpaperDescriptor> {
+    let out = Command::new("xfconf-query")
+        .args(["-c", "xfce4-desktop", "-l", "-v"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        if line.contains("last-image")
+            && let Some((_, path_part)) = line.split_once(char::is_whitespace)
+            && let Some(path) = parse_file_uri(path_part.trim())
+            && path.is_file()
+        {
+            return Some(WallpaperDescriptor {
+                source_key: build_wallpaper_source_key(&path),
+                path: Some(path),
+                monitor_label: "XFCE Desktop".to_string(),
+                status_detail: "Wallpaper detected (xfconf)".to_string(),
+                auto_detection_available: true,
+            });
+        }
+    }
+    None
+}
+
+fn parse_file_uri(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+    let mut decoded = String::with_capacity(without_scheme.len());
+    let bytes = without_scheme.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(byte) = u8::from_str_radix(hex_str, 16)
+        {
+            decoded.push(byte as char);
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i] as char);
+        i += 1;
+    }
+    Some(PathBuf::from(decoded))
+}
+
+pub struct LinuxWallpaperWatcher {
+    stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    child_pid: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl Drop for LinuxWallpaperWatcher {
+    fn drop(&mut self) {
+        self.stop_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let pid = self.child_pid.load(std::sync::atomic::Ordering::SeqCst);
+        if pid > 0 {
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+pub fn start_wallpaper_watcher(
+    tx: Sender<WallpaperDescriptor>,
+    prefer_dark: bool,
+    selected_monitor: Option<usize>,
+) -> Option<LinuxWallpaperWatcher> {
+    if !query_desktop_wallpaper(prefer_dark, selected_monitor).auto_detection_available {
+        return None;
+    }
+    let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let child_pid = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let stop_clone = stop_flag.clone();
+    let pid_clone = child_pid.clone();
+
+    // Use `dconf watch` on GNOME (zero polling); exits cleanly if dconf is unavailable
+    std::thread::Builder::new()
+        .name("aqiro-linux-wallpaper-watch".to_string())
+        .spawn(move || {
+            let Ok(mut child) = Command::new("dconf")
+                .args(["watch", "/org/gnome/desktop/background/"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return;
+            };
+            pid_clone.store(child.id(), std::sync::atomic::Ordering::SeqCst);
+            if let Some(stdout) = child.stdout.take() {
+                use std::io::BufRead;
+                let reader = std::io::BufReader::new(stdout);
+                let mut last_key =
+                    query_desktop_wallpaper(prefer_dark, selected_monitor).source_key;
+                for line in reader.lines() {
+                    if stop_clone.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(l) = line else { break };
+                    if l.contains("picture-uri") {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        let desc = query_desktop_wallpaper(prefer_dark, selected_monitor);
+                        if desc.source_key != last_key {
+                            last_key = desc.source_key.clone();
+                            if tx.send(desc).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        })
+        .ok()?;
+
+    Some(LinuxWallpaperWatcher {
+        stop_flag,
+        child_pid,
+    })
 }
 
 #[cfg(test)]

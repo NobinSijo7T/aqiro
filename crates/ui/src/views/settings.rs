@@ -2,10 +2,12 @@ use crate::ai_state::{AiRuntimeUiState, SecretUiState};
 use crate::assets::BrandAssets;
 use crate::fonts::{broad_sans_family, mono_family, mono_medium_family, serif_family};
 use crate::theme::ThemePalette;
-use aqiro_core::{
-    AiProviderKind, AppConfig, LayoutDensity, SearchMode, ThemeMode, WebSearchEngine,
+use crate::views::theme_studio::{
+    ThemeStudioCommand, ThemeStudioUiState, ThemeStudioViewContext, render_appearance_studio,
 };
+use aqiro_core::{AiProviderKind, AppConfig, LayoutDensity, SearchMode, WebSearchEngine};
 use aqiro_indexer::IndexStats;
+use aqiro_theme::ThemeRegistry;
 use egui::{Align, Color32, CornerRadius, FontId, Key, Layout, Margin, RichText, Stroke, Vec2};
 use std::path::PathBuf;
 
@@ -50,6 +52,7 @@ pub enum SettingsCommand {
     TestSerpApiConnection,
     ClearAiConversation,
     SwitchAiProvider(AiProviderKind),
+    ThemeStudio(ThemeStudioCommand),
 }
 
 pub struct SettingsViewState<'a> {
@@ -66,6 +69,9 @@ pub struct SettingsViewState<'a> {
     pub secrets_ui: &'a mut SecretUiState,
     pub ai_state: &'a AiRuntimeUiState,
     pub brand_assets: &'a mut BrandAssets,
+    pub theme_registry: &'a ThemeRegistry,
+    pub theme_studio: &'a mut ThemeStudioUiState,
+    pub system_is_dark: bool,
 }
 
 pub fn render_settings_view(
@@ -182,7 +188,16 @@ pub fn render_settings_view(
                     ui.set_max_width((ui.available_width() - 24.0).max(280.0));
                     match *state.tab {
                         SettingsTab::Appearance => {
-                            render_appearance_tab(ui, palette, state.config);
+                            let mut studio_ctx = ThemeStudioViewContext {
+                                config: state.config,
+                                registry: state.theme_registry,
+                                studio: state.theme_studio,
+                                system_is_dark: state.system_is_dark,
+                                active_tokens: &palette.tokens,
+                            };
+                            for sc in render_appearance_studio(ui, palette, &mut studio_ctx) {
+                                cmds.push(SettingsCommand::ThemeStudio(sc));
+                            }
                         }
                         SettingsTab::Layout => render_layout_tab(ui, palette, state.config),
                         SettingsTab::Search => render_search_tab(
@@ -251,63 +266,6 @@ pub fn render_settings_view(
         });
 
     cmds
-}
-
-fn render_appearance_tab(ui: &mut egui::Ui, palette: &ThemePalette, config: &mut AppConfig) {
-    section_title(ui, palette, "Theme & Typography");
-    ui.horizontal(|ui| {
-        mono_label(ui, palette, "Color Mode");
-        ui.add_space(12.0);
-        ui.selectable_value(&mut config.appearance.theme, ThemeMode::Light, "Warm Ivory");
-        ui.selectable_value(&mut config.appearance.theme, ThemeMode::Dark, "Charcoal");
-        ui.selectable_value(&mut config.appearance.theme, ThemeMode::System, "System");
-    });
-
-    ui.add_space(10.0);
-    ui.horizontal(|ui| {
-        mono_label(ui, palette, "Highlight Hex");
-        ui.add_space(8.0);
-        underlined_input(
-            ui,
-            palette,
-            &mut config.appearance.accent_color,
-            "#1E1E1E",
-            96.0,
-        );
-        ui.add_space(8.0);
-        for (name, hex) in [
-            ("CHARCOAL", "#1E1E1E"),
-            ("COBALT", "#2F5FD0"),
-            ("TERRACOTTA", "#B84A39"),
-            ("SAGE", "#3A6B52"),
-            ("PLUM", "#6F4E7C"),
-        ] {
-            if render_capsule(ui, palette, name, config.appearance.accent_color == hex).clicked() {
-                config.appearance.accent_color = hex.to_string();
-            }
-        }
-    });
-
-    ui.add_space(12.0);
-    ui.add(egui::Slider::new(&mut config.appearance.opacity, 0.60..=1.0).text("Window Opacity"));
-    ui.add(
-        egui::Slider::new(&mut config.appearance.blur_intensity, 0.0..=1.0)
-            .text("Blur Intensity (Windows)"),
-    );
-    ui.add(
-        egui::Slider::new(&mut config.appearance.border_radius, 0.0..=24.0)
-            .text("Frame Radius (0px editorial)"),
-    );
-    ui.add(egui::Slider::new(&mut config.appearance.font_size, 12.0..=18.0).text("Base Font Size"));
-    ui.add(egui::Slider::new(&mut config.appearance.icon_size, 20.0..=32.0).text("Icon Scale"));
-    ui.checkbox(
-        &mut config.appearance.enable_windows_backdrop,
-        "Enable Windows 11 Mica / Acrylic Backdrop",
-    );
-    ui.checkbox(
-        &mut config.appearance.show_animations,
-        "Enable Smooth Transitions",
-    );
 }
 
 fn render_layout_tab(ui: &mut egui::Ui, palette: &ThemePalette, config: &mut AppConfig) {

@@ -1,33 +1,40 @@
-// Hallmark · shape: app screen · genre: editorial · theme: Wallpaper Projects (DESIGN.md locked) · v2.0.0
-// Critique: Warm ivory #fbf9f3, charcoal #1e1e1e, white #ffffff, and terracotta/caramel/espresso accents drawn from the AQIRO icon and onboarding artwork.
-
-use aqiro_core::{AppConfig, ThemeMode};
+use aqiro_core::AppConfig;
+use aqiro_theme::{RgbaColor, ThemeManager, ThemeRegistry, ThemeTokens};
 use egui::{Color32, CornerRadius, Stroke};
 
-#[derive(Debug, Clone, Copy)]
+pub fn to_color32(c: RgbaColor) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)
+}
+
+pub fn to_color32_opaque(c: RgbaColor) -> Color32 {
+    Color32::from_rgb(c.r, c.g, c.b)
+}
+
+#[derive(Debug, Clone)]
 pub struct ThemePalette {
     pub is_dark: bool,
-    // Locked DESIGN.md surface & ink tokens
-    pub canvas: Color32,          // #fbf9f3 (light) / #1e1e1e (dark)
-    pub canvas_hover: Color32,    // subtle warm tint on hover
-    pub parchment: Color32,       // subtle warm editorial band (#f2ece1 / #262320)
-    pub ink: Color32,             // #1e1e1e (light) / #fbf9f3 (dark)
-    pub ink_muted: Color32,       // subdued ink for paths & hints
-    pub reverse: Color32,         // #ffffff (reversed text & light capsules)
-    pub closing_bg: Color32,      // #1e1e1e charcoal closing band
-    pub closing_ink: Color32,     // #ffffff text on closing band
-    pub closing_muted: Color32,   // muted text on closing band
-    pub rule: Color32,            // 1px hairline structural rules
-    pub capsule_bg: Color32,      // dark capsule fill (#1e1e1e)
-    pub capsule_ink: Color32,     // capsule text (#ffffff)
-    pub capsule_alt_bg: Color32,  // light capsule fill (#ffffff)
-    pub capsule_alt_ink: Color32, // light capsule ink (#1e1e1e)
-    pub accent: Color32,          // configurable highlight / match accent
-    // AQIRO artwork-derived warm editorial accents
-    pub terracotta: Color32, // #b8472a sun accent
-    pub caramel: Color32,    // #b98a5c warm ribbon accent
-    pub espresso: Color32,   // #3b241a deep brown
-    pub danger: Color32,     // restrained terracotta-red for destructive confirmations
+    pub tokens: ThemeTokens,
+
+    // Semantic surface & ink shortcuts consumed uniformly across AQIRO views
+    pub canvas: Color32,
+    pub canvas_hover: Color32,
+    pub parchment: Color32,
+    pub ink: Color32,
+    pub ink_muted: Color32,
+    pub reverse: Color32,
+    pub closing_bg: Color32,
+    pub closing_ink: Color32,
+    pub closing_muted: Color32,
+    pub rule: Color32,
+    pub capsule_bg: Color32,
+    pub capsule_ink: Color32,
+    pub capsule_alt_bg: Color32,
+    pub capsule_alt_ink: Color32,
+    pub accent: Color32,
+    pub terracotta: Color32,
+    pub caramel: Color32,
+    pub espresso: Color32,
+    pub danger: Color32,
     pub panel_radius: CornerRadius,
     pub capsule_radius: CornerRadius,
     pub font_size: f32,
@@ -35,91 +42,83 @@ pub struct ThemePalette {
 
 impl ThemePalette {
     pub fn from_config(config: &AppConfig, ctx: &egui::Context) -> Self {
-        let is_dark = match config.appearance.theme {
-            ThemeMode::Dark => true,
-            ThemeMode::Light => false,
-            ThemeMode::System => ctx.system_theme() == Some(egui::Theme::Dark),
+        let system_is_dark = ctx.system_theme() == Some(egui::Theme::Dark);
+        let mgr = ThemeManager::new(ThemeRegistry::default());
+        let tokens = mgr.resolve_base_tokens(&config.appearance, system_is_dark);
+        Self::from_tokens(tokens, config.appearance.font_size)
+    }
+
+    pub fn from_tokens(tokens: ThemeTokens, font_size: f32) -> Self {
+        let font_size = font_size.clamp(12.0, 18.0);
+        let panel_radius = CornerRadius::same(tokens.effect.corner_radius.clamp(0.0, 24.0) as u8);
+        let capsule_radius =
+            CornerRadius::same(tokens.effect.capsule_radius.clamp(4.0, 24.0) as u8);
+
+        let bg_primary = to_color32(tokens.background.primary);
+        let bg_secondary = to_color32_opaque(tokens.background.secondary);
+        let surf_elevated = to_color32_opaque(tokens.surface.elevated);
+        let surf_hover = to_color32(tokens.surface.hover);
+        let text_primary = to_color32_opaque(tokens.text.primary);
+        let text_muted = to_color32_opaque(tokens.text.secondary);
+        let accent_primary = to_color32_opaque(tokens.accent.primary);
+        let accent_secondary = to_color32_opaque(tokens.accent.secondary);
+        let accent_tertiary = to_color32_opaque(tokens.accent.tertiary);
+
+        let (closing_bg, closing_ink, closing_muted) = if tokens.is_dark {
+            (
+                to_color32_opaque(tokens.background.secondary),
+                text_primary,
+                to_color32_opaque(tokens.text.muted),
+            )
+        } else {
+            // Preserve DESIGN.md editorial dark closing band when light paper background is used,
+            // anchored harmoniously to the theme's deepest neutral or ink color.
+            (
+                text_primary,
+                surf_elevated,
+                to_color32_opaque(tokens.text.secondary.mix_rgb(tokens.surface.elevated, 0.45)),
+            )
         };
 
-        let [ar, ag, ab] = config.parse_accent_rgb();
-        let alpha = (config.appearance.opacity.clamp(0.60, 1.0) * 255.0) as u8;
-        let panel_radius =
-            CornerRadius::same(config.appearance.border_radius.clamp(0.0, 24.0) as u8);
-        let capsule_radius = CornerRadius::same(20);
-        let font_size = config.appearance.font_size.clamp(12.0, 18.0);
+        let capsule_bg = to_color32_opaque(tokens.accent.primary);
+        let capsule_ink = to_color32_opaque(tokens.text.inverse);
+        let capsule_alt_bg = to_color32_opaque(tokens.control.background);
+        let capsule_alt_ink = to_color32_opaque(tokens.text.primary);
 
-        let terracotta = Color32::from_rgb(184, 71, 42);
-        let caramel = Color32::from_rgb(185, 138, 92);
-        let espresso = Color32::from_rgb(59, 36, 26);
-
-        if is_dark {
-            let charcoal = Color32::from_rgba_unmultiplied(30, 30, 30, alpha);
-            let ivory = Color32::from_rgb(251, 249, 243);
-            let white = Color32::from_rgb(255, 255, 255);
-            let accent = if [ar, ag, ab] == [30, 30, 30] {
-                ivory
-            } else {
-                Color32::from_rgb(ar, ag, ab)
-            };
-            Self {
-                is_dark: true,
-                canvas: charcoal,
-                canvas_hover: Color32::from_rgba_unmultiplied(44, 43, 41, alpha),
-                parchment: Color32::from_rgb(38, 35, 32),
-                ink: ivory,
-                ink_muted: Color32::from_rgb(176, 170, 160),
-                reverse: Color32::from_rgb(30, 30, 30),
-                closing_bg: Color32::from_rgb(18, 18, 18),
-                closing_ink: white,
-                closing_muted: Color32::from_rgb(176, 173, 166),
-                rule: Color32::from_rgba_unmultiplied(251, 249, 243, 60),
-                capsule_bg: white,
-                capsule_ink: Color32::from_rgb(30, 30, 30),
-                capsule_alt_bg: charcoal,
-                capsule_alt_ink: white,
-                accent,
-                terracotta: Color32::from_rgb(206, 94, 62),
-                caramel,
-                espresso,
-                danger: Color32::from_rgb(214, 92, 74),
-                panel_radius,
-                capsule_radius,
-                font_size,
-            }
-        } else {
-            let ivory = Color32::from_rgba_unmultiplied(251, 249, 243, alpha);
-            let charcoal = Color32::from_rgb(30, 30, 30);
-            let white = Color32::from_rgb(255, 255, 255);
-            Self {
-                is_dark: false,
-                canvas: ivory,
-                canvas_hover: Color32::from_rgba_unmultiplied(240, 236, 226, alpha),
-                parchment: Color32::from_rgb(242, 236, 225),
-                ink: charcoal,
-                ink_muted: Color32::from_rgb(96, 89, 80),
-                reverse: white,
-                closing_bg: charcoal,
-                closing_ink: white,
-                closing_muted: Color32::from_rgb(189, 185, 178),
-                rule: charcoal,
-                capsule_bg: charcoal,
-                capsule_ink: white,
-                capsule_alt_bg: white,
-                capsule_alt_ink: charcoal,
-                accent: Color32::from_rgb(ar, ag, ab),
-                terracotta,
-                caramel,
-                espresso,
-                danger: Color32::from_rgb(176, 48, 36),
-                panel_radius,
-                capsule_radius,
-                font_size,
-            }
+        Self {
+            is_dark: tokens.is_dark,
+            canvas: bg_primary,
+            canvas_hover: surf_hover,
+            parchment: bg_secondary,
+            ink: text_primary,
+            ink_muted: text_muted,
+            reverse: to_color32_opaque(tokens.text.inverse),
+            closing_bg,
+            closing_ink,
+            closing_muted,
+            rule: to_color32(tokens.border.default),
+            capsule_bg,
+            capsule_ink,
+            capsule_alt_bg,
+            capsule_alt_ink,
+            accent: accent_primary,
+            terracotta: accent_primary,
+            caramel: accent_secondary,
+            espresso: accent_tertiary,
+            danger: to_color32_opaque(tokens.status.error),
+            panel_radius,
+            capsule_radius,
+            font_size,
+            tokens,
         }
     }
 
     pub fn hairline_stroke(&self) -> Stroke {
         Stroke::new(1.0, self.rule)
+    }
+
+    pub fn focus_stroke(&self) -> Stroke {
+        Stroke::new(1.5, to_color32_opaque(self.tokens.border.focus))
     }
 
     pub fn apply_to_ctx(&self, ctx: &egui::Context) {
@@ -129,22 +128,25 @@ impl ThemePalette {
             egui::Visuals::light()
         };
         visuals.panel_fill = Color32::TRANSPARENT;
-        visuals.window_fill = self.canvas;
+        visuals.window_fill = to_color32_opaque(self.tokens.surface.elevated);
         visuals.window_stroke = self.hairline_stroke();
         visuals.window_corner_radius = self.panel_radius;
+        visuals.extreme_bg_color = to_color32_opaque(self.tokens.search.background);
+        visuals.faint_bg_color = to_color32_opaque(self.tokens.surface.default);
         visuals.selection.bg_fill = self.capsule_bg;
         visuals.selection.stroke = Stroke::new(1.0, self.capsule_ink);
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.ink);
         visuals.widgets.noninteractive.bg_stroke = self.hairline_stroke();
-        visuals.widgets.inactive.bg_fill = self.capsule_alt_bg;
+        visuals.widgets.inactive.bg_fill = to_color32_opaque(self.tokens.control.background);
         visuals.widgets.inactive.bg_stroke = self.hairline_stroke();
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, self.ink);
         visuals.widgets.inactive.corner_radius = self.capsule_radius;
-        visuals.widgets.hovered.bg_fill = self.canvas_hover;
-        visuals.widgets.hovered.bg_stroke = self.hairline_stroke();
+        visuals.widgets.hovered.bg_fill = to_color32_opaque(self.tokens.control.hover);
+        visuals.widgets.hovered.bg_stroke =
+            Stroke::new(1.0, to_color32_opaque(self.tokens.border.focus));
         visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, self.ink);
         visuals.widgets.hovered.corner_radius = self.capsule_radius;
-        visuals.widgets.active.bg_fill = self.capsule_bg;
+        visuals.widgets.active.bg_fill = to_color32_opaque(self.tokens.control.active);
         visuals.widgets.active.fg_stroke = Stroke::new(1.0, self.capsule_ink);
         visuals.widgets.active.corner_radius = self.capsule_radius;
         ctx.set_visuals(visuals);

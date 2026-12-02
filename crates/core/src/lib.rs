@@ -5,6 +5,7 @@ pub mod model;
 pub mod modes;
 pub mod query;
 pub mod storage;
+pub mod theme_config;
 
 pub use config::{
     AppConfig, AppPaths, AppearanceConfig, BehaviorConfig, HotkeyConfig, LayoutConfig,
@@ -28,3 +29,8 @@ pub use query::{
     SizeFilter, SizeOp,
 };
 pub use storage::UsageStore;
+pub use theme_config::{
+    AdaptiveIntensity, AdaptiveMode, AdaptiveScope, AdaptiveSource, AdaptiveThemeConfig,
+    AdaptiveUpdateBehavior, CachedAdaptiveSnapshot, ExtractedSwatch, PatternConfig,
+    PatternPlacement, PatternStyle, THEME_STUDIO_SCHEMA_VERSION,
+};

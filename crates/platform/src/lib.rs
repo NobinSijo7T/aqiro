@@ -5,6 +5,7 @@ pub mod hotkey;
 pub mod ipc;
 pub mod secrets;
 pub mod startup;
+pub mod wallpaper;
 pub mod window;
 
 #[cfg(target_os = "linux")]
@@ -28,6 +29,10 @@ pub use secrets::{MemorySecretStore, OsSecretStore, SecretId, SecretStore, mask_
 pub use startup::{
     StartupRegistrationState, prefers_reduced_motion, query_launch_at_login, set_launch_at_login,
     sync_launch_at_login_if_enabled,
+};
+pub use wallpaper::{
+    WallpaperDescriptor, WallpaperWatcherHandle, available_wallpaper_monitors,
+    build_wallpaper_source_key, query_current_wallpaper, start_wallpaper_watcher,
 };
 pub use window::apply_native_window_effects;
 

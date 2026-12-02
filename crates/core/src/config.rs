@@ -1,5 +1,6 @@
 use crate::error::Result;
 use crate::modes::{AiConfig, SearchMode, WebSearchModeConfig};
+use crate::theme_config::{AdaptiveThemeConfig, PatternConfig, THEME_STUDIO_SCHEMA_VERSION};
 #[cfg(windows)]
 use directories::BaseDirs;
 use directories::{ProjectDirs, UserDirs};
@@ -12,6 +13,7 @@ use std::path::{Path, PathBuf};
 pub enum ThemeMode {
     Dark,
     Light,
+    #[serde(alias = "follow_windows", alias = "follow_system")]
     System,
 }
 
@@ -25,6 +27,9 @@ pub enum LayoutDensity {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppearanceConfig {
+    pub schema_version: u32,
+    pub active_theme_id: String,
+    pub previous_theme_id: Option<String>,
     pub theme: ThemeMode,
     pub accent_color: String,
     pub opacity: f32,
@@ -32,13 +37,19 @@ pub struct AppearanceConfig {
     pub border_radius: f32,
     pub font_size: f32,
     pub icon_size: f32,
+    pub wallpaper_tint_strength: f32,
     pub enable_windows_backdrop: bool,
     pub show_animations: bool,
+    pub pattern: PatternConfig,
+    pub adaptive: AdaptiveThemeConfig,
 }
 
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
+            schema_version: THEME_STUDIO_SCHEMA_VERSION,
+            active_theme_id: "aqiro_classic".to_string(),
+            previous_theme_id: None,
             theme: ThemeMode::Light,
             accent_color: "#1E1E1E".to_string(),
             opacity: 1.0,
@@ -46,8 +57,11 @@ impl Default for AppearanceConfig {
             border_radius: 0.0,
             font_size: 14.0,
             icon_size: 24.0,
+            wallpaper_tint_strength: 0.16,
             enable_windows_backdrop: false,
             show_animations: true,
+            pattern: PatternConfig::default(),
+            adaptive: AdaptiveThemeConfig::default(),
         }
     }
 }
@@ -351,6 +365,10 @@ impl AppConfig {
 
     pub fn logs_dir() -> PathBuf {
         Self::paths().logs_dir
+    }
+
+    pub fn custom_themes_dir() -> PathBuf {
+        Self::config_dir().join("themes")
     }
 
     pub fn ensure_data_dirs() -> Result<()> {

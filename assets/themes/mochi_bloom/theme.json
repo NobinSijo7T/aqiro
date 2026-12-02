@@ -1,0 +1,10 @@
+{
+  "id": "mochi_bloom",
+  "name": "Mochi Bloom",
+  "subtitle": "Soft Japanese Minimalism",
+  "description": "A softer way to find everything.",
+  "default_polarity": "light",
+  "default_pattern": "mochi_circles",
+  "pattern_asset": "patterns/mochi_petals.svg",
+  "adaptive_compatible": true
+}

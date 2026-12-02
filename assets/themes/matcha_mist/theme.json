@@ -1,0 +1,10 @@
+{
+  "id": "matcha_mist",
+  "name": "Matcha Mist",
+  "subtitle": "Japanese Tea Garden",
+  "description": "Find clarity in the quiet.",
+  "default_polarity": "light",
+  "default_pattern": "seigaiha",
+  "pattern_asset": "patterns/seigaiha_leaf.svg",
+  "adaptive_compatible": true
+}

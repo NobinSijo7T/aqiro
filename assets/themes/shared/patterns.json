@@ -1,0 +1,13 @@
+{
+  "schema_version": 2,
+  "patterns": [
+    { "id": "seigaiha", "name": "Seigaiha Waves", "style": "seigaiha", "default_opacity": 0.12 },
+    { "id": "asanoha", "name": "Asanoha Star", "style": "asanoha", "default_opacity": 0.10 },
+    { "id": "ink_wash", "name": "Ink Wash Mist", "style": "ink_wash", "default_opacity": 0.13 },
+    { "id": "bamboo", "name": "Bamboo Lines", "style": "bamboo", "default_opacity": 0.11 },
+    { "id": "paper_grain", "name": "Rice Paper Grain", "style": "paper_grain", "default_opacity": 0.08 },
+    { "id": "retro_grid", "name": "Shōwa City Grid", "style": "retro_grid", "default_opacity": 0.12 },
+    { "id": "mochi_circles", "name": "Mochi Dot & Petal", "style": "mochi_circles", "default_opacity": 0.14 },
+    { "id": "brushstroke", "name": "Katana & Brush", "style": "brushstroke", "default_opacity": 0.11 }
+  ]
+}

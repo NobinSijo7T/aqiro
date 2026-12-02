@@ -1,0 +1,10 @@
+{
+  "id": "sumi_no_kaze",
+  "name": "Sumi no Kaze",
+  "subtitle": "Japanese Ink Wash Painting",
+  "description": "Less noise. More clarity.",
+  "default_polarity": "light",
+  "default_pattern": "ink_wash",
+  "pattern_asset": "patterns/ink_wash_mist.svg",
+  "adaptive_compatible": true
+}

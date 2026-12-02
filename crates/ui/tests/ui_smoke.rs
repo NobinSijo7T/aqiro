@@ -1,9 +1,11 @@
 use aqiro_ai::{AiModelInfo, WebCitation};
 use aqiro_core::{
     ActionKind, AiProviderKind, AppConfig, CategoryFilter, FilePreviewInfo, IconHint,
-    LayoutDensity, ResultAction, ResultCategory, SearchMode, SearchResult, WebSearchEngine,
+    LayoutDensity, PatternStyle, ResultAction, ResultCategory, SearchMode, SearchResult,
+    WebSearchEngine,
 };
 use aqiro_indexer::IndexStats;
+use aqiro_theme::{BuiltinThemeId, ThemeRegistry};
 use aqiro_ui::ai_state::{AiRuntimeUiState, AiTurn, SecretUiState};
 use aqiro_ui::assets::BrandAssets;
 use aqiro_ui::fonts::install_editorial_fonts;
@@ -11,6 +13,7 @@ use aqiro_ui::onboarding::{OnboardingState, OnboardingStep, render_onboarding_vi
 use aqiro_ui::theme::ThemePalette;
 use aqiro_ui::views::launcher::{LauncherUiCommand, LauncherViewState, render_launcher_view};
 use aqiro_ui::views::settings::{SettingsTab, SettingsViewState, render_settings_view};
+use aqiro_ui::views::theme_studio::ThemeStudioUiState;
 use egui::{Event, Key, Modifiers, RawInput};
 use std::path::PathBuf;
 
@@ -135,6 +138,8 @@ fn renders_launcher_modes_and_settings_frames_cleanly() {
                 next_mode_shortcut: &cfg.hotkeys.next_mode,
                 prev_mode_shortcut: &cfg.hotkeys.prev_mode,
                 reduced_motion: true,
+                pattern_cfg: &cfg.appearance.pattern,
+                theme_default_pattern: PatternStyle::PaperGrain,
                 query: &mut query,
                 active_tab: CategoryFilter::All,
                 results: &sample_results,
@@ -192,6 +197,8 @@ fn renders_launcher_modes_and_settings_frames_cleanly() {
             next_mode_shortcut: "Alt+Right",
             prev_mode_shortcut: "Alt+Left",
             reduced_motion: true,
+            pattern_cfg: &cfg.appearance.pattern,
+            theme_default_pattern: PatternStyle::PaperGrain,
             query: &mut query,
             active_tab: CategoryFilter::All,
             results: &sample_results,
@@ -235,6 +242,8 @@ fn renders_launcher_modes_and_settings_frames_cleanly() {
     let mut new_dir = String::new();
     let mut new_excl = String::new();
     let mut capturing_shortcut = None;
+    let theme_registry = ThemeRegistry::new(None);
+    let mut theme_studio_ui = ThemeStudioUiState::default();
     for mut tab in [
         SettingsTab::Appearance,
         SettingsTab::Layout,
@@ -257,6 +266,9 @@ fn renders_launcher_modes_and_settings_frames_cleanly() {
                 secrets_ui: &mut secrets_ui,
                 ai_state: &ai_state,
                 brand_assets: &mut assets,
+                theme_registry: &theme_registry,
+                theme_studio: &mut theme_studio_ui,
+                system_is_dark: false,
             };
             let cmds = render_settings_view(ui, &palette, &mut s);
             assert!(cmds.is_empty());
@@ -284,6 +296,8 @@ fn renders_launcher_modes_and_settings_frames_cleanly() {
             next_mode_shortcut: "Alt+Right",
             prev_mode_shortcut: "Alt+Left",
             reduced_motion: true,
+            pattern_cfg: &cfg.appearance.pattern,
+            theme_default_pattern: PatternStyle::PaperGrain,
             query: &mut query,
             active_tab: CategoryFilter::All,
             results: &sample_results,
@@ -323,6 +337,7 @@ fn renders_all_onboarding_screens_and_assets_cleanly() {
     let mut assets = BrandAssets::default();
     let mut secrets_ui = SecretUiState::default();
     let ai_state = AiRuntimeUiState::default();
+    let theme_registry = ThemeRegistry::new(None);
 
     assert!(assets.bg_texture(&ctx).is_some());
     assert!(assets.logo_texture(&ctx).is_some());
@@ -358,6 +373,8 @@ fn renders_all_onboarding_screens_and_assets_cleanly() {
                 "Active global shortcut: Alt+Space",
                 &mut secrets_ui,
                 &ai_state,
+                &theme_registry,
+                false,
             );
             assert!(cmds.is_empty());
         });
@@ -390,6 +407,8 @@ fn renders_all_onboarding_screens_and_assets_cleanly() {
                 "Active global shortcut: Alt+Space",
                 &mut secrets_ui,
                 &ai_state,
+                &theme_registry,
+                false,
             );
             assert!(cmds.is_empty());
         });
@@ -398,4 +417,156 @@ fn renders_all_onboarding_screens_and_assets_cleanly() {
     }
 
     assets.release_onboarding_bg();
+}
+
+#[test]
+fn renders_all_five_japanese_themes_light_and_dark_and_adaptive() {
+    use aqiro_core::{AdaptiveIntensity, AdaptiveMode, AdaptiveScope};
+    use aqiro_theme::{AdaptivePaletteGenerator, ThemeManager, builtin_theme};
+
+    let ctx = egui::Context::default();
+    install_editorial_fonts(&ctx);
+    let mut cfg = AppConfig::default();
+    let registry = ThemeRegistry::new(None);
+    let manager = ThemeManager::new(ThemeRegistry::new(None));
+    assert_eq!(registry.all_themes().len(), 6);
+
+    let ai_state = AiRuntimeUiState::default();
+    let mut query = "kyoto".to_string();
+    let mut selected = 0usize;
+    let mut show_actions = false;
+    let mut request_focus = false;
+    let mut preview_path = None;
+    let mut preview_text = None;
+    let app_icons = std::collections::HashMap::new();
+    let mut assets = BrandAssets::default();
+
+    let mut rgba = Vec::with_capacity(64 * 64 * 4);
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            rgba.extend_from_slice(&[(x * 3) as u8, 120, (y * 3) as u8, 255]);
+        }
+    }
+    let wallpaper_palette = aqiro_theme::extract_palette_from_rgba(&rgba, 64, 64).unwrap();
+
+    for id in BuiltinThemeId::JAPANESE {
+        let def = builtin_theme(id);
+        for &dark in &[false, true] {
+            cfg.appearance.active_theme_id = id.id().to_string();
+            cfg.appearance.theme = if dark {
+                aqiro_core::ThemeMode::Dark
+            } else {
+                aqiro_core::ThemeMode::Light
+            };
+            cfg.appearance.pattern.enabled = true;
+            cfg.appearance.pattern.style = PatternStyle::ThemeDefault;
+            cfg.appearance.adaptive.enabled = true;
+            cfg.appearance.adaptive.mode = AdaptiveMode::AutoAdapt;
+            cfg.appearance.adaptive.intensity = AdaptiveIntensity::Balanced;
+            cfg.appearance.adaptive.scope = AdaptiveScope::UiAndWallpaperTint;
+
+            let base_tokens = manager.resolve_base_tokens(&cfg.appearance, dark);
+            let adaptive = AdaptivePaletteGenerator::generate(
+                &base_tokens,
+                &wallpaper_palette,
+                "synthetic://gradient",
+                "Synthetic",
+                AdaptiveIntensity::Balanced,
+                AdaptiveScope::UiAndWallpaperTint,
+            );
+            let palette = ThemePalette::from_tokens(adaptive.tokens, cfg.appearance.font_size);
+
+            let out = ctx.run_ui(RawInput::default(), |ui| {
+                let mut state = LauncherViewState {
+                    active_mode: SearchMode::Default,
+                    active_engine: WebSearchEngine::Google,
+                    web_search_cfg: &cfg.web_search,
+                    ai_provider: AiProviderKind::Groq,
+                    active_ai_model: None,
+                    ai_web_search: false,
+                    show_ai_citations: true,
+                    groq_key_configured: false,
+                    serpapi_key_configured: false,
+                    ai_state: &ai_state,
+                    next_mode_shortcut: "Alt+Right",
+                    prev_mode_shortcut: "Alt+Left",
+                    reduced_motion: false,
+                    pattern_cfg: &cfg.appearance.pattern,
+                    theme_default_pattern: def.default_pattern,
+                    query: &mut query,
+                    active_tab: CategoryFilter::All,
+                    results: &[],
+                    selected_index: &mut selected,
+                    show_actions_drawer: &mut show_actions,
+                    show_preview_pane: true,
+                    show_category_tabs: true,
+                    density: LayoutDensity::Expanded,
+                    row_height: 46.0,
+                    icon_size: 26.0,
+                    last_elapsed_ms: 0.5,
+                    is_indexing: false,
+                    is_watching: true,
+                    indexed_files_count: 10,
+                    discovered_apps_count: 5,
+                    hotkey_badge: "Alt+Space",
+                    status_banner: None,
+                    request_focus_input: &mut request_focus,
+                    preview_cache_path: &mut preview_path,
+                    preview_cache_text: &mut preview_text,
+                    app_icons: &app_icons,
+                    brand_assets: &mut assets,
+                };
+                let _ = render_launcher_view(ui, &palette, &mut state);
+            });
+            assert!(!out.shapes.is_empty());
+        }
+    }
+
+    for style in PatternStyle::CONCRETE {
+        cfg.appearance.pattern.style = style;
+        let palette = ThemePalette::from_config(&cfg, &ctx);
+        let out = ctx.run_ui(RawInput::default(), |ui| {
+            let mut state = LauncherViewState {
+                active_mode: SearchMode::Default,
+                active_engine: WebSearchEngine::Google,
+                web_search_cfg: &cfg.web_search,
+                ai_provider: AiProviderKind::Groq,
+                active_ai_model: None,
+                ai_web_search: false,
+                show_ai_citations: true,
+                groq_key_configured: false,
+                serpapi_key_configured: false,
+                ai_state: &ai_state,
+                next_mode_shortcut: "Alt+Right",
+                prev_mode_shortcut: "Alt+Left",
+                reduced_motion: false,
+                pattern_cfg: &cfg.appearance.pattern,
+                theme_default_pattern: PatternStyle::Seigaiha,
+                query: &mut query,
+                active_tab: CategoryFilter::All,
+                results: &[],
+                selected_index: &mut selected,
+                show_actions_drawer: &mut show_actions,
+                show_preview_pane: true,
+                show_category_tabs: true,
+                density: LayoutDensity::Expanded,
+                row_height: 46.0,
+                icon_size: 26.0,
+                last_elapsed_ms: 0.5,
+                is_indexing: false,
+                is_watching: true,
+                indexed_files_count: 10,
+                discovered_apps_count: 5,
+                hotkey_badge: "Alt+Space",
+                status_banner: None,
+                request_focus_input: &mut request_focus,
+                preview_cache_path: &mut preview_path,
+                preview_cache_text: &mut preview_text,
+                app_icons: &app_icons,
+                brand_assets: &mut assets,
+            };
+            let _ = render_launcher_view(ui, &palette, &mut state);
+        });
+        assert!(!out.shapes.is_empty());
+    }
 }

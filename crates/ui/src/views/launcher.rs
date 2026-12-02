@@ -4,11 +4,12 @@ use crate::fonts::{
     broad_sans_family, mono_family, mono_medium_family, serif_family, serif_italic_family,
 };
 use crate::markdown::{MarkdownAction, render_markdown};
-use crate::theme::ThemePalette;
+use crate::patterns::render_pattern_overlay;
+use crate::theme::{ThemePalette, to_color32, to_color32_opaque};
 use crate::views::settings::SettingsTab;
 use aqiro_core::{
-    AiProviderKind, CategoryFilter, IconHint, LayoutDensity, ResultAction, SearchMode,
-    SearchResult, WebSearchEngine, WebSearchModeConfig,
+    AiProviderKind, CategoryFilter, IconHint, LayoutDensity, PatternConfig, PatternStyle,
+    ResultAction, SearchMode, SearchResult, WebSearchEngine, WebSearchModeConfig,
 };
 use aqiro_providers::files::format_bytes;
 use aqiro_providers::provider_for_engine;
@@ -67,6 +68,8 @@ pub struct LauncherViewState<'a> {
     pub next_mode_shortcut: &'a str,
     pub prev_mode_shortcut: &'a str,
     pub reduced_motion: bool,
+    pub pattern_cfg: &'a PatternConfig,
+    pub theme_default_pattern: PatternStyle,
 
     pub query: &'a mut String,
     pub active_tab: CategoryFilter,
@@ -108,6 +111,31 @@ pub fn render_launcher_view(
 ) -> Vec<LauncherUiCommand> {
     let mut cmds = Vec::new();
     let scroll_to_selected = handle_keyboard_navigation(ui.ctx(), state, &mut cmds);
+
+    // Subtle adaptive wallpaper tint + Japanese pattern background layer (never obscures foreground)
+    let panel_rect = ui.max_rect();
+    if palette.tokens.background.wallpaper_tint.a > 0 {
+        ui.painter().rect_filled(
+            panel_rect,
+            palette.panel_radius,
+            to_color32(palette.tokens.background.wallpaper_tint),
+        );
+    }
+    let phase = if state.pattern_cfg.animate && !state.reduced_motion {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(50));
+        ui.ctx().input(|i| i.time as f32 * 0.6)
+    } else {
+        0.0
+    };
+    render_pattern_overlay(
+        ui.painter(),
+        panel_rect,
+        &palette.tokens,
+        state.pattern_cfg,
+        state.theme_default_pattern,
+        phase,
+    );
 
     // Top Header: brand left, sliding 3-mode switcher center-right, settings & close right
     ui.add_space(12.0);
@@ -1631,34 +1659,44 @@ fn render_result_row(
         ui.scroll_to_rect(row_rect, None);
     }
 
-    let (bg, title_col, sub_col, num_col, match_col) = if is_selected {
+    let (bg, title_col, sub_col, num_col, match_col, selected_bar) = if is_selected {
         (
-            palette.capsule_bg,
-            palette.capsule_ink,
-            palette.closing_muted,
-            palette.capsule_ink,
-            palette.capsule_ink,
+            to_color32_opaque(palette.tokens.result.selected),
+            to_color32_opaque(palette.tokens.result.title),
+            to_color32_opaque(palette.tokens.result.description),
+            to_color32_opaque(palette.tokens.accent.primary),
+            to_color32_opaque(palette.tokens.accent.primary),
+            true,
         )
     } else if resp.hovered() {
         (
-            palette.canvas_hover,
-            palette.ink,
-            palette.ink_muted,
+            to_color32(palette.tokens.result.hover),
+            to_color32_opaque(palette.tokens.result.title),
+            to_color32_opaque(palette.tokens.result.description),
             palette.ink,
             palette.accent,
+            false,
         )
     } else {
         (
             Color32::TRANSPARENT,
-            palette.ink,
-            palette.ink_muted,
+            to_color32_opaque(palette.tokens.result.title),
+            to_color32_opaque(palette.tokens.result.description),
             palette.ink_muted,
             palette.accent,
+            false,
         )
     };
 
     if bg != Color32::TRANSPARENT {
         ui.painter().rect_filled(row_rect, CornerRadius::ZERO, bg);
+    }
+    if selected_bar {
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(row_rect.min, Vec2::new(3.5, row_rect.height())),
+            CornerRadius::ZERO,
+            to_color32_opaque(palette.tokens.accent.primary),
+        );
     }
 
     let marker = format!("{:02}", idx + 1);
@@ -1732,7 +1770,7 @@ fn render_result_row(
             ui.painter(),
             egui::pos2(row_rect.right() - 26.0, row_rect.center().y),
             12.0,
-            palette.capsule_ink,
+            to_color32_opaque(palette.tokens.accent.primary),
         );
     } else {
         ui.painter().text(

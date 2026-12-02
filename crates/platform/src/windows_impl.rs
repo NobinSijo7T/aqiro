@@ -3,6 +3,7 @@ use crate::app_discovery::DiscoveredApp;
 use crate::error::{PlatformError, Result};
 use crate::ipc::IpcCommand;
 use crate::startup::StartupRegistrationState;
+use crate::wallpaper::{WallpaperDescriptor, build_wallpaper_source_key};
 use aqiro_core::{ActionKind, AppearanceConfig};
 use raw_window_handle::RawWindowHandle;
 use std::collections::HashSet;
@@ -14,7 +15,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 use walkdir::WalkDir;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, HWND, MAX_PATH, WAIT_OBJECT_0,
+    CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, HWND, MAX_PATH, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
@@ -30,13 +31,14 @@ use windows::Win32::System::Com::{
     CoUninitialize, IPersistFile, STGM_READ,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE,
-    REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
-    RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_NOTIFY, KEY_QUERY_VALUE, KEY_READ,
+    KEY_SET_VALUE, REG_NOTIFY_CHANGE_LAST_SET, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegNotifyChangeKeyValue,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, INFINITE, OpenEventW, SYNCHRONIZATION_ACCESS_RIGHTS, SetEvent,
-    WaitForMultipleObjects,
+    CreateEventW, CreateMutexW, INFINITE, OpenEventW, ResetEvent, SYNCHRONIZATION_ACCESS_RIGHTS,
+    SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{
     FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, IShellLinkW, SHFILEINFOW,
@@ -45,8 +47,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GetIconInfo, HICON, ICONINFO, MB_ICONERROR, MB_OK, MessageBoxW,
-    SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SystemParametersInfoW,
+    SPI_GETCLIENTAREAANIMATION, SPI_GETDESKWALLPAPER, SW_SHOWNORMAL,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 use windows::core::{HSTRING, Interface, PCWSTR, PWSTR};
 
@@ -931,4 +933,286 @@ pub fn prefers_reduced_motion() -> bool {
     }
     .is_ok();
     ok && client_area_animation == 0
+}
+
+pub fn available_wallpaper_monitors() -> Vec<String> {
+    let mut monitors = vec!["Primary Monitor".to_string()];
+    let subkey = HSTRING::from("Control Panel\\Desktop");
+    let mut hkey = HKEY::default();
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            &subkey,
+            0,
+            KEY_QUERY_VALUE,
+            &raw mut hkey,
+        )
+    }
+    .is_ok()
+    {
+        for idx in 1..4_u32 {
+            let val_name = HSTRING::from(format!("TranscodedImageCache_{idx:03}"));
+            let mut val_type = REG_VALUE_TYPE::default();
+            let mut len = 0_u32;
+            let exists = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    &val_name,
+                    None,
+                    Some(&raw mut val_type),
+                    None,
+                    Some(&raw mut len),
+                )
+            }
+            .is_ok();
+            if exists && len > 0 {
+                monitors.push(format!("Display {}", idx + 1));
+            }
+        }
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+    }
+    monitors
+}
+
+pub fn query_desktop_wallpaper(selected_monitor: Option<usize>) -> WallpaperDescriptor {
+    let monitor_idx = selected_monitor.unwrap_or(0);
+    let monitor_label = if monitor_idx == 0 {
+        "Primary Monitor".to_string()
+    } else {
+        format!("Display {}", monitor_idx + 1)
+    };
+
+    // 1. Check monitor-specific TranscodedImageCache entry when multi-monitor > 0
+    if monitor_idx > 0
+        && let Some(p) = read_transcoded_cache_path(Some(monitor_idx))
+        && p.is_file()
+    {
+        return WallpaperDescriptor {
+            source_key: build_wallpaper_source_key(&p),
+            path: Some(p),
+            monitor_label,
+            status_detail: "Wallpaper detected (Windows Display Cache)".to_string(),
+            auto_detection_available: true,
+        };
+    }
+
+    // 2. Standard Win32 SystemParametersInfoW(SPI_GETDESKWALLPAPER)
+    let mut buf = vec![0_u16; 1024];
+    let spi_ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            buf.len() as u32,
+            Some(buf.as_mut_ptr().cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    if spi_ok {
+        let raw = utf16_z_to_string(&buf);
+        let candidate = PathBuf::from(raw.trim());
+        if !raw.trim().is_empty() && candidate.is_file() {
+            return WallpaperDescriptor {
+                source_key: build_wallpaper_source_key(&candidate),
+                path: Some(candidate),
+                monitor_label,
+                status_detail: "Wallpaper detected (Windows Desktop API)".to_string(),
+                auto_detection_available: true,
+            };
+        }
+    }
+
+    // 3. Fallback: %APPDATA%\Microsoft\Windows\Themes\TranscodedWallpaper (handles Windows Spotlight/Slideshow)
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let themes_dir = PathBuf::from(appdata).join("Microsoft/Windows/Themes");
+        let transcoded = themes_dir.join("TranscodedWallpaper");
+        if transcoded.is_file() {
+            return WallpaperDescriptor {
+                source_key: build_wallpaper_source_key(&transcoded),
+                path: Some(transcoded),
+                monitor_label,
+                status_detail: "Wallpaper detected (Windows TranscodedWallpaper)".to_string(),
+                auto_detection_available: true,
+            };
+        }
+        let cached_files = themes_dir.join("CachedFiles");
+        if let Ok(entries) = std::fs::read_dir(cached_files) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    return WallpaperDescriptor {
+                        source_key: build_wallpaper_source_key(&p),
+                        path: Some(p),
+                        monitor_label,
+                        status_detail: "Wallpaper detected (Windows CachedFiles)".to_string(),
+                        auto_detection_available: true,
+                    };
+                }
+            }
+        }
+    }
+
+    // 4. Fallback: decode UTF-16 path from HKCU\Control Panel\Desktop\TranscodedImageCache
+    if let Some(p) = read_transcoded_cache_path(None)
+        && p.is_file()
+    {
+        return WallpaperDescriptor {
+            source_key: build_wallpaper_source_key(&p),
+            path: Some(p),
+            monitor_label,
+            status_detail: "Wallpaper detected (Windows Registry Cache)".to_string(),
+            auto_detection_available: true,
+        };
+    }
+
+    WallpaperDescriptor::unavailable(
+        "Desktop wallpaper file unavailable (solid color or inaccessible path). Choose a manual image instead.",
+        true,
+    )
+}
+
+fn read_transcoded_cache_path(monitor_idx: Option<usize>) -> Option<PathBuf> {
+    let subkey = HSTRING::from("Control Panel\\Desktop");
+    let val_name = HSTRING::from(match monitor_idx {
+        Some(idx) => format!("TranscodedImageCache_{idx:03}"),
+        None => "TranscodedImageCache".to_string(),
+    });
+    let mut hkey = HKEY::default();
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            &subkey,
+            0,
+            KEY_QUERY_VALUE,
+            &raw mut hkey,
+        )
+    }
+    .is_err()
+    {
+        return None;
+    }
+    let mut val_type = REG_VALUE_TYPE::default();
+    let mut buf = vec![0_u8; 2048];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        RegQueryValueExW(
+            hkey,
+            &val_name,
+            None,
+            Some(&raw mut val_type),
+            Some(buf.as_mut_ptr()),
+            Some(&raw mut len),
+        )
+    }
+    .is_ok();
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if !ok || (len as usize) <= 24 {
+        return None;
+    }
+    // Windows TranscodedImageCache prefixes a 24-byte header before null-terminated UTF-16LE path
+    let payload = &buf[24..(len as usize).min(buf.len())];
+    let u16s: Vec<u16> = payload
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
+    let decoded = utf16_z_to_string(&u16s);
+    let trimmed = decoded.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+pub struct WinWallpaperWatcher {
+    stop_event: usize,
+}
+
+impl Drop for WinWallpaperWatcher {
+    fn drop(&mut self) {
+        unsafe {
+            let h = HANDLE(self.stop_event as *mut _);
+            if !h.is_invalid() {
+                let _ = SetEvent(h);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+pub fn start_wallpaper_watcher(
+    tx: Sender<WallpaperDescriptor>,
+    selected_monitor: Option<usize>,
+) -> Option<WinWallpaperWatcher> {
+    let stop_event = unsafe { CreateEventW(None, true, false, None).ok()? };
+    let stop_val = stop_event.0 as usize;
+
+    let spawn_res = std::thread::Builder::new()
+        .name("aqiro-win-wallpaper-watch".to_string())
+        .spawn(move || {
+            let stop_h = HANDLE(stop_val as *mut _);
+            let subkey = HSTRING::from("Control Panel\\Desktop");
+            let mut hkey = HKEY::default();
+            if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &subkey, 0, KEY_NOTIFY, &raw mut hkey) }
+                .is_err()
+            {
+                return;
+            }
+            let Ok(reg_ev) = (unsafe { CreateEventW(None, true, false, None) }) else {
+                unsafe {
+                    let _ = RegCloseKey(hkey);
+                }
+                return;
+            };
+
+            let mut last_key = query_desktop_wallpaper(selected_monitor).source_key;
+            loop {
+                unsafe {
+                    let _ = ResetEvent(reg_ev);
+                }
+                let notify_ok = unsafe {
+                    RegNotifyChangeKeyValue(hkey, false, REG_NOTIFY_CHANGE_LAST_SET, reg_ev, true)
+                }
+                .is_ok();
+                if !notify_ok {
+                    break;
+                }
+
+                let wait = unsafe { WaitForMultipleObjects(&[stop_h, reg_ev], false, INFINITE) };
+                if wait == WAIT_OBJECT_0 {
+                    break;
+                }
+
+                // Debounce rapid Windows slideshow/TranscodedWallpaper writes (~500ms)
+                let debounce = unsafe { WaitForSingleObject(stop_h, 500) };
+                if debounce != WAIT_TIMEOUT {
+                    break;
+                }
+
+                let desc = query_desktop_wallpaper(selected_monitor);
+                if desc.source_key != last_key {
+                    last_key = desc.source_key.clone();
+                    if tx.send(desc).is_err() {
+                        break;
+                    }
+                }
+            }
+
+            unsafe {
+                let _ = CloseHandle(reg_ev);
+                let _ = RegCloseKey(hkey);
+            }
+        });
+
+    if spawn_res.is_err() {
+        unsafe {
+            let _ = CloseHandle(stop_event);
+        }
+        return None;
+    }
+
+    Some(WinWallpaperWatcher {
+        stop_event: stop_val,
+    })
 }

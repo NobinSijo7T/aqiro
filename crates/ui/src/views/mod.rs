@@ -1,2 +1,3 @@
 pub mod launcher;
 pub mod settings;
+pub mod theme_studio;

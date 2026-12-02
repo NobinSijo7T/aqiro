@@ -9,25 +9,31 @@ use crate::views::launcher::{LauncherUiCommand, LauncherViewState, render_launch
 use crate::views::settings::{
     SettingsCommand, SettingsTab, SettingsViewState, ShortcutTarget, render_settings_view,
 };
+use crate::views::theme_studio::{ThemeStudioCommand, ThemeStudioUiState};
 use aqiro_ai::{
     AiError, AiModelInfo, AiOrchestrator, AiProvider, AiRequest, AiStreamEvent, CancellationToken,
     ChatMessage, ChatRole, GroqProvider, ModelCache, OllamaProvider, SerpApiClient,
     build_http_client,
 };
 use aqiro_core::{
-    ActionKind, AiProviderKind, AppConfig, CategoryFilter, IconHint, ResultAction, SearchMode,
-    SearchResult, UsageStore, WebSearchEngine,
+    ActionKind, AdaptiveMode, AdaptiveSource, AdaptiveUpdateBehavior, AiProviderKind, AppConfig,
+    AppearanceConfig, CategoryFilter, IconHint, ResultAction, SearchMode, SearchResult, UsageStore,
+    WebSearchEngine,
 };
 use aqiro_indexer::{FileIndex, LiveFileWatcher};
 use aqiro_platform::{
     HotkeyHandle, HotkeyStatus, IpcCommand, IpcListener, OsSecretStore, SecretId, SecretStore,
-    StartupRegistrationState, apply_native_window_effects, execute_action,
-    install_desktop_shortcut_binding, mask_secret_preview, normalize_shortcut_spec,
-    parse_hotkey_string, prefers_reduced_motion, query_launch_at_login, register_global_hotkey,
-    set_launch_at_login, shortcuts_conflict,
+    StartupRegistrationState, WallpaperDescriptor, WallpaperWatcherHandle,
+    apply_native_window_effects, available_wallpaper_monitors, build_wallpaper_source_key,
+    execute_action, install_desktop_shortcut_binding, mask_secret_preview, normalize_shortcut_spec,
+    parse_hotkey_string, prefers_reduced_motion, query_current_wallpaper, query_launch_at_login,
+    register_global_hotkey, set_launch_at_login, shortcuts_conflict, start_wallpaper_watcher,
 };
 use aqiro_providers::{AppProvider, provider_for_engine};
 use aqiro_search::{SearchEngine, SearchResponse};
+use aqiro_theme::{
+    ExtractedWallpaperPalette, ThemeManager, ThemeRegistry, export_theme_json, import_theme_json,
+};
 use eframe::egui;
 use egui::{
     Color32, ColorImage, Key, Margin, Shadow, TextureHandle, TextureOptions, Vec2, ViewportCommand,
@@ -77,6 +83,13 @@ type ConnTestMsg = (
     Option<(String, Vec<AiModelInfo>)>,
 );
 
+type PaletteExtractMsg = (
+    String,
+    String,
+    Result<ExtractedWallpaperPalette, String>,
+    bool,
+);
+
 struct PendingConfirmation {
     result: SearchResult,
     action: ResultAction,
@@ -116,6 +129,16 @@ pub struct LauncherApp {
     conn_test_rx: tokio_mpsc::UnboundedReceiver<ConnTestMsg>,
     capturing_settings_shortcut: Option<ShortcutTarget>,
     mode_shortcut_status: Option<(bool, String)>,
+
+    theme_manager: ThemeManager,
+    theme_studio_ui: ThemeStudioUiState,
+    wallpaper_watcher: Option<WallpaperWatcherHandle>,
+    wallpaper_watch_rx: Option<Receiver<WallpaperDescriptor>>,
+    palette_extract_tx: Sender<PaletteExtractMsg>,
+    palette_extract_rx: Receiver<PaletteExtractMsg>,
+    active_extracted_palette: Option<(String, String, ExtractedWallpaperPalette)>,
+    theme_anim_active: bool,
+    last_resolved_theme_key: Option<String>,
 
     screen: ActiveScreen,
     settings_tab: SettingsTab,
@@ -209,8 +232,41 @@ impl LauncherApp {
         let active_engine = config.web_search.default_engine;
         let ai_web_search = config.ai.web_grounding.enabled_by_default;
 
+        let theme_registry = ThemeRegistry::new(Some(AppConfig::custom_themes_dir()));
+        let theme_manager = ThemeManager::new(theme_registry);
+        let (palette_extract_tx, palette_extract_rx) = channel();
+        let system_is_dark = cc.egui_ctx.system_theme() == Some(egui::Theme::Dark);
+        let init_wp = query_current_wallpaper(
+            ThemeManager::resolve_is_dark(&config.appearance, system_is_dark),
+            config.appearance.adaptive.selected_monitor_index,
+        );
+        let manual_input_init = config
+            .appearance
+            .adaptive
+            .manual_wallpaper_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let theme_studio_ui = ThemeStudioUiState {
+            preview_theme_id: None,
+            adaptive_status: if config.appearance.adaptive.cached_snapshot.is_some() {
+                "Loaded cached adaptive palette".to_string()
+            } else {
+                init_wp.status_detail.clone()
+            },
+            adaptive_extracting: false,
+            adaptive_source_label: init_wp.monitor_label.clone(),
+            adaptive_auto_supported: init_wp.auto_detection_available,
+            available_monitors: available_wallpaper_monitors(),
+            manual_image_input: manual_input_init,
+            pending_snapshot: None,
+            import_json_input: String::new(),
+            feedback: None,
+        };
+
         install_editorial_fonts(&cc.egui_ctx);
-        let palette = ThemePalette::from_config(&config, &cc.egui_ctx);
+        let init_tokens = theme_manager.resolve_base_tokens(&config.appearance, system_is_dark);
+        let palette = ThemePalette::from_tokens(init_tokens, config.appearance.font_size);
         palette.apply_to_ctx(&cc.egui_ctx);
 
         let mut app = Self {
@@ -248,6 +304,16 @@ impl LauncherApp {
             capturing_settings_shortcut: None,
             mode_shortcut_status: None,
 
+            theme_manager,
+            theme_studio_ui,
+            wallpaper_watcher: None,
+            wallpaper_watch_rx: None,
+            palette_extract_tx,
+            palette_extract_rx,
+            active_extracted_palette: None,
+            theme_anim_active: false,
+            last_resolved_theme_key: None,
+
             screen: initial_screen,
             settings_tab: SettingsTab::Appearance,
             is_visible: launch.start_visible,
@@ -279,6 +345,12 @@ impl LauncherApp {
         };
 
         app.sync_secrets_ui();
+        app.sync_wallpaper_watcher(&cc.egui_ctx);
+        if app.config.appearance.adaptive.enabled
+            && app.config.appearance.adaptive.source != AdaptiveSource::Disabled
+        {
+            app.refresh_wallpaper_palette(&cc.egui_ctx, false);
+        }
 
         if launch.start_visible && app.screen == ActiveScreen::Launcher {
             if app.active_mode == SearchMode::Default {
@@ -332,11 +404,349 @@ impl LauncherApp {
             ctx.send_viewport_cmd(ViewportCommand::Focus);
             if self.screen == ActiveScreen::Launcher {
                 self.request_focus_input = true;
-                self.dispatch_search();
+                if self.active_mode == SearchMode::Default {
+                    self.dispatch_search();
+                }
+            }
+            if self.config.appearance.adaptive.enabled
+                && self.config.appearance.adaptive.update_behavior == AdaptiveUpdateBehavior::OnOpen
+                && self.config.appearance.adaptive.mode == AdaptiveMode::AutoAdapt
+            {
+                self.refresh_wallpaper_palette(ctx, false);
             }
         } else {
             self.pending_confirm = None;
             self.show_actions_drawer = false;
+        }
+    }
+
+    fn effective_appearance_config(&self) -> AppearanceConfig {
+        let mut eff = self.config.appearance.clone();
+        if let Some(prev) = &self.theme_studio_ui.preview_theme_id {
+            eff.active_theme_id = prev.clone();
+        }
+        eff
+    }
+
+    fn build_current_palette(&mut self, ctx: &egui::Context) -> ThemePalette {
+        let system_is_dark = ctx.system_theme() == Some(egui::Theme::Dark);
+        let eff = self.effective_appearance_config();
+        let target_tokens = if eff.adaptive.enabled
+            && eff.adaptive.source != AdaptiveSource::Disabled
+            && let Some((src_key, src_label, extracted)) = &self.active_extracted_palette
+        {
+            let res = self.theme_manager.generate_adaptive(
+                &eff,
+                system_is_dark,
+                extracted,
+                src_key,
+                src_label,
+            );
+            res.tokens
+        } else {
+            self.theme_manager.resolve_base_tokens(&eff, system_is_dark)
+        };
+
+        let key = (
+            eff.active_theme_id.clone(),
+            target_tokens.is_dark,
+            eff.adaptive.enabled,
+        );
+        let animate = self.config.appearance.show_animations && !self.reduced_motion_os;
+        let (animated_tokens, still_animating) =
+            self.theme_manager
+                .sample_animated_tokens(target_tokens, key, animate);
+        self.theme_anim_active = still_animating;
+        ThemePalette::from_tokens(animated_tokens, eff.font_size)
+    }
+
+    fn sync_wallpaper_watcher(&mut self, ctx: &egui::Context) {
+        let should_watch = self.config.appearance.adaptive.enabled
+            && self.config.appearance.adaptive.mode == AdaptiveMode::AutoAdapt
+            && self.config.appearance.adaptive.source == AdaptiveSource::DesktopWallpaper
+            && self.config.appearance.adaptive.update_behavior == AdaptiveUpdateBehavior::Immediate;
+
+        if !should_watch {
+            self.wallpaper_watcher = None;
+            self.wallpaper_watch_rx = None;
+            return;
+        }
+        if self.wallpaper_watcher.is_some() {
+            return;
+        }
+        let system_is_dark = ctx.system_theme() == Some(egui::Theme::Dark);
+        let prefer_dark = ThemeManager::resolve_is_dark(&self.config.appearance, system_is_dark);
+        let (tx, rx) = channel();
+        let handle = start_wallpaper_watcher(
+            tx,
+            prefer_dark,
+            self.config.appearance.adaptive.selected_monitor_index,
+        );
+        if handle.is_some() {
+            self.wallpaper_watcher = handle;
+            self.wallpaper_watch_rx = Some(rx);
+        }
+    }
+
+    fn refresh_wallpaper_palette(&mut self, ctx: &egui::Context, as_preview: bool) {
+        let system_is_dark = ctx.system_theme() == Some(egui::Theme::Dark);
+        let prefer_dark = ThemeManager::resolve_is_dark(&self.config.appearance, system_is_dark);
+
+        let (img_path, src_key, src_label, auto_ok) = match self.config.appearance.adaptive.source {
+            AdaptiveSource::Disabled => {
+                self.theme_studio_ui.adaptive_status = "Adaptation is disabled".to_string();
+                return;
+            }
+            AdaptiveSource::ManualImage => {
+                let Some(p) = self
+                    .config
+                    .appearance
+                    .adaptive
+                    .manual_wallpaper_path
+                    .clone()
+                else {
+                    self.theme_studio_ui.adaptive_status =
+                        "Choose a manual image path above first.".to_string();
+                    return;
+                };
+                let key = build_wallpaper_source_key(&p);
+                (p.clone(), key, format!("Manual: {}", p.display()), true)
+            }
+            AdaptiveSource::DesktopWallpaper => {
+                let desc = query_current_wallpaper(
+                    prefer_dark,
+                    self.config.appearance.adaptive.selected_monitor_index,
+                );
+                self.theme_studio_ui.adaptive_auto_supported = desc.auto_detection_available;
+                self.theme_studio_ui.adaptive_source_label = desc.monitor_label.clone();
+                let Some(p) = desc.path else {
+                    self.theme_studio_ui.adaptive_status = desc.status_detail;
+                    self.theme_studio_ui.adaptive_extracting = false;
+                    return;
+                };
+                (
+                    p,
+                    desc.source_key,
+                    desc.status_detail,
+                    desc.auto_detection_available,
+                )
+            }
+        };
+        let _ = auto_ok;
+
+        // Avoid redundant extraction when cached in ThemeManager or matches active key
+        if let Some((cur_key, _, _)) = &self.active_extracted_palette
+            && cur_key == &src_key
+            && !as_preview
+        {
+            self.theme_studio_ui.adaptive_status = "Palette ready (cached)".to_string();
+            return;
+        }
+
+        self.theme_studio_ui.adaptive_extracting = true;
+        self.theme_studio_ui.adaptive_status = "Extracting colours...".to_string();
+        let tx = self.palette_extract_tx.clone();
+        let ctx_clone = ctx.clone();
+        std::thread::Builder::new()
+            .name("aqiro-wallpaper-extract".to_string())
+            .spawn(move || {
+                let res = aqiro_theme::extract_palette_from_image_path(&img_path)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send((src_key, src_label, res, as_preview));
+                ctx_clone.request_repaint();
+            })
+            .ok();
+    }
+
+    fn handle_theme_studio_command(&mut self, ctx: &egui::Context, cmd: ThemeStudioCommand) {
+        let system_is_dark = ctx.system_theme() == Some(egui::Theme::Dark);
+        match cmd {
+            ThemeStudioCommand::ApplyTheme(id) => {
+                if self.config.appearance.active_theme_id != id {
+                    self.config.appearance.previous_theme_id =
+                        Some(self.config.appearance.active_theme_id.clone());
+                    self.config.appearance.active_theme_id = id;
+                }
+                self.theme_studio_ui.preview_theme_id = None;
+                self.onboarding_state.preview_theme_id = None;
+                self.theme_manager.invalidate_derived_cache();
+                self.effects_applied = false;
+                let _ = self.config.save();
+                self.set_status("Theme applied");
+            }
+            ThemeStudioCommand::PreviewTheme(opt_id) => {
+                self.theme_studio_ui.preview_theme_id = opt_id;
+                self.theme_manager.invalidate_derived_cache();
+                self.effects_applied = false;
+            }
+            ThemeStudioCommand::RestorePreviousTheme => {
+                if let Some(prev) = self.config.appearance.previous_theme_id.take() {
+                    let cur = self.config.appearance.active_theme_id.clone();
+                    self.config.appearance.active_theme_id = prev;
+                    self.config.appearance.previous_theme_id = Some(cur);
+                    self.theme_studio_ui.preview_theme_id = None;
+                    self.theme_manager.invalidate_derived_cache();
+                    self.effects_applied = false;
+                    let _ = self.config.save();
+                    self.set_status("Restored previous theme");
+                }
+            }
+            ThemeStudioCommand::ResetAqiroDefault => {
+                self.config.appearance = AppearanceConfig::default();
+                self.theme_studio_ui.preview_theme_id = None;
+                self.theme_studio_ui.pending_snapshot = None;
+                self.active_extracted_palette = None;
+                self.theme_manager.invalidate_derived_cache();
+                self.sync_wallpaper_watcher(ctx);
+                self.effects_applied = false;
+                let _ = self.config.save();
+                self.set_status("Reset to AQIRO Editorial default");
+            }
+            ThemeStudioCommand::BrightnessChanged | ThemeStudioCommand::PatternChanged => {
+                self.theme_manager.invalidate_derived_cache();
+                self.effects_applied = false;
+                let _ = self.config.save();
+            }
+            ThemeStudioCommand::AdaptiveConfigChanged => {
+                self.theme_manager.invalidate_derived_cache();
+                self.sync_wallpaper_watcher(ctx);
+                if self.config.appearance.adaptive.enabled
+                    && self.config.appearance.adaptive.source != AdaptiveSource::Disabled
+                {
+                    if self.active_extracted_palette.is_none() {
+                        self.refresh_wallpaper_palette(ctx, false);
+                    } else if let Some((k, l, ext)) = &self.active_extracted_palette {
+                        let res = self.theme_manager.generate_adaptive(
+                            &self.config.appearance,
+                            system_is_dark,
+                            ext,
+                            k,
+                            l,
+                        );
+                        self.config.appearance.adaptive.cached_snapshot = Some(res.snapshot);
+                        self.theme_studio_ui.adaptive_status =
+                            if res.contrast_audit.adjusted_tokens > 0 {
+                                "Theme updated (Contrast adjustment applied)".to_string()
+                            } else {
+                                "Theme updated".to_string()
+                            };
+                    }
+                } else {
+                    self.theme_studio_ui.adaptive_status = "Adaptive Theme disabled".to_string();
+                }
+                self.effects_applied = false;
+                let _ = self.config.save();
+            }
+            ThemeStudioCommand::RefreshWallpaperPalette => {
+                self.active_extracted_palette = None;
+                self.theme_manager.invalidate_derived_cache();
+                self.refresh_wallpaper_palette(ctx, false);
+            }
+            ThemeStudioCommand::LoadManualWallpaper(raw_path) => {
+                let p = PathBuf::from(raw_path.trim());
+                if !p.is_file() {
+                    self.theme_studio_ui.adaptive_status =
+                        format!("Wallpaper file not found: {}", p.display());
+                    self.theme_studio_ui.feedback =
+                        Some((false, "Manual wallpaper file does not exist.".to_string()));
+                } else {
+                    self.config.appearance.adaptive.source = AdaptiveSource::ManualImage;
+                    self.config.appearance.adaptive.mode = AdaptiveMode::ManualWallpaper;
+                    self.config.appearance.adaptive.manual_wallpaper_path = Some(p);
+                    self.config.appearance.adaptive.enabled = true;
+                    self.active_extracted_palette = None;
+                    self.theme_manager.invalidate_derived_cache();
+                    self.sync_wallpaper_watcher(ctx);
+                    self.refresh_wallpaper_palette(ctx, false);
+                    let _ = self.config.save();
+                }
+            }
+            ThemeStudioCommand::ApplyAdaptivePreview => {
+                if let Some(snap) = self.theme_studio_ui.pending_snapshot.take() {
+                    self.config.appearance.adaptive.enabled = true;
+                    self.config.appearance.adaptive.cached_snapshot = Some(snap);
+                    self.theme_studio_ui.adaptive_status = "Theme updated".to_string();
+                    self.effects_applied = false;
+                    let _ = self.config.save();
+                }
+            }
+            ThemeStudioCommand::CancelAdaptivePreview => {
+                self.theme_studio_ui.pending_snapshot = None;
+            }
+            ThemeStudioCommand::ResetAdaptive => {
+                self.config.appearance.adaptive = Default::default();
+                self.active_extracted_palette = None;
+                self.theme_studio_ui.pending_snapshot = None;
+                self.theme_manager.invalidate_derived_cache();
+                self.sync_wallpaper_watcher(ctx);
+                self.theme_studio_ui.adaptive_status = "Adaptive settings reset".to_string();
+                self.effects_applied = false;
+                let _ = self.config.save();
+            }
+            ThemeStudioCommand::ExportCurrentTheme => {
+                let def = self
+                    .theme_manager
+                    .active_definition(&self.config.appearance)
+                    .clone();
+                match export_theme_json(&def) {
+                    Ok(json) => {
+                        ctx.copy_text(json.clone());
+                        let export_dir = AppConfig::custom_themes_dir();
+                        let _ = std::fs::create_dir_all(&export_dir);
+                        let file_path = export_dir.join(format!("{}.export.json", def.id));
+                        let _ = std::fs::write(&file_path, json);
+                        self.theme_studio_ui.feedback = Some((
+                            true,
+                            format!(
+                                "Copied JSON to clipboard & saved to {}",
+                                file_path.display()
+                            ),
+                        ));
+                    }
+                    Err(err) => {
+                        self.theme_studio_ui.feedback = Some((false, err.to_string()));
+                    }
+                }
+            }
+            ThemeStudioCommand::ImportThemeJson(input) => {
+                let raw = if input.trim_start().starts_with('{') {
+                    Ok(input)
+                } else {
+                    std::fs::read_to_string(PathBuf::from(input.trim()))
+                        .map_err(|e| format!("Could not read file: {e}"))
+                };
+                match raw {
+                    Ok(json_str) => match import_theme_json(&json_str) {
+                        Ok(def) => {
+                            let new_id = def.id.clone();
+                            let new_name = def.name.clone();
+                            match self.theme_manager.registry.register_custom(def) {
+                                Ok(_) => {
+                                    self.config.appearance.previous_theme_id =
+                                        Some(self.config.appearance.active_theme_id.clone());
+                                    self.config.appearance.active_theme_id = new_id;
+                                    self.theme_studio_ui.import_json_input.clear();
+                                    self.theme_studio_ui.feedback = Some((
+                                        true,
+                                        format!("Imported custom theme \"{new_name}\"."),
+                                    ));
+                                    self.effects_applied = false;
+                                    let _ = self.config.save();
+                                }
+                                Err(err) => {
+                                    self.theme_studio_ui.feedback = Some((false, err.to_string()));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            self.theme_studio_ui.feedback = Some((false, err.to_string()));
+                        }
+                    },
+                    Err(err) => {
+                        self.theme_studio_ui.feedback = Some((false, err));
+                    }
+                }
+            }
         }
     }
 
@@ -1175,7 +1585,61 @@ impl LauncherApp {
             }
         }
 
-        if ai_updated {
+        let mut theme_updated = false;
+        while let Ok((src_key, src_label, res, as_preview)) = self.palette_extract_rx.try_recv() {
+            theme_updated = true;
+            self.theme_studio_ui.adaptive_extracting = false;
+            match res {
+                Ok(extracted) => {
+                    let system_is_dark = ctx.system_theme() == Some(egui::Theme::Dark);
+                    let res = self.theme_manager.generate_adaptive(
+                        &self.config.appearance,
+                        system_is_dark,
+                        &extracted,
+                        &src_key,
+                        &src_label,
+                    );
+                    self.active_extracted_palette = Some((src_key, src_label, extracted));
+                    if as_preview {
+                        self.theme_studio_ui.pending_snapshot = Some(res.snapshot);
+                        self.theme_studio_ui.adaptive_status = "Palette ready".to_string();
+                    } else {
+                        let adjusted = res.contrast_audit.adjusted_tokens > 0;
+                        self.config.appearance.adaptive.cached_snapshot = Some(res.snapshot);
+                        self.theme_studio_ui.adaptive_status = if adjusted {
+                            "Theme updated (Contrast adjustment applied)".to_string()
+                        } else {
+                            "Theme updated".to_string()
+                        };
+                        let _ = self.config.save();
+                    }
+                    self.effects_applied = false;
+                }
+                Err(err) => {
+                    self.theme_studio_ui.adaptive_status = format!("Wallpaper unavailable: {err}");
+                }
+            }
+        }
+
+        let mut pending_wp_refresh = false;
+        if let Some(rx) = &self.wallpaper_watch_rx {
+            while let Ok(desc) = rx.try_recv() {
+                if desc.path.is_some()
+                    && self
+                        .active_extracted_palette
+                        .as_ref()
+                        .is_none_or(|(k, _, _)| k != &desc.source_key)
+                {
+                    pending_wp_refresh = true;
+                }
+            }
+        }
+        if pending_wp_refresh {
+            self.refresh_wallpaper_palette(ctx, false);
+            theme_updated = true;
+        }
+
+        if ai_updated || theme_updated {
             ctx.request_repaint();
         }
 
@@ -1277,8 +1741,8 @@ impl eframe::App for LauncherApp {
         self.poll_background_events(ctx);
 
         // Wake up periodically for hotkey/tray/IPC events even while window is hidden;
-        // stream AI responses smoothly at ~60Hz while generating.
-        if self.ai_state.is_streaming() || self.ai_state.models_loading {
+        // stream AI responses or animate theme transitions smoothly at ~60Hz while active.
+        if self.ai_state.is_streaming() || self.ai_state.models_loading || self.theme_anim_active {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else {
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -1297,10 +1761,24 @@ impl eframe::App for LauncherApp {
             self.status_banner = None;
         }
 
-        let palette = ThemePalette::from_config(&self.config, ctx);
-        if self.last_theme_dark != Some(palette.is_dark) || !self.effects_applied {
+        let eff = self.effective_appearance_config();
+        let resolved_key = format!(
+            "{}:{:?}:{}",
+            eff.active_theme_id,
+            eff.theme,
+            self.theme_studio_ui
+                .preview_theme_id
+                .as_deref()
+                .unwrap_or("")
+        );
+        let palette = self.build_current_palette(ctx);
+        if self.last_theme_dark != Some(palette.is_dark)
+            || self.last_resolved_theme_key.as_deref() != Some(resolved_key.as_str())
+            || !self.effects_applied
+        {
             palette.apply_to_ctx(ctx);
             self.last_theme_dark = Some(palette.is_dark);
+            self.last_resolved_theme_key = Some(resolved_key);
             if let Ok(wh) = frame.window_handle() {
                 apply_native_window_effects(wh.as_raw(), &self.config.appearance, palette.is_dark);
                 self.effects_applied = true;
@@ -1310,7 +1788,8 @@ impl eframe::App for LauncherApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let palette = ThemePalette::from_config(&self.config, &ctx);
+        let system_is_dark = ctx.system_theme() == Some(egui::Theme::Dark);
+        let palette = self.build_current_palette(&ctx);
 
         // Escape handling
         let esc_pressed = ctx.input(|i| i.key_pressed(Key::Escape));
@@ -1411,6 +1890,8 @@ impl eframe::App for LauncherApp {
                             &hotkey_detail,
                             &mut self.secrets_ui,
                             &self.ai_state,
+                            &self.theme_manager.registry,
+                            system_is_dark,
                         );
                         for cmd in cmds {
                             match cmd {
@@ -1473,7 +1954,27 @@ impl eframe::App for LauncherApp {
                                 OnboardingCommand::OpenUrl(url) => {
                                     self.open_external_url(&ctx, url);
                                 }
+                                OnboardingCommand::SelectTheme(id) => {
+                                    self.handle_theme_studio_command(
+                                        &ctx,
+                                        ThemeStudioCommand::ApplyTheme(id),
+                                    );
+                                }
+                                OnboardingCommand::PreviewTheme(opt) => {
+                                    self.handle_theme_studio_command(
+                                        &ctx,
+                                        ThemeStudioCommand::PreviewTheme(opt),
+                                    );
+                                }
+                                OnboardingCommand::ToggleAdaptive(enabled) => {
+                                    self.config.appearance.adaptive.enabled = enabled;
+                                    self.handle_theme_studio_command(
+                                        &ctx,
+                                        ThemeStudioCommand::AdaptiveConfigChanged,
+                                    );
+                                }
                                 OnboardingCommand::ThemeChanged => {
+                                    self.theme_manager.invalidate_derived_cache();
                                     self.effects_applied = false;
                                     let _ = self.config.save();
                                 }
@@ -1481,6 +1982,8 @@ impl eframe::App for LauncherApp {
                                     let _ = self.config.save();
                                 }
                                 OnboardingCommand::CompleteOnboarding => {
+                                    self.theme_studio_ui.preview_theme_id = None;
+                                    self.onboarding_state.preview_theme_id = None;
                                     self.finish_onboarding(&ctx);
                                 }
                             }
@@ -1492,6 +1995,10 @@ impl eframe::App for LauncherApp {
                         let banner = self.status_banner.as_ref().map(|(s, _)| s.as_str());
                         let reduced_motion = self.is_reduced_motion();
                         let active_model = self.current_ai_model().map(str::to_string);
+                        let theme_def_pattern = self
+                            .theme_manager
+                            .active_definition(&self.config.appearance)
+                            .default_pattern;
                         let mut view_state = LauncherViewState {
                             active_mode: self.active_mode,
                             active_engine: self.active_engine,
@@ -1506,6 +2013,8 @@ impl eframe::App for LauncherApp {
                             next_mode_shortcut: &self.config.hotkeys.next_mode,
                             prev_mode_shortcut: &self.config.hotkeys.prev_mode,
                             reduced_motion,
+                            pattern_cfg: &self.config.appearance.pattern,
+                            theme_default_pattern: theme_def_pattern,
 
                             query: &mut self.query,
                             active_tab: self.active_tab,
@@ -1675,6 +2184,9 @@ impl eframe::App for LauncherApp {
                             secrets_ui: &mut self.secrets_ui,
                             ai_state: &self.ai_state,
                             brand_assets: &mut self.brand_assets,
+                            theme_registry: &self.theme_manager.registry,
+                            theme_studio: &mut self.theme_studio_ui,
+                            system_is_dark,
                         };
                         let cmds = render_settings_view(ui, &palette, &mut settings_state);
                         for cmd in cmds {
@@ -1804,6 +2316,9 @@ impl eframe::App for LauncherApp {
                                     self.config.ai.provider = kind;
                                     let _ = self.config.save();
                                     self.ensure_models_loaded(kind, false);
+                                }
+                                SettingsCommand::ThemeStudio(sc) => {
+                                    self.handle_theme_studio_command(&ctx, sc);
                                 }
                             }
                         }
