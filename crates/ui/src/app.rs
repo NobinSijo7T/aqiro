@@ -1,3 +1,4 @@
+use crate::ai_state::{AiRuntimeUiState, AiTurn, SecretUiState};
 use crate::assets::BrandAssets;
 use crate::fonts::install_editorial_fonts;
 use crate::onboarding::{
@@ -6,19 +7,26 @@ use crate::onboarding::{
 use crate::theme::ThemePalette;
 use crate::views::launcher::{LauncherUiCommand, LauncherViewState, render_launcher_view};
 use crate::views::settings::{
-    SettingsCommand, SettingsTab, SettingsViewState, render_settings_view,
+    SettingsCommand, SettingsTab, SettingsViewState, ShortcutTarget, render_settings_view,
+};
+use aqiro_ai::{
+    AiError, AiModelInfo, AiOrchestrator, AiProvider, AiRequest, AiStreamEvent, CancellationToken,
+    ChatMessage, ChatRole, GroqProvider, ModelCache, OllamaProvider, SerpApiClient,
+    build_http_client,
 };
 use aqiro_core::{
-    ActionKind, AppConfig, CategoryFilter, IconHint, ResultAction, SearchResult, UsageStore,
+    ActionKind, AiProviderKind, AppConfig, CategoryFilter, IconHint, ResultAction, SearchMode,
+    SearchResult, UsageStore, WebSearchEngine,
 };
 use aqiro_indexer::{FileIndex, LiveFileWatcher};
 use aqiro_platform::{
-    HotkeyHandle, HotkeyStatus, IpcCommand, IpcListener, StartupRegistrationState,
-    apply_native_window_effects, execute_action, install_desktop_shortcut_binding,
+    HotkeyHandle, HotkeyStatus, IpcCommand, IpcListener, OsSecretStore, SecretId, SecretStore,
+    StartupRegistrationState, apply_native_window_effects, execute_action,
+    install_desktop_shortcut_binding, mask_secret_preview, normalize_shortcut_spec,
     parse_hotkey_string, prefers_reduced_motion, query_launch_at_login, register_global_hotkey,
-    set_launch_at_login,
+    set_launch_at_login, shortcuts_conflict,
 };
-use aqiro_providers::AppProvider;
+use aqiro_providers::{AppProvider, provider_for_engine};
 use aqiro_search::{SearchEngine, SearchResponse};
 use eframe::egui;
 use egui::{
@@ -53,7 +61,21 @@ enum ActiveScreen {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnTestTarget {
+    Groq,
+    Ollama,
+    SerpApi,
+}
+
 type IconLoadResult = (String, Option<(Vec<u8>, u32, u32)>);
+type ModelsFetchResult = (AiProviderKind, String, Result<Vec<AiModelInfo>, String>);
+type ConnTestMsg = (
+    ConnTestTarget,
+    bool,
+    String,
+    Option<(String, Vec<AiModelInfo>)>,
+);
 
 struct PendingConfirmation {
     result: SearchResult,
@@ -77,6 +99,23 @@ pub struct LauncherApp {
     tray_toggle_id: Option<MenuId>,
     tray_settings_id: Option<MenuId>,
     tray_quit_id: Option<MenuId>,
+
+    secret_store: Arc<dyn SecretStore>,
+    model_cache: ModelCache,
+    active_mode: SearchMode,
+    active_engine: WebSearchEngine,
+    ai_web_search: bool,
+    ai_state: AiRuntimeUiState,
+    secrets_ui: SecretUiState,
+    ai_stream_tx: tokio_mpsc::UnboundedSender<AiStreamEvent>,
+    ai_stream_rx: tokio_mpsc::UnboundedReceiver<AiStreamEvent>,
+    ai_cancel_token: Option<CancellationToken>,
+    models_tx: tokio_mpsc::UnboundedSender<ModelsFetchResult>,
+    models_rx: tokio_mpsc::UnboundedReceiver<ModelsFetchResult>,
+    conn_test_tx: tokio_mpsc::UnboundedSender<ConnTestMsg>,
+    conn_test_rx: tokio_mpsc::UnboundedReceiver<ConnTestMsg>,
+    capturing_settings_shortcut: Option<ShortcutTarget>,
+    mode_shortcut_status: Option<(bool, String)>,
 
     screen: ActiveScreen,
     settings_tab: SettingsTab,
@@ -124,6 +163,9 @@ impl LauncherApp {
         tray_ids: Option<(MenuId, MenuId, MenuId)>,
     ) -> Self {
         let (search_tx, search_rx) = tokio_mpsc::unbounded_channel();
+        let (ai_stream_tx, ai_stream_rx) = tokio_mpsc::unbounded_channel();
+        let (models_tx, models_rx) = tokio_mpsc::unbounded_channel();
+        let (conn_test_tx, conn_test_rx) = tokio_mpsc::unbounded_channel();
         let (ipc_tx, ipc_rx) = channel();
         let (icon_req_tx, icon_req_rx) = channel::<(String, PathBuf)>();
         let (icon_res_tx, icon_res_rx) = channel::<IconLoadResult>();
@@ -162,11 +204,16 @@ impl LauncherApp {
             Err(err) => Some(err.to_string()),
         };
 
+        let secret_store: Arc<dyn SecretStore> = Arc::new(OsSecretStore);
+        let active_mode = config.default_search_mode;
+        let active_engine = config.web_search.default_engine;
+        let ai_web_search = config.ai.web_grounding.enabled_by_default;
+
         install_editorial_fonts(&cc.egui_ctx);
         let palette = ThemePalette::from_config(&config, &cc.egui_ctx);
         palette.apply_to_ctx(&cc.egui_ctx);
 
-        let app = Self {
+        let mut app = Self {
             config,
             usage_store,
             file_index,
@@ -183,6 +230,24 @@ impl LauncherApp {
             tray_toggle_id: tray_ids.as_ref().map(|t| t.0.clone()),
             tray_settings_id: tray_ids.as_ref().map(|t| t.1.clone()),
             tray_quit_id: tray_ids.as_ref().map(|t| t.2.clone()),
+
+            secret_store,
+            model_cache: ModelCache::new(),
+            active_mode,
+            active_engine,
+            ai_web_search,
+            ai_state: AiRuntimeUiState::default(),
+            secrets_ui: SecretUiState::default(),
+            ai_stream_tx,
+            ai_stream_rx,
+            ai_cancel_token: None,
+            models_tx,
+            models_rx,
+            conn_test_tx,
+            conn_test_rx,
+            capturing_settings_shortcut: None,
+            mode_shortcut_status: None,
+
             screen: initial_screen,
             settings_tab: SettingsTab::Appearance,
             is_visible: launch.start_visible,
@@ -213,8 +278,15 @@ impl LauncherApp {
             reduced_motion_os,
         };
 
+        app.sync_secrets_ui();
+
         if launch.start_visible && app.screen == ActiveScreen::Launcher {
-            app.dispatch_search();
+            if app.active_mode == SearchMode::Default {
+                app.dispatch_search();
+            } else if app.active_mode == SearchMode::Ai {
+                let provider = app.config.ai.provider;
+                app.ensure_models_loaded(provider, false);
+            }
         } else if !launch.start_visible {
             cc.egui_ctx
                 .send_viewport_cmd(ViewportCommand::Visible(false));
@@ -298,10 +370,571 @@ impl LauncherApp {
         outcome
     }
 
+    fn sync_secrets_ui(&mut self) {
+        match self.secret_store.get_secret(SecretId::GroqApiKey) {
+            Ok(Some(v)) => {
+                self.secrets_ui.groq_key_present = true;
+                self.secrets_ui.groq_key_preview = mask_secret_preview(&v);
+            }
+            Ok(None) => {
+                self.secrets_ui.groq_key_present = false;
+                self.secrets_ui.groq_key_preview.clear();
+            }
+            Err(err) => {
+                tracing::warn!(?err, "failed to read Groq secret state");
+                self.secrets_ui.groq_key_present = false;
+            }
+        }
+        match self.secret_store.get_secret(SecretId::SerpApiKey) {
+            Ok(Some(v)) => {
+                self.secrets_ui.serpapi_key_present = true;
+                self.secrets_ui.serpapi_key_preview = mask_secret_preview(&v);
+            }
+            Ok(None) => {
+                self.secrets_ui.serpapi_key_present = false;
+                self.secrets_ui.serpapi_key_preview.clear();
+            }
+            Err(err) => {
+                tracing::warn!(?err, "failed to read SerpAPI secret state");
+                self.secrets_ui.serpapi_key_present = false;
+            }
+        }
+    }
+
+    fn ai_scope(&self, provider: AiProviderKind) -> String {
+        match provider {
+            AiProviderKind::Groq => {
+                if self.secrets_ui.groq_key_present {
+                    format!("groq:{}", self.secrets_ui.groq_key_preview)
+                } else {
+                    "groq:none".to_string()
+                }
+            }
+            AiProviderKind::Ollama => {
+                format!("ollama:{}", self.config.ai.ollama.server_url.trim())
+            }
+        }
+    }
+
+    fn current_ai_model(&self) -> Option<&str> {
+        let s = match self.config.ai.provider {
+            AiProviderKind::Groq => self.config.ai.groq.preferred_model.as_deref(),
+            AiProviderKind::Ollama => self.config.ai.ollama.preferred_model.as_deref(),
+        };
+        s.map(str::trim).filter(|m| !m.is_empty())
+    }
+
+    fn reconcile_selected_model(&mut self, provider: AiProviderKind, models: &[AiModelInfo]) {
+        if models.is_empty() {
+            return;
+        }
+        let selected = match provider {
+            AiProviderKind::Groq => &mut self.config.ai.groq.preferred_model,
+            AiProviderKind::Ollama => &mut self.config.ai.ollama.preferred_model,
+        };
+        let still_exists = selected
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty() && models.iter().any(|m| m.id == s));
+        if !still_exists {
+            *selected = Some(models[0].id.clone());
+            let _ = self.config.save();
+        }
+    }
+
+    fn build_ai_provider(&self, provider: AiProviderKind) -> Result<Arc<dyn AiProvider>, AiError> {
+        let timeout = self.config.ai.timeout_secs;
+        let client = build_http_client(timeout)?;
+        match provider {
+            AiProviderKind::Groq => {
+                let key = self
+                    .secret_store
+                    .get_secret(SecretId::GroqApiKey)
+                    .map_err(|e| AiError::Other(e.to_string()))?;
+                Ok(Arc::new(GroqProvider::with_client(client, key, None)))
+            }
+            AiProviderKind::Ollama => {
+                let p = OllamaProvider::with_client(client, &self.config.ai.ollama.server_url)?;
+                Ok(Arc::new(p))
+            }
+        }
+    }
+
+    fn ensure_models_loaded(&mut self, provider: AiProviderKind, force_refresh: bool) {
+        if force_refresh {
+            self.model_cache.invalidate(provider);
+        }
+        let scope = self.ai_scope(provider);
+        if !force_refresh && let Some(cached) = self.model_cache.get(provider, &scope) {
+            match provider {
+                AiProviderKind::Groq => self.ai_state.groq_models = cached.clone(),
+                AiProviderKind::Ollama => self.ai_state.ollama_models = cached.clone(),
+            }
+            self.reconcile_selected_model(provider, &cached);
+            self.ai_state.models_error = None;
+            return;
+        }
+
+        if provider == AiProviderKind::Groq && !self.secrets_ui.groq_key_present {
+            self.ai_state.groq_models.clear();
+            self.ai_state.models_loading = false;
+            self.ai_state.models_error = Some(
+                "Add a Groq API key in Settings → AI to discover available Groq chat models."
+                    .to_string(),
+            );
+            return;
+        }
+
+        let built = self.build_ai_provider(provider);
+        match built {
+            Ok(p) => {
+                self.ai_state.models_loading = true;
+                self.ai_state.models_error = None;
+                let tx = self.models_tx.clone();
+                self.runtime.spawn(async move {
+                    let cancel = CancellationToken::new();
+                    let res = p.list_models(&cancel).await.map_err(|e| e.to_string());
+                    let _ = tx.send((provider, scope, res));
+                });
+            }
+            Err(err) => {
+                self.ai_state.models_loading = false;
+                self.ai_state.models_error = Some(err.to_string());
+            }
+        }
+    }
+
+    fn start_connection_test(&mut self, target: ConnTestTarget) {
+        let tx = self.conn_test_tx.clone();
+        let timeout = self.config.ai.timeout_secs;
+        match target {
+            ConnTestTarget::Groq => {
+                self.secrets_ui.groq_testing = true;
+                self.secrets_ui.groq_status = None;
+                let scope = self.ai_scope(AiProviderKind::Groq);
+                let res = self.build_ai_provider(AiProviderKind::Groq);
+                self.runtime.spawn(async move {
+                    let cancel = CancellationToken::new();
+                    match res {
+                        Ok(p) => match p.test_connection(&cancel).await {
+                            Ok(ok) => {
+                                let _ = tx.send((
+                                    ConnTestTarget::Groq,
+                                    true,
+                                    ok.summary,
+                                    Some((scope, ok.models)),
+                                ));
+                            }
+                            Err(err) => {
+                                let _ =
+                                    tx.send((ConnTestTarget::Groq, false, err.to_string(), None));
+                            }
+                        },
+                        Err(err) => {
+                            let _ = tx.send((ConnTestTarget::Groq, false, err.to_string(), None));
+                        }
+                    }
+                });
+            }
+            ConnTestTarget::Ollama => {
+                self.secrets_ui.ollama_testing = true;
+                self.secrets_ui.ollama_status = None;
+                let scope = self.ai_scope(AiProviderKind::Ollama);
+                let res = self.build_ai_provider(AiProviderKind::Ollama);
+                self.runtime.spawn(async move {
+                    let cancel = CancellationToken::new();
+                    match res {
+                        Ok(p) => match p.test_connection(&cancel).await {
+                            Ok(ok) => {
+                                let _ = tx.send((
+                                    ConnTestTarget::Ollama,
+                                    true,
+                                    ok.summary,
+                                    Some((scope, ok.models)),
+                                ));
+                            }
+                            Err(err) => {
+                                let _ =
+                                    tx.send((ConnTestTarget::Ollama, false, err.to_string(), None));
+                            }
+                        },
+                        Err(err) => {
+                            let _ = tx.send((ConnTestTarget::Ollama, false, err.to_string(), None));
+                        }
+                    }
+                });
+            }
+            ConnTestTarget::SerpApi => {
+                self.secrets_ui.serpapi_testing = true;
+                self.secrets_ui.serpapi_status = None;
+                let key = self
+                    .secret_store
+                    .get_secret(SecretId::SerpApiKey)
+                    .ok()
+                    .flatten();
+                self.runtime.spawn(async move {
+                    let cancel = CancellationToken::new();
+                    match SerpApiClient::new(key, timeout) {
+                        Ok(client) => match client.test_connection(&cancel).await {
+                            Ok(summary) => {
+                                let _ = tx.send((ConnTestTarget::SerpApi, true, summary, None));
+                            }
+                            Err(err) => {
+                                let _ = tx.send((
+                                    ConnTestTarget::SerpApi,
+                                    false,
+                                    err.to_string(),
+                                    None,
+                                ));
+                            }
+                        },
+                        Err(err) => {
+                            let _ =
+                                tx.send((ConnTestTarget::SerpApi, false, err.to_string(), None));
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    fn save_secret_from_ui(&mut self, id: SecretId, raw: String) -> (bool, String) {
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            return (false, format!("{} cannot be empty.", id.label()));
+        }
+        match self.secret_store.set_secret(id, &trimmed) {
+            Ok(()) => {
+                self.sync_secrets_ui();
+                match id {
+                    SecretId::GroqApiKey => {
+                        self.secrets_ui.groq_key_input.clear();
+                        let ok = (
+                            true,
+                            "Saved Groq API key in OS credential store.".to_string(),
+                        );
+                        self.secrets_ui.groq_status = Some(ok.clone());
+                        self.ensure_models_loaded(AiProviderKind::Groq, true);
+                        ok
+                    }
+                    SecretId::SerpApiKey => {
+                        self.secrets_ui.serpapi_key_input.clear();
+                        let ok = (
+                            true,
+                            "Saved SerpAPI key in OS credential store.".to_string(),
+                        );
+                        self.secrets_ui.serpapi_status = Some(ok.clone());
+                        ok
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::error!(?err, "failed to store credential in keyring");
+                let msg = (false, err.to_string());
+                match id {
+                    SecretId::GroqApiKey => self.secrets_ui.groq_status = Some(msg.clone()),
+                    SecretId::SerpApiKey => self.secrets_ui.serpapi_status = Some(msg.clone()),
+                }
+                msg
+            }
+        }
+    }
+
+    fn delete_secret_from_ui(&mut self, id: SecretId) {
+        match self.secret_store.delete_secret(id) {
+            Ok(()) => {
+                self.sync_secrets_ui();
+                match id {
+                    SecretId::GroqApiKey => {
+                        self.ai_state.groq_models.clear();
+                        self.model_cache.invalidate(AiProviderKind::Groq);
+                        self.secrets_ui.groq_status =
+                            Some((true, "Removed stored Groq API key.".to_string()));
+                    }
+                    SecretId::SerpApiKey => {
+                        self.secrets_ui.serpapi_status =
+                            Some((true, "Removed stored SerpAPI key.".to_string()));
+                    }
+                }
+            }
+            Err(err) => {
+                let msg = (false, err.to_string());
+                match id {
+                    SecretId::GroqApiKey => self.secrets_ui.groq_status = Some(msg),
+                    SecretId::SerpApiKey => self.secrets_ui.serpapi_status = Some(msg),
+                }
+            }
+        }
+    }
+
+    fn stop_ai_generation(&mut self) {
+        if let Some(cancel) = self.ai_cancel_token.take() {
+            cancel.cancel();
+        }
+        if let Some(last) = self.ai_state.turns.last_mut() {
+            last.is_streaming = false;
+            last.is_searching_web = false;
+        }
+    }
+
+    fn submit_ai_prompt(&mut self, prompt: String, web_search: bool) {
+        let trimmed = prompt.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.stop_ai_generation();
+
+        let provider_kind = self.config.ai.provider;
+        let selected_model = self
+            .current_ai_model()
+            .map(str::to_string)
+            .or_else(|| {
+                self.ai_state
+                    .models_for(provider_kind)
+                    .first()
+                    .map(|m| m.id.clone())
+            })
+            .unwrap_or_default();
+
+        if provider_kind == AiProviderKind::Groq && !self.secrets_ui.groq_key_present {
+            self.ai_state.turns.push(AiTurn {
+                question: trimmed,
+                provider: provider_kind,
+                model: selected_model,
+                web_grounded: web_search,
+                answer: String::new(),
+                citations: Vec::new(),
+                is_streaming: false,
+                is_searching_web: false,
+                error: Some(AiError::MissingProviderKey("Groq".to_string()).to_string()),
+                missing_groq_key: true,
+                missing_serpapi_key: false,
+                web_search_failed: false,
+            });
+            return;
+        }
+
+        if web_search && !self.secrets_ui.serpapi_key_present {
+            self.ai_state.turns.push(AiTurn {
+                question: trimmed,
+                provider: provider_kind,
+                model: selected_model,
+                web_grounded: true,
+                answer: String::new(),
+                citations: Vec::new(),
+                is_streaming: false,
+                is_searching_web: false,
+                error: Some(AiError::MissingSerpApiKey.to_string()),
+                missing_groq_key: false,
+                missing_serpapi_key: true,
+                web_search_failed: true,
+            });
+            return;
+        }
+
+        if selected_model.trim().is_empty() {
+            self.ai_state.turns.push(AiTurn {
+                question: trimmed,
+                provider: provider_kind,
+                model: String::new(),
+                web_grounded: web_search,
+                answer: String::new(),
+                citations: Vec::new(),
+                is_streaming: false,
+                is_searching_web: false,
+                error: Some(format!(
+                    "No {} model available yet. Click REFRESH MODELS or check provider settings.",
+                    provider_kind.display_name()
+                )),
+                missing_groq_key: false,
+                missing_serpapi_key: false,
+                web_search_failed: false,
+            });
+            self.ensure_models_loaded(provider_kind, true);
+            return;
+        }
+
+        let provider = match self.build_ai_provider(provider_kind) {
+            Ok(p) => p,
+            Err(err) => {
+                self.ai_state.turns.push(AiTurn {
+                    question: trimmed,
+                    provider: provider_kind,
+                    model: selected_model,
+                    web_grounded: web_search,
+                    answer: String::new(),
+                    citations: Vec::new(),
+                    is_streaming: false,
+                    is_searching_web: false,
+                    error: Some(err.to_string()),
+                    missing_groq_key: false,
+                    missing_serpapi_key: false,
+                    web_search_failed: false,
+                });
+                return;
+            }
+        };
+
+        let serpapi = if web_search {
+            let key = self
+                .secret_store
+                .get_secret(SecretId::SerpApiKey)
+                .ok()
+                .flatten();
+            match SerpApiClient::new(key, self.config.ai.timeout_secs) {
+                Ok(c) => Some(c),
+                Err(err) => {
+                    self.ai_state.turns.push(AiTurn {
+                        question: trimmed,
+                        provider: provider_kind,
+                        model: selected_model,
+                        web_grounded: true,
+                        answer: String::new(),
+                        citations: Vec::new(),
+                        is_streaming: false,
+                        is_searching_web: false,
+                        error: Some(err.to_string()),
+                        missing_groq_key: false,
+                        missing_serpapi_key: false,
+                        web_search_failed: true,
+                    });
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        // Keep session-only history bounded (last 4 completed turns)
+        let today = chrono::Local::now().format("%Y-%m-%d");
+        let mut messages = vec![ChatMessage {
+            role: ChatRole::System,
+            content: format!(
+                "You are AQIRO Assistant, a concise, accurate desktop assistant. Today's date is {today}. Format answers cleanly using standard Markdown (headings, **bold** emphasis, bullet/numbered lists, fenced code blocks, and descriptive [Title](https://...) links)."
+            ),
+        }];
+        let completed_len = self.ai_state.turns.len();
+        let start = completed_len.saturating_sub(4);
+        for turn in &self.ai_state.turns[start..] {
+            if turn.error.is_none() && !turn.answer.trim().is_empty() {
+                messages.push(ChatMessage {
+                    role: ChatRole::User,
+                    content: turn.question.clone(),
+                });
+                messages.push(ChatMessage {
+                    role: ChatRole::Assistant,
+                    content: turn.answer.clone(),
+                });
+            }
+        }
+        messages.push(ChatMessage {
+            role: ChatRole::User,
+            content: trimmed.clone(),
+        });
+
+        self.ai_state.turns.push(AiTurn {
+            question: trimmed,
+            provider: provider_kind,
+            model: selected_model.clone(),
+            web_grounded: web_search,
+            answer: String::new(),
+            citations: Vec::new(),
+            is_streaming: true,
+            is_searching_web: web_search,
+            error: None,
+            missing_groq_key: false,
+            missing_serpapi_key: false,
+            web_search_failed: false,
+        });
+
+        let cancel = CancellationToken::new();
+        self.ai_cancel_token = Some(cancel.clone());
+        let req = AiRequest {
+            model: selected_model,
+            messages,
+            stream: self.config.ai.streaming,
+            max_tokens: self.config.ai.max_tokens,
+            timeout_secs: self.config.ai.timeout_secs,
+            web_search,
+        };
+        let max_web = self.config.ai.web_grounding.max_results;
+        let ctx_chars = self.config.ai.web_grounding.context_char_limit;
+        let tx = self.ai_stream_tx.clone();
+        self.runtime.spawn(async move {
+            AiOrchestrator::run_chat(provider, serpapi, req, max_web, ctx_chars, tx, cancel).await;
+        });
+    }
+
+    fn apply_mode_shortcuts(&mut self, next_mode: &str, prev_mode: &str) -> (bool, String) {
+        let next_t = next_mode.trim();
+        let prev_t = prev_mode.trim();
+        if let Err(err) = parse_hotkey_string(next_t) {
+            return (false, format!("Invalid Next Mode shortcut: {err}"));
+        }
+        if let Err(err) = parse_hotkey_string(prev_t) {
+            return (false, format!("Invalid Previous Mode shortcut: {err}"));
+        }
+        if shortcuts_conflict(next_t, prev_t) {
+            return (
+                false,
+                "Next Mode and Previous Mode shortcuts cannot be identical.".to_string(),
+            );
+        }
+        if shortcuts_conflict(next_t, &self.config.hotkeys.toggle_launcher) {
+            return (
+                false,
+                format!(
+                    "\"{next_t}\" conflicts with the global launcher shortcut ({}).",
+                    self.config.hotkeys.toggle_launcher
+                ),
+            );
+        }
+        if shortcuts_conflict(prev_t, &self.config.hotkeys.toggle_launcher) {
+            return (
+                false,
+                format!(
+                    "\"{prev_t}\" conflicts with the global launcher shortcut ({}).",
+                    self.config.hotkeys.toggle_launcher
+                ),
+            );
+        }
+
+        let next_norm = normalize_shortcut_spec(next_t).unwrap_or_else(|_| next_t.to_string());
+        let prev_norm = normalize_shortcut_spec(prev_t).unwrap_or_else(|_| prev_t.to_string());
+        self.config.hotkeys.next_mode = next_norm.clone();
+        self.config.hotkeys.prev_mode = prev_norm.clone();
+        let _ = self.config.save();
+        (
+            true,
+            format!("Mode switching shortcuts active: {prev_norm} / {next_norm}"),
+        )
+    }
+
+    fn open_external_url(&mut self, ctx: &egui::Context, url: String) {
+        match execute_action(&ActionKind::OpenUrl { url }) {
+            Ok(_) => {
+                if self.screen == ActiveScreen::Launcher && self.config.behavior.hide_on_launch {
+                    self.set_visible(ctx, false);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(?err, "failed to open URL");
+                self.set_status(format!("Failed to open browser: {err}"));
+            }
+        }
+    }
+
     fn apply_hotkey_setting(&mut self, spec: &str) -> (bool, String) {
         let trimmed = spec.trim();
         if let Err(err) = parse_hotkey_string(trimmed) {
             return (false, format!("Invalid shortcut: {err}"));
+        }
+        if shortcuts_conflict(trimmed, &self.config.hotkeys.next_mode)
+            || shortcuts_conflict(trimmed, &self.config.hotkeys.prev_mode)
+        {
+            return (
+                false,
+                "Conflicts with an AQIRO mode-switching shortcut.".to_string(),
+            );
         }
 
         // Drop the previous hotkey registration before registering the new one so
@@ -360,6 +993,9 @@ impl LauncherApp {
         }
 
         self.brand_assets.release_onboarding_bg();
+        self.active_mode = self.config.default_search_mode;
+        self.active_engine = self.config.web_search.default_engine;
+        self.ai_web_search = self.config.ai.web_grounding.enabled_by_default;
         self.screen = ActiveScreen::Launcher;
         self.effects_applied = false;
         self.request_focus_input = true;
@@ -367,7 +1003,12 @@ impl LauncherApp {
             self.config.layout.window_width,
             self.config.layout.window_height,
         )));
-        self.dispatch_search();
+        if self.active_mode == SearchMode::Default {
+            self.dispatch_search();
+        } else if self.active_mode == SearchMode::Ai {
+            let p = self.config.ai.provider;
+            self.ensure_models_loaded(p, false);
+        }
         ctx.request_repaint();
     }
 
@@ -421,6 +1062,120 @@ impl LauncherApp {
             }
         }
         if loaded_icons {
+            ctx.request_repaint();
+        }
+
+        let mut ai_updated = false;
+        while let Ok(ev) = self.ai_stream_rx.try_recv() {
+            ai_updated = true;
+            match ev {
+                AiStreamEvent::Started { .. } => {}
+                AiStreamEvent::WebSearchStarted => {
+                    if let Some(last) = self.ai_state.turns.last_mut() {
+                        last.is_searching_web = true;
+                    }
+                }
+                AiStreamEvent::Citations(citations) => {
+                    if let Some(last) = self.ai_state.turns.last_mut() {
+                        last.is_searching_web = false;
+                        last.citations = citations;
+                    }
+                }
+                AiStreamEvent::Delta(chunk) => {
+                    if let Some(last) = self.ai_state.turns.last_mut() {
+                        last.is_searching_web = false;
+                        last.answer.push_str(&chunk);
+                    }
+                }
+                AiStreamEvent::Completed { full_text } => {
+                    self.ai_cancel_token = None;
+                    if let Some(last) = self.ai_state.turns.last_mut() {
+                        last.is_searching_web = false;
+                        last.is_streaming = false;
+                        if last.answer.is_empty() && !full_text.is_empty() {
+                            last.answer = full_text;
+                        }
+                    }
+                }
+                AiStreamEvent::Error(err) => {
+                    self.ai_cancel_token = None;
+                    if let Some(last) = self.ai_state.turns.last_mut() {
+                        last.is_searching_web = false;
+                        last.is_streaming = false;
+                        last.missing_groq_key = matches!(
+                            err,
+                            AiError::MissingProviderKey(_) | AiError::InvalidApiKey(_)
+                        );
+                        last.missing_serpapi_key = matches!(err, AiError::MissingSerpApiKey);
+                        last.web_search_failed = last.web_grounded
+                            && (last.citations.is_empty()
+                                || matches!(
+                                    err,
+                                    AiError::MissingSerpApiKey | AiError::QuotaExhausted(_)
+                                ));
+                        last.error = Some(err.to_string());
+                    }
+                }
+                AiStreamEvent::Cancelled => {
+                    self.ai_cancel_token = None;
+                    if let Some(last) = self.ai_state.turns.last_mut() {
+                        last.is_searching_web = false;
+                        last.is_streaming = false;
+                    }
+                }
+            }
+        }
+
+        while let Ok((provider, scope, res)) = self.models_rx.try_recv() {
+            ai_updated = true;
+            self.ai_state.models_loading = false;
+            match res {
+                Ok(models) => {
+                    self.ai_state.models_error = None;
+                    self.model_cache.insert(provider, &scope, models.clone());
+                    match provider {
+                        AiProviderKind::Groq => self.ai_state.groq_models = models.clone(),
+                        AiProviderKind::Ollama => self.ai_state.ollama_models = models.clone(),
+                    }
+                    self.reconcile_selected_model(provider, &models);
+                }
+                Err(err) => {
+                    self.ai_state.models_error = Some(err);
+                }
+            }
+        }
+
+        while let Ok((target, ok, msg, cached)) = self.conn_test_rx.try_recv() {
+            ai_updated = true;
+            match target {
+                ConnTestTarget::Groq => {
+                    self.secrets_ui.groq_testing = false;
+                    self.secrets_ui.groq_status = Some((ok, msg));
+                    if let Some((scope, models)) = cached {
+                        self.model_cache
+                            .insert(AiProviderKind::Groq, &scope, models.clone());
+                        self.ai_state.groq_models = models.clone();
+                        self.reconcile_selected_model(AiProviderKind::Groq, &models);
+                    }
+                }
+                ConnTestTarget::Ollama => {
+                    self.secrets_ui.ollama_testing = false;
+                    self.secrets_ui.ollama_status = Some((ok, msg));
+                    if let Some((scope, models)) = cached {
+                        self.model_cache
+                            .insert(AiProviderKind::Ollama, &scope, models.clone());
+                        self.ai_state.ollama_models = models.clone();
+                        self.reconcile_selected_model(AiProviderKind::Ollama, &models);
+                    }
+                }
+                ConnTestTarget::SerpApi => {
+                    self.secrets_ui.serpapi_testing = false;
+                    self.secrets_ui.serpapi_status = Some((ok, msg));
+                }
+            }
+        }
+
+        if ai_updated {
             ctx.request_repaint();
         }
 
@@ -521,8 +1276,13 @@ impl eframe::App for LauncherApp {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_background_events(ctx);
 
-        // Wake up periodically for hotkey/tray/IPC events even while window is hidden
-        ctx.request_repaint_after(Duration::from_millis(100));
+        // Wake up periodically for hotkey/tray/IPC events even while window is hidden;
+        // stream AI responses smoothly at ~60Hz while generating.
+        if self.ai_state.is_streaming() || self.ai_state.models_loading {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
 
         if let Some(deadline) = self.debounce_deadline
             && Instant::now() >= deadline
@@ -558,8 +1318,8 @@ impl eframe::App for LauncherApp {
             if self.pending_confirm.is_some() {
                 self.pending_confirm = None;
             } else if self.screen == ActiveScreen::Onboarding {
-                if self.onboarding_state.capturing_shortcut {
-                    self.onboarding_state.capturing_shortcut = false;
+                if self.onboarding_state.capturing_target.is_some() {
+                    self.onboarding_state.capturing_target = None;
                 } else if self.onboarding_state.explore_open {
                     self.onboarding_state.explore_open = false;
                 } else if self.quit_on_escape {
@@ -568,8 +1328,12 @@ impl eframe::App for LauncherApp {
                     self.set_visible(&ctx, false);
                 }
             } else if self.screen == ActiveScreen::Settings {
-                self.screen = ActiveScreen::Launcher;
-                self.request_focus_input = true;
+                if self.capturing_settings_shortcut.is_some() {
+                    self.capturing_settings_shortcut = None;
+                } else {
+                    self.screen = ActiveScreen::Launcher;
+                    self.request_focus_input = true;
+                }
             } else if self.config.behavior.hide_on_escape {
                 if self.quit_on_escape {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -583,10 +1347,14 @@ impl eframe::App for LauncherApp {
         let target_size = if self.screen == ActiveScreen::Onboarding {
             Vec2::new(ONBOARDING_WINDOW_WIDTH, ONBOARDING_WINDOW_HEIGHT)
         } else {
-            Vec2::new(
-                self.config.layout.window_width,
-                self.config.layout.window_height,
-            )
+            let mut h = self.config.layout.window_height;
+            if self.screen == ActiveScreen::Launcher
+                && self.active_mode == SearchMode::Ai
+                && (!self.ai_state.turns.is_empty() || self.ai_state.is_streaming())
+            {
+                h = h.max(660.0);
+            }
+            Vec2::new(self.config.layout.window_width, h)
         };
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(target_size));
         if self.screen != ActiveScreen::Onboarding
@@ -641,12 +1409,18 @@ impl eframe::App for LauncherApp {
                             &mut self.brand_assets,
                             reduced_motion,
                             &hotkey_detail,
+                            &mut self.secrets_ui,
+                            &self.ai_state,
                         );
                         for cmd in cmds {
                             match cmd {
                                 OnboardingCommand::StepChanged(step) => {
                                     self.config.onboarding.last_completed_step = step.index();
                                     let _ = self.config.save();
+                                    if step == OnboardingStep::AiSetup {
+                                        let p = self.config.ai.provider;
+                                        self.ensure_models_loaded(p, false);
+                                    }
                                 }
                                 OnboardingCommand::SetStartupEnabled(enabled) => {
                                     let feedback = self.apply_startup_registration(enabled);
@@ -659,6 +1433,45 @@ impl eframe::App for LauncherApp {
                                 OnboardingCommand::RestoreDefaultHotkey => {
                                     let feedback = self.apply_hotkey_setting("Alt+Space");
                                     self.onboarding_state.shortcut_feedback = Some(feedback);
+                                }
+                                OnboardingCommand::ApplyModeShortcuts {
+                                    next_mode,
+                                    prev_mode,
+                                } => {
+                                    let feedback =
+                                        self.apply_mode_shortcuts(&next_mode, &prev_mode);
+                                    self.onboarding_state.mode_shortcut_feedback = Some(feedback);
+                                }
+                                OnboardingCommand::RestoreDefaultModeShortcuts => {
+                                    let feedback =
+                                        self.apply_mode_shortcuts("Alt+Right", "Alt+Left");
+                                    self.onboarding_state.mode_shortcut_feedback = Some(feedback);
+                                }
+                                OnboardingCommand::SaveGroqKey(val) => {
+                                    let _ = self.save_secret_from_ui(SecretId::GroqApiKey, val);
+                                }
+                                OnboardingCommand::TestGroqConnection => {
+                                    self.start_connection_test(ConnTestTarget::Groq);
+                                }
+                                OnboardingCommand::SwitchAiProvider(kind) => {
+                                    self.config.ai.provider = kind;
+                                    let _ = self.config.save();
+                                    self.ensure_models_loaded(kind, false);
+                                }
+                                OnboardingCommand::TestOllamaConnection => {
+                                    self.start_connection_test(ConnTestTarget::Ollama);
+                                }
+                                OnboardingCommand::RefreshAiModels(kind) => {
+                                    self.ensure_models_loaded(kind, true);
+                                }
+                                OnboardingCommand::SaveSerpApiKey(val) => {
+                                    let _ = self.save_secret_from_ui(SecretId::SerpApiKey, val);
+                                }
+                                OnboardingCommand::TestSerpApiConnection => {
+                                    self.start_connection_test(ConnTestTarget::SerpApi);
+                                }
+                                OnboardingCommand::OpenUrl(url) => {
+                                    self.open_external_url(&ctx, url);
                                 }
                                 OnboardingCommand::ThemeChanged => {
                                     self.effects_applied = false;
@@ -677,7 +1490,23 @@ impl eframe::App for LauncherApp {
                         let stats = self.file_index.stats();
                         let hotkey_badge = self.hotkey_summary();
                         let banner = self.status_banner.as_ref().map(|(s, _)| s.as_str());
+                        let reduced_motion = self.is_reduced_motion();
+                        let active_model = self.current_ai_model().map(str::to_string);
                         let mut view_state = LauncherViewState {
+                            active_mode: self.active_mode,
+                            active_engine: self.active_engine,
+                            web_search_cfg: &self.config.web_search,
+                            ai_provider: self.config.ai.provider,
+                            active_ai_model: active_model.as_deref(),
+                            ai_web_search: self.ai_web_search,
+                            show_ai_citations: self.config.ai.web_grounding.show_citations,
+                            groq_key_configured: self.secrets_ui.groq_key_present,
+                            serpapi_key_configured: self.secrets_ui.serpapi_key_present,
+                            ai_state: &self.ai_state,
+                            next_mode_shortcut: &self.config.hotkeys.next_mode,
+                            prev_mode_shortcut: &self.config.hotkeys.prev_mode,
+                            reduced_motion,
+
                             query: &mut self.query,
                             active_tab: self.active_tab,
                             results: &self.results,
@@ -699,18 +1528,21 @@ impl eframe::App for LauncherApp {
                             preview_cache_path: &mut self.preview_cache_path,
                             preview_cache_text: &mut self.preview_cache_text,
                             app_icons: &self.app_icons,
+                            brand_assets: &mut self.brand_assets,
                         };
 
                         let cmds = render_launcher_view(ui, &palette, &mut view_state);
                         for cmd in cmds {
                             match cmd {
                                 LauncherUiCommand::QueryChanged => {
-                                    let delay = self.config.behavior.search_debounce_ms;
-                                    if delay == 0 {
-                                        self.dispatch_search();
-                                    } else {
-                                        self.debounce_deadline =
-                                            Some(Instant::now() + Duration::from_millis(delay));
+                                    if self.active_mode == SearchMode::Default {
+                                        let delay = self.config.behavior.search_debounce_ms;
+                                        if delay == 0 {
+                                            self.dispatch_search();
+                                        } else {
+                                            self.debounce_deadline =
+                                                Some(Instant::now() + Duration::from_millis(delay));
+                                        }
                                     }
                                 }
                                 LauncherUiCommand::CategorySelected(cat) => {
@@ -718,11 +1550,90 @@ impl eframe::App for LauncherApp {
                                     self.selected_index = 0;
                                     self.dispatch_search();
                                 }
+                                LauncherUiCommand::ModeSelected(next_mode) => {
+                                    self.active_mode = next_mode;
+                                    self.show_actions_drawer = false;
+                                    self.request_focus_input = true;
+                                    match next_mode {
+                                        SearchMode::Default => self.dispatch_search(),
+                                        SearchMode::SearchEngine => {}
+                                        SearchMode::Ai => {
+                                            let p = self.config.ai.provider;
+                                            self.ensure_models_loaded(p, false);
+                                        }
+                                    }
+                                }
+                                LauncherUiCommand::EngineSelected(engine) => {
+                                    self.active_engine = engine;
+                                    self.config.web_search.set_default_engine(engine);
+                                    let _ = self.config.save();
+                                    self.request_focus_input = true;
+                                }
+                                LauncherUiCommand::SubmitWebSearch { engine, query } => {
+                                    let provider = provider_for_engine(engine);
+                                    match provider.build_url(&query) {
+                                        Some(url) => self.open_external_url(&ctx, url),
+                                        None => {
+                                            self.set_status("Enter a search query first.");
+                                        }
+                                    }
+                                }
+                                LauncherUiCommand::AiProviderModelSelected(model_id) => {
+                                    self.config.ai.set_active_model(Some(model_id));
+                                    let _ = self.config.save();
+                                    self.request_focus_input = true;
+                                }
+                                LauncherUiCommand::ToggleAiWebSearch(enabled) => {
+                                    self.ai_web_search = enabled;
+                                    self.request_focus_input = true;
+                                }
+                                LauncherUiCommand::RefreshAiModels => {
+                                    let p = self.config.ai.provider;
+                                    self.ensure_models_loaded(p, true);
+                                    self.request_focus_input = true;
+                                }
+                                LauncherUiCommand::SubmitAiPrompt { prompt, web_search } => {
+                                    self.submit_ai_prompt(prompt, web_search);
+                                    self.query.clear();
+                                    self.request_focus_input = true;
+                                }
+                                LauncherUiCommand::StopAiGeneration => {
+                                    self.stop_ai_generation();
+                                    self.set_status("Stopped AI response");
+                                }
+                                LauncherUiCommand::RegenerateAi => {
+                                    if let Some(last) = self.ai_state.turns.pop() {
+                                        let prompt = last.question;
+                                        let web = self.ai_web_search;
+                                        self.submit_ai_prompt(prompt, web);
+                                    }
+                                }
+                                LauncherUiCommand::ClearAiConversation => {
+                                    self.stop_ai_generation();
+                                    self.ai_state.turns.clear();
+                                    self.request_focus_input = true;
+                                    self.set_status("Cleared AI session");
+                                }
+                                LauncherUiCommand::CopyText(text) => {
+                                    ctx.copy_text(text);
+                                    self.set_status("Copied to clipboard");
+                                }
+                                LauncherUiCommand::OpenUrl(url) => {
+                                    self.open_external_url(&ctx, url);
+                                }
                                 LauncherUiCommand::TriggerAction { result, action } => {
                                     self.execute_or_confirm(&ctx, *result, *action);
                                 }
                                 LauncherUiCommand::OpenSettings => {
                                     self.screen = ActiveScreen::Settings;
+                                }
+                                LauncherUiCommand::OpenSettingsTab(tab) => {
+                                    self.settings_tab = tab;
+                                    self.screen = ActiveScreen::Settings;
+                                    if tab == SettingsTab::Ai {
+                                        let p = self.config.ai.provider;
+                                        self.ensure_models_loaded(p, false);
+                                    }
                                 }
                                 LauncherUiCommand::RebuildIndex => {
                                     self.app_provider.spawn_refresh();
@@ -733,7 +1644,9 @@ impl eframe::App for LauncherApp {
                                     self.query.clear();
                                     self.selected_index = 0;
                                     self.request_focus_input = true;
-                                    self.dispatch_search();
+                                    if self.active_mode == SearchMode::Default {
+                                        self.dispatch_search();
+                                    }
                                 }
                                 LauncherUiCommand::CloseRequested => {
                                     if self.quit_on_escape {
@@ -756,16 +1669,23 @@ impl eframe::App for LauncherApp {
                             index_stats: &stats,
                             apps_count: self.app_provider.count(),
                             hotkey_status: &detail,
+                            mode_shortcut_status: self.mode_shortcut_status.as_ref(),
+                            capturing_shortcut: &mut self.capturing_settings_shortcut,
                             startup_status: self.startup_status_msg.as_deref(),
+                            secrets_ui: &mut self.secrets_ui,
+                            ai_state: &self.ai_state,
+                            brand_assets: &mut self.brand_assets,
                         };
                         let cmds = render_settings_view(ui, &palette, &mut settings_state);
                         for cmd in cmds {
                             match cmd {
                                 SettingsCommand::Close => {
+                                    self.capturing_settings_shortcut = None;
                                     self.screen = ActiveScreen::Launcher;
                                     self.request_focus_input = true;
                                 }
                                 SettingsCommand::SaveConfig => {
+                                    self.active_engine = self.config.web_search.default_engine;
                                     if let Err(err) = self.config.save() {
                                         self.set_status(format!("Failed to save config: {err}"));
                                     } else {
@@ -775,6 +1695,10 @@ impl eframe::App for LauncherApp {
                                 }
                                 SettingsCommand::ResetDefaults => {
                                     self.config = AppConfig::default();
+                                    self.active_mode = self.config.default_search_mode;
+                                    self.active_engine = self.config.web_search.default_engine;
+                                    self.ai_web_search =
+                                        self.config.ai.web_grounding.enabled_by_default;
                                     let _ = self.config.save();
                                     self.effects_applied = false;
                                     self.set_status("Restored default settings");
@@ -797,6 +1721,19 @@ impl eframe::App for LauncherApp {
                                     if !ok {
                                         self.set_status(msg);
                                     }
+                                }
+                                SettingsCommand::ApplyModeShortcuts {
+                                    next_mode,
+                                    prev_mode,
+                                } => {
+                                    let res = self.apply_mode_shortcuts(&next_mode, &prev_mode);
+                                    self.mode_shortcut_status = Some(res.clone());
+                                    self.set_status(res.1);
+                                }
+                                SettingsCommand::RestoreDefaultShortcuts => {
+                                    let res = self.apply_mode_shortcuts("Alt+Right", "Alt+Left");
+                                    self.mode_shortcut_status = Some(res.clone());
+                                    self.set_status(res.1);
                                 }
                                 SettingsCommand::InstallDesktopShortcut => {
                                     match install_desktop_shortcut_binding(
@@ -828,6 +1765,45 @@ impl eframe::App for LauncherApp {
                                         tracing::warn!(?err, "failed to open logs directory");
                                         self.set_status(format!("Failed to open logs: {err}"));
                                     }
+                                }
+                                SettingsCommand::OpenUrl(url) => {
+                                    self.open_external_url(&ctx, url);
+                                }
+                                SettingsCommand::SaveGroqKey(val) => {
+                                    let res = self.save_secret_from_ui(SecretId::GroqApiKey, val);
+                                    self.set_status(res.1);
+                                }
+                                SettingsCommand::DeleteGroqKey => {
+                                    self.delete_secret_from_ui(SecretId::GroqApiKey);
+                                }
+                                SettingsCommand::TestGroqConnection => {
+                                    self.start_connection_test(ConnTestTarget::Groq);
+                                }
+                                SettingsCommand::RefreshAiModels(kind) => {
+                                    self.ensure_models_loaded(kind, true);
+                                }
+                                SettingsCommand::TestOllamaConnection => {
+                                    self.start_connection_test(ConnTestTarget::Ollama);
+                                }
+                                SettingsCommand::SaveSerpApiKey(val) => {
+                                    let res = self.save_secret_from_ui(SecretId::SerpApiKey, val);
+                                    self.set_status(res.1);
+                                }
+                                SettingsCommand::DeleteSerpApiKey => {
+                                    self.delete_secret_from_ui(SecretId::SerpApiKey);
+                                }
+                                SettingsCommand::TestSerpApiConnection => {
+                                    self.start_connection_test(ConnTestTarget::SerpApi);
+                                }
+                                SettingsCommand::ClearAiConversation => {
+                                    self.stop_ai_generation();
+                                    self.ai_state.turns.clear();
+                                    self.set_status("Cleared AI session");
+                                }
+                                SettingsCommand::SwitchAiProvider(kind) => {
+                                    self.config.ai.provider = kind;
+                                    let _ = self.config.save();
+                                    self.ensure_models_loaded(kind, false);
                                 }
                             }
                         }

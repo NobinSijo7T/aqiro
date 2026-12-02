@@ -1,19 +1,21 @@
+use aqiro_ai::{AiModelInfo, WebCitation};
 use aqiro_core::{
-    ActionKind, AppConfig, CategoryFilter, FilePreviewInfo, IconHint, LayoutDensity, ResultAction,
-    ResultCategory, SearchResult,
+    ActionKind, AiProviderKind, AppConfig, CategoryFilter, FilePreviewInfo, IconHint,
+    LayoutDensity, ResultAction, ResultCategory, SearchMode, SearchResult, WebSearchEngine,
 };
 use aqiro_indexer::IndexStats;
+use aqiro_ui::ai_state::{AiRuntimeUiState, AiTurn, SecretUiState};
 use aqiro_ui::assets::BrandAssets;
 use aqiro_ui::fonts::install_editorial_fonts;
 use aqiro_ui::onboarding::{OnboardingState, OnboardingStep, render_onboarding_view};
 use aqiro_ui::theme::ThemePalette;
-use aqiro_ui::views::launcher::{LauncherViewState, render_launcher_view};
+use aqiro_ui::views::launcher::{LauncherUiCommand, LauncherViewState, render_launcher_view};
 use aqiro_ui::views::settings::{SettingsTab, SettingsViewState, render_settings_view};
-use egui::RawInput;
+use egui::{Event, Key, Modifiers, RawInput};
 use std::path::PathBuf;
 
 #[test]
-fn renders_launcher_and_settings_frames_cleanly() {
+fn renders_launcher_modes_and_settings_frames_cleanly() {
     let ctx = egui::Context::default();
     install_editorial_fonts(&ctx);
     let mut cfg = AppConfig::default();
@@ -58,9 +60,138 @@ fn renders_launcher_and_settings_frames_cleanly() {
     let mut preview_path = None;
     let mut preview_text = None;
     let app_icons = std::collections::HashMap::new();
+    let mut assets = BrandAssets::default();
+    let mut secrets_ui = SecretUiState::default();
+    let ai_state = AiRuntimeUiState {
+        groq_models: vec![AiModelInfo {
+            provider: AiProviderKind::Groq,
+            id: "llama-3.3-70b-versatile".to_string(),
+            display_name: "llama-3.3-70b-versatile".to_string(),
+            context_window: Some(131072),
+            supports_chat: true,
+            available: true,
+        }],
+        ollama_models: vec![],
+        models_loading: false,
+        models_error: None,
+        turns: vec![
+            AiTurn {
+                question: "Summarize Rust traits".to_string(),
+                provider: AiProviderKind::Groq,
+                model: "llama-3.3-70b-versatile".to_string(),
+                web_grounded: true,
+                answer: "## Traits\n- **Shared behavior** and ** ** clean wrapping.\n1. **[Rust Book](https://doc.rust-lang.org/book/ch10-02-traits.html)** - very long headline with a long URL https://example.com/very-long-article-slug/that-must-wrap-cleanly-without-horizontal-scroll-overflow\n```rust\ntrait Search { fn run(&self); }\n```\n| Feature | Support |\n|---|---|\n| Bold | Yes |\n".to_string(),
+                citations: vec![WebCitation {
+                    index: 1,
+                    title: "Traits - The Rust Programming Language".to_string(),
+                    url: "https://doc.rust-lang.org/book/ch10-02-traits.html".to_string(),
+                    domain: "doc.rust-lang.org".to_string(),
+                    snippet: "Defining Shared Behavior with traits.".to_string(),
+                }],
+                is_streaming: false,
+                is_searching_web: false,
+                error: None,
+                missing_groq_key: false,
+                missing_serpapi_key: false,
+                web_search_failed: false,
+            },
+            AiTurn {
+                question: "Give me a follow-up example across multiple turns in the same chat with a reasonably long prompt string that also wraps properly.".to_string(),
+                provider: AiProviderKind::Groq,
+                model: "llama-3.3-70b-versatile".to_string(),
+                web_grounded: false,
+                answer: "Here is a **follow-up** with *italic* and `inline_code` formatting plus a blockquote:\n> **Note:** Multiple conversations stay neatly aligned inside the panel width.".to_string(),
+                citations: vec![],
+                is_streaming: false,
+                is_searching_web: false,
+                error: None,
+                missing_groq_key: false,
+                missing_serpapi_key: false,
+                web_search_failed: false,
+            },
+        ],
+    };
 
-    let mut output = ctx.run_ui(RawInput::default(), |ui| {
+    for (mode, engine) in [
+        (SearchMode::Default, WebSearchEngine::Google),
+        (SearchMode::SearchEngine, WebSearchEngine::Google),
+        (SearchMode::SearchEngine, WebSearchEngine::Brave),
+        (SearchMode::SearchEngine, WebSearchEngine::DuckDuckGo),
+        (SearchMode::SearchEngine, WebSearchEngine::Bing),
+        (SearchMode::Ai, WebSearchEngine::Google),
+    ] {
+        let mut output = ctx.run_ui(RawInput::default(), |ui| {
+            let mut state = LauncherViewState {
+                active_mode: mode,
+                active_engine: engine,
+                web_search_cfg: &cfg.web_search,
+                ai_provider: AiProviderKind::Groq,
+                active_ai_model: Some("llama-3.3-70b-versatile"),
+                ai_web_search: true,
+                show_ai_citations: true,
+                groq_key_configured: true,
+                serpapi_key_configured: true,
+                ai_state: &ai_state,
+                next_mode_shortcut: &cfg.hotkeys.next_mode,
+                prev_mode_shortcut: &cfg.hotkeys.prev_mode,
+                reduced_motion: true,
+                query: &mut query,
+                active_tab: CategoryFilter::All,
+                results: &sample_results,
+                selected_index: &mut selected,
+                show_actions_drawer: &mut show_actions,
+                show_preview_pane: true,
+                show_category_tabs: true,
+                density: LayoutDensity::Expanded,
+                row_height: 46.0,
+                icon_size: 26.0,
+                last_elapsed_ms: 1.4,
+                is_indexing: false,
+                is_watching: true,
+                indexed_files_count: 1000,
+                discovered_apps_count: 35,
+                hotkey_badge: "Portal: Alt+Space",
+                status_banner: None,
+                request_focus_input: &mut request_focus,
+                preview_cache_path: &mut preview_path,
+                preview_cache_text: &mut preview_text,
+                app_icons: &app_icons,
+                brand_assets: &mut assets,
+            };
+            let cmds = render_launcher_view(ui, &palette, &mut state);
+            assert!(cmds.is_empty());
+        });
+        assert!(!output.shapes.is_empty());
+        output.textures_delta.clear();
+    }
+
+    // Verify Alt+Right focused shortcut cycles Default -> SearchEngine
+    let alt_right_input = RawInput {
+        focused: true,
+        events: vec![Event::Key {
+            key: Key::ArrowRight,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::ALT,
+        }],
+        ..Default::default()
+    };
+    let mut mode_out = ctx.run_ui(alt_right_input, |ui| {
         let mut state = LauncherViewState {
+            active_mode: SearchMode::Default,
+            active_engine: WebSearchEngine::Google,
+            web_search_cfg: &cfg.web_search,
+            ai_provider: AiProviderKind::Groq,
+            active_ai_model: None,
+            ai_web_search: false,
+            show_ai_citations: true,
+            groq_key_configured: false,
+            serpapi_key_configured: false,
+            ai_state: &ai_state,
+            next_mode_shortcut: "Alt+Right",
+            prev_mode_shortcut: "Alt+Left",
+            reduced_motion: true,
             query: &mut query,
             active_tab: CategoryFilter::All,
             results: &sample_results,
@@ -82,12 +213,15 @@ fn renders_launcher_and_settings_frames_cleanly() {
             preview_cache_path: &mut preview_path,
             preview_cache_text: &mut preview_text,
             app_icons: &app_icons,
+            brand_assets: &mut assets,
         };
         let cmds = render_launcher_view(ui, &palette, &mut state);
-        assert!(cmds.is_empty());
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, LauncherUiCommand::ModeSelected(SearchMode::SearchEngine)))
+        );
     });
-    assert!(!output.shapes.is_empty());
-    output.textures_delta.clear();
+    mode_out.textures_delta.clear();
 
     let stats = IndexStats {
         total_entries: 1000,
@@ -100,10 +234,12 @@ fn renders_launcher_and_settings_frames_cleanly() {
     };
     let mut new_dir = String::new();
     let mut new_excl = String::new();
+    let mut capturing_shortcut = None;
     for mut tab in [
         SettingsTab::Appearance,
         SettingsTab::Layout,
         SettingsTab::Search,
+        SettingsTab::Ai,
         SettingsTab::Behavior,
     ] {
         let mut settings_out = ctx.run_ui(RawInput::default(), |ui| {
@@ -115,7 +251,12 @@ fn renders_launcher_and_settings_frames_cleanly() {
                 index_stats: &stats,
                 apps_count: 35,
                 hotkey_status: "Active",
+                mode_shortcut_status: None,
+                capturing_shortcut: &mut capturing_shortcut,
                 startup_status: None,
+                secrets_ui: &mut secrets_ui,
+                ai_state: &ai_state,
+                brand_assets: &mut assets,
             };
             let cmds = render_settings_view(ui, &palette, &mut s);
             assert!(cmds.is_empty());
@@ -130,6 +271,19 @@ fn renders_launcher_and_settings_frames_cleanly() {
     assert!(dark_palette.is_dark);
     let mut dark_out = ctx.run_ui(RawInput::default(), |ui| {
         let mut state = LauncherViewState {
+            active_mode: SearchMode::Default,
+            active_engine: WebSearchEngine::Google,
+            web_search_cfg: &cfg.web_search,
+            ai_provider: AiProviderKind::Groq,
+            active_ai_model: None,
+            ai_web_search: false,
+            show_ai_citations: true,
+            groq_key_configured: false,
+            serpapi_key_configured: false,
+            ai_state: &ai_state,
+            next_mode_shortcut: "Alt+Right",
+            prev_mode_shortcut: "Alt+Left",
+            reduced_motion: true,
             query: &mut query,
             active_tab: CategoryFilter::All,
             results: &sample_results,
@@ -151,6 +305,7 @@ fn renders_launcher_and_settings_frames_cleanly() {
             preview_cache_path: &mut preview_path,
             preview_cache_text: &mut preview_text,
             app_icons: &app_icons,
+            brand_assets: &mut assets,
         };
         let cmds = render_launcher_view(ui, &dark_palette, &mut state);
         assert!(cmds.is_empty());
@@ -166,9 +321,18 @@ fn renders_all_onboarding_screens_and_assets_cleanly() {
     let mut cfg = AppConfig::default();
     let mut state = OnboardingState::from_config(&cfg);
     let mut assets = BrandAssets::default();
+    let mut secrets_ui = SecretUiState::default();
+    let ai_state = AiRuntimeUiState::default();
 
     assert!(assets.bg_texture(&ctx).is_some());
     assert!(assets.logo_texture(&ctx).is_some());
+    for engine in WebSearchEngine::ALL {
+        assert!(
+            assets.search_engine_texture(&ctx, engine).is_some(),
+            "missing texture for {:?}",
+            engine
+        );
+    }
 
     let raw = || RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
@@ -192,6 +356,8 @@ fn renders_all_onboarding_screens_and_assets_cleanly() {
                 &mut assets,
                 reduced,
                 "Active global shortcut: Alt+Space",
+                &mut secrets_ui,
+                &ai_state,
             );
             assert!(cmds.is_empty());
         });
@@ -199,10 +365,14 @@ fn renders_all_onboarding_screens_and_assets_cleanly() {
         out.textures_delta.clear();
     }
 
-    // Remaining steps (Startup, SearchScope, Personalize, Ready)
+    // Remaining steps (Startup .. Ready)
     for step in [
         OnboardingStep::Startup,
         OnboardingStep::SearchScope,
+        OnboardingStep::SearchEngine,
+        OnboardingStep::AiSetup,
+        OnboardingStep::WebGrounding,
+        OnboardingStep::SearchModes,
         OnboardingStep::Personalize,
         OnboardingStep::Ready,
     ] {
@@ -218,6 +388,8 @@ fn renders_all_onboarding_screens_and_assets_cleanly() {
                 &mut assets,
                 true,
                 "Active global shortcut: Alt+Space",
+                &mut secrets_ui,
+                &ai_state,
             );
             assert!(cmds.is_empty());
         });

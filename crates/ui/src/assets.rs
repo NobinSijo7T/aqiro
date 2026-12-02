@@ -1,10 +1,16 @@
+use aqiro_core::WebSearchEngine;
 use egui::{ColorImage, TextureHandle, TextureOptions};
 use image::{ImageFormat, RgbaImage};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
 const LOGO_ICO_BYTES: &[u8] = include_bytes!("../../../assets/logo/logo.ico");
 const ONBOARDING_BG_BYTES: &[u8] = include_bytes!("../../../assets/onboarding/bg.png");
+
+const GOOGLE_SVG_BYTES: &[u8] = include_bytes!("../../../assets/logo/search_engines/google.svg");
+const BRAVE_PNG_BYTES: &[u8] = include_bytes!("../../../assets/logo/search_engines/brave.png");
+const DDG_SVG_BYTES: &[u8] = include_bytes!("../../../assets/logo/search_engines/duck_duck_go.svg");
+const BING_SVG_BYTES: &[u8] = include_bytes!("../../../assets/logo/search_engines/bing.svg");
 
 #[derive(Default)]
 pub struct BrandAssets {
@@ -12,6 +18,7 @@ pub struct BrandAssets {
     logo_load_attempted: bool,
     onboarding_bg: Option<TextureHandle>,
     bg_load_attempted: bool,
+    search_engine_icons: HashMap<WebSearchEngine, Option<TextureHandle>>,
 }
 
 impl BrandAssets {
@@ -54,6 +61,73 @@ impl BrandAssets {
         self.onboarding_bg = None;
         self.bg_load_attempted = false;
     }
+
+    pub fn search_engine_texture(
+        &mut self,
+        ctx: &egui::Context,
+        engine: WebSearchEngine,
+    ) -> Option<&TextureHandle> {
+        self.search_engine_icons.entry(engine).or_insert_with(|| {
+            decode_search_engine_logo_rgba(engine, 64).map(|(rgba, w, h)| {
+                let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                ctx.load_texture(
+                    format!("aqiro_search_engine_{}", engine.id()),
+                    img,
+                    TextureOptions::LINEAR,
+                )
+            })
+        });
+        self.search_engine_icons
+            .get(&engine)
+            .and_then(Option::as_ref)
+    }
+}
+
+pub fn decode_search_engine_logo_rgba(
+    engine: WebSearchEngine,
+    target_side: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    let side = target_side.clamp(16, 256);
+    match engine {
+        WebSearchEngine::Google => rasterize_svg_rgba(GOOGLE_SVG_BYTES, side),
+        WebSearchEngine::DuckDuckGo => rasterize_svg_rgba(DDG_SVG_BYTES, side),
+        WebSearchEngine::Bing => rasterize_svg_rgba(BING_SVG_BYTES, side),
+        WebSearchEngine::Brave => {
+            let decoded =
+                image::load_from_memory_with_format(BRAVE_PNG_BYTES, ImageFormat::Png).ok()?;
+            let resized = decoded.resize(side, side, image::imageops::FilterType::Lanczos3);
+            let rgba = resized.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            Some((rgba.into_raw(), w, h))
+        }
+    }
+}
+
+fn rasterize_svg_rgba(svg_bytes: &[u8], side: u32) -> Option<(Vec<u8>, u32, u32)> {
+    let opts = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_data(svg_bytes, &opts).ok()?;
+    let svg_size = tree.size();
+    let scale =
+        (side as f32 / svg_size.width().max(1.0)).min(side as f32 / svg_size.height().max(1.0));
+    let dx = (side as f32 - svg_size.width() * scale) * 0.5;
+    let dy = (side as f32 - svg_size.height() * scale) * 0.5;
+    let transform = resvg::tiny_skia::Transform::from_scale(scale, scale).post_translate(dx, dy);
+
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(side, side)?;
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+    // Convert premultiplied RGBA to unmultiplied RGBA for egui::ColorImage
+    let mut raw = pixmap.take();
+    for px in raw.as_chunks_mut::<4>().0 {
+        let a = px[3];
+        if a > 0 && a < 255 {
+            let af = f32::from(a) / 255.0;
+            px[0] = (f32::from(px[0]) / af).min(255.0) as u8;
+            px[1] = (f32::from(px[1]) / af).min(255.0) as u8;
+            px[2] = (f32::from(px[2]) / af).min(255.0) as u8;
+        }
+    }
+    Some((raw, side, side))
 }
 
 pub fn decode_ico_rgba(preferred_size: u32, key_outer_black: bool) -> Option<(Vec<u8>, u32, u32)> {
@@ -217,10 +291,22 @@ mod tests {
         let (rgba, w, h) = decode_ico_rgba(256, true).expect("decode logo.ico");
         assert!(w > 100 && h > 100);
         assert_eq!(rgba.len(), (w * h * 4) as usize);
-        // Outer corner of the squircle bounding box should be transparent
         assert_eq!(rgba[3], 0);
-        // Center pixel of the squircle should remain opaque
         let center_idx = (((h / 2) * w + (w / 2)) * 4) as usize;
         assert_eq!(rgba[center_idx + 3], 255);
+    }
+
+    #[test]
+    fn decodes_all_search_engine_logos_cleanly() {
+        for engine in WebSearchEngine::ALL {
+            let (rgba, w, h) =
+                decode_search_engine_logo_rgba(engine, 64).expect("decode search engine logo");
+            assert!(w >= 32 && h >= 32, "{engine:?} too small: {w}x{h}");
+            assert_eq!(rgba.len(), (w * h * 4) as usize);
+            assert!(
+                rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 200),
+                "{engine:?} should contain opaque pixels"
+            );
+        }
     }
 }

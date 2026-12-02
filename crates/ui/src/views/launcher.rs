@@ -1,9 +1,17 @@
+use crate::ai_state::AiRuntimeUiState;
+use crate::assets::BrandAssets;
 use crate::fonts::{
     broad_sans_family, mono_family, mono_medium_family, serif_family, serif_italic_family,
 };
+use crate::markdown::{MarkdownAction, render_markdown};
 use crate::theme::ThemePalette;
-use aqiro_core::{CategoryFilter, IconHint, LayoutDensity, ResultAction, SearchResult};
+use crate::views::settings::SettingsTab;
+use aqiro_core::{
+    AiProviderKind, CategoryFilter, IconHint, LayoutDensity, ResultAction, SearchMode,
+    SearchResult, WebSearchEngine, WebSearchModeConfig,
+};
 use aqiro_providers::files::format_bytes;
+use aqiro_providers::provider_for_engine;
 use chrono::{Local, TimeZone};
 use egui::text::LayoutJob;
 use egui::{
@@ -16,17 +24,50 @@ use std::path::Path;
 pub enum LauncherUiCommand {
     QueryChanged,
     CategorySelected(CategoryFilter),
+    ModeSelected(SearchMode),
+    EngineSelected(WebSearchEngine),
+    SubmitWebSearch {
+        engine: WebSearchEngine,
+        query: String,
+    },
+    AiProviderModelSelected(String),
+    ToggleAiWebSearch(bool),
+    RefreshAiModels,
+    SubmitAiPrompt {
+        prompt: String,
+        web_search: bool,
+    },
+    StopAiGeneration,
+    RegenerateAi,
+    ClearAiConversation,
+    CopyText(String),
+    OpenUrl(String),
     TriggerAction {
         result: Box<SearchResult>,
         action: Box<ResultAction>,
     },
     OpenSettings,
+    OpenSettingsTab(SettingsTab),
     RebuildIndex,
     ClearQuery,
     CloseRequested,
 }
 
 pub struct LauncherViewState<'a> {
+    pub active_mode: SearchMode,
+    pub active_engine: WebSearchEngine,
+    pub web_search_cfg: &'a WebSearchModeConfig,
+    pub ai_provider: AiProviderKind,
+    pub active_ai_model: Option<&'a str>,
+    pub ai_web_search: bool,
+    pub show_ai_citations: bool,
+    pub groq_key_configured: bool,
+    pub serpapi_key_configured: bool,
+    pub ai_state: &'a AiRuntimeUiState,
+    pub next_mode_shortcut: &'a str,
+    pub prev_mode_shortcut: &'a str,
+    pub reduced_motion: bool,
+
     pub query: &'a mut String,
     pub active_tab: CategoryFilter,
     pub results: &'a [SearchResult],
@@ -48,6 +89,7 @@ pub struct LauncherViewState<'a> {
     pub preview_cache_path: &'a mut Option<String>,
     pub preview_cache_text: &'a mut Option<String>,
     pub app_icons: &'a HashMap<String, TextureHandle>,
+    pub brand_assets: &'a mut BrandAssets,
 }
 
 const TABS: &[(CategoryFilter, &str)] = &[
@@ -67,7 +109,7 @@ pub fn render_launcher_view(
     let mut cmds = Vec::new();
     let scroll_to_selected = handle_keyboard_navigation(ui.ctx(), state, &mut cmds);
 
-    // Corner navigation header (DESIGN.md: compact brand mark left, settings & close controls right)
+    // Top Header: brand left, sliding 3-mode switcher center-right, settings & close right
     ui.add_space(12.0);
     ui.horizontal(|ui| {
         ui.add_space(24.0);
@@ -85,14 +127,13 @@ pub fn render_launcher_view(
             );
         });
 
+        ui.add_space(14.0);
+        render_mode_switcher(ui, palette, state, &mut cmds);
+
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(24.0);
             if render_close_button(ui, palette).clicked() {
                 cmds.push(LauncherUiCommand::CloseRequested);
-            }
-            ui.add_space(8.0);
-            if render_two_hairline_menu_button(ui, palette).clicked() {
-                cmds.push(LauncherUiCommand::OpenSettings);
             }
             ui.add_space(10.0);
             if render_capsule_button(ui, palette, "SETTINGS", false)
@@ -112,35 +153,390 @@ pub fn render_launcher_view(
     ui.add_space(10.0);
     draw_hairline(ui, palette.rule);
 
-    // Search input row
+    // Search Input Row with smooth mode-adaptive right-side controls
+    let anim_dur = if state.reduced_motion { 0.0 } else { 0.18 };
+    let web_vis = ui.ctx().animate_bool_with_time(
+        egui::Id::unique("mode_web_vis"),
+        state.active_mode == SearchMode::Ai,
+        anim_dur,
+    );
+
     ui.add_space(10.0);
     ui.horizontal(|ui| {
         ui.add_space(24.0);
-        paint_search_mark(ui, palette.ink, 18.0);
+
+        match state.active_mode {
+            SearchMode::Default => {
+                paint_search_mark(ui, palette.ink, 18.0);
+            }
+            SearchMode::SearchEngine => {
+                if let Some(tex) = state
+                    .brand_assets
+                    .search_engine_texture(&ui.ctx().clone(), state.active_engine)
+                {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
+                    ui.painter().image(
+                        tex.id(),
+                        rect,
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    paint_search_mark(ui, palette.terracotta, 18.0);
+                }
+            }
+            SearchMode::Ai => {
+                paint_ai_spark_mark(ui, palette.terracotta, 18.0);
+            }
+        }
         ui.add_space(12.0);
 
-        let avail = (ui.available_width() - 32.0).max(160.0);
+        // Reserve space for mode-specific controls on the right so dropdowns never overlap input
+        let reserved_right = match state.active_mode {
+            SearchMode::Default | SearchMode::SearchEngine => 32.0,
+            SearchMode::Ai => (310.0 * web_vis.max(0.85)).max(280.0),
+        };
+        let input_w = (ui.available_width() - reserved_right).max(180.0);
+        let hint = match state.active_mode {
+            SearchMode::Default => "Search apps, files, ext:pdf, (report OR summary)...",
+            SearchMode::SearchEngine => match state.active_engine {
+                WebSearchEngine::Google => "Search Google and open in browser...",
+                WebSearchEngine::Brave => "Search Brave Search and open in browser...",
+                WebSearchEngine::DuckDuckGo => "Search DuckDuckGo and open in browser...",
+                WebSearchEngine::Bing => "Search Bing and open in browser...",
+            },
+            SearchMode::Ai => {
+                if state.ai_web_search {
+                    "Ask AI with live web search (SerpAPI)..."
+                } else {
+                    "Ask AI anything (Enter to send)..."
+                }
+            }
+        };
+
         let edit = egui::TextEdit::singleline(state.query)
-            .hint_text("Search apps, files, ext:pdf, (report OR summary)...")
+            .hint_text(hint)
             .font(FontId::new(palette.font_size + 3.0, mono_family()))
             .text_color(palette.ink)
             .frame(egui::Frame::NONE)
-            .desired_width(avail);
+            .desired_width(input_w);
 
         let resp = ui.add(edit);
         if *state.request_focus_input {
             resp.request_focus();
             *state.request_focus_input = false;
         }
-        if resp.changed() {
+        if resp.changed() && state.active_mode == SearchMode::Default {
             *state.selected_index = 0;
             cmds.push(LauncherUiCommand::QueryChanged);
         }
+
+        // Right-side mode controls
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(24.0);
+            if state.active_mode == SearchMode::Ai {
+                render_ai_bar_controls(ui, palette, state, &mut cmds);
+            }
+        });
     });
     ui.add_space(10.0);
     draw_hairline(ui, palette.rule);
 
-    // View toggle capsule strip & live index readout (DESIGN.md: shared 20px capsule toggle)
+    // Body Content Area (mode-dependent)
+    let footer_h = 44.0;
+    let body_height = (ui.available_height() - footer_h).max(180.0);
+    match state.active_mode {
+        SearchMode::Default => {
+            render_default_mode_body(
+                ui,
+                palette,
+                state,
+                body_height,
+                scroll_to_selected,
+                &mut cmds,
+            );
+        }
+        SearchMode::SearchEngine => {
+            render_search_engine_mode_body(ui, palette, state, body_height, &mut cmds);
+        }
+        SearchMode::Ai => {
+            render_ai_mode_body(ui, palette, state, body_height, &mut cmds);
+        }
+    }
+
+    // Charcoal Closing Band
+    let footer_inner_w = (ui.available_width() - 48.0).max(220.0);
+    egui::Frame::new()
+        .fill(palette.closing_bg)
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::symmetric(24, 12))
+        .show(ui, |ui| {
+            ui.set_width(footer_inner_w);
+            ui.set_max_width(footer_inner_w);
+            ui.horizontal(|ui| {
+                if let Some(banner) = state.status_banner {
+                    ui.label(
+                        RichText::new(banner)
+                            .font(FontId::new(11.5, mono_medium_family()))
+                            .color(palette.closing_ink),
+                    );
+                } else {
+                    let footer_hint = match state.active_mode {
+                        SearchMode::Default => format!(
+                            "UP/DOWN NAV   ENTER OPEN   {} / {} MODE   ESC HIDE",
+                            state.prev_mode_shortcut.to_ascii_uppercase(),
+                            state.next_mode_shortcut.to_ascii_uppercase()
+                        ),
+                        SearchMode::SearchEngine => format!(
+                            "ENTER SEARCH WEB   {} / {} MODE   ESC HIDE",
+                            state.prev_mode_shortcut.to_ascii_uppercase(),
+                            state.next_mode_shortcut.to_ascii_uppercase()
+                        ),
+                        SearchMode::Ai => format!(
+                            "ENTER ASK AI   {} / {} MODE   ESC HIDE",
+                            state.prev_mode_shortcut.to_ascii_uppercase(),
+                            state.next_mode_shortcut.to_ascii_uppercase()
+                        ),
+                    };
+                    ui.label(
+                        RichText::new(footer_hint)
+                            .font(FontId::new(10.5, mono_family()))
+                            .color(palette.closing_muted),
+                    );
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(state.hotkey_badge.to_ascii_uppercase())
+                            .font(FontId::new(10.5, mono_medium_family()))
+                            .color(palette.closing_ink),
+                    );
+                    if state.active_mode == SearchMode::Default && !state.results.is_empty() {
+                        ui.add_space(14.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{} RESULTS ({:.1} MS)",
+                                state.results.len(),
+                                state.last_elapsed_ms
+                            ))
+                            .font(FontId::new(10.5, mono_family()))
+                            .color(palette.closing_muted),
+                        );
+                    } else if state.active_mode == SearchMode::Ai {
+                        ui.add_space(14.0);
+                        ui.label(
+                            RichText::new(state.ai_provider.display_name().to_ascii_uppercase())
+                                .font(FontId::new(10.5, mono_family()))
+                                .color(palette.closing_muted),
+                        );
+                    }
+                });
+            });
+        });
+
+    cmds
+}
+
+fn render_mode_switcher(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    state: &LauncherViewState<'_>,
+    cmds: &mut Vec<LauncherUiCommand>,
+) {
+    let dur = if state.reduced_motion { 0.0 } else { 0.22 };
+    let anim_pos = ui.ctx().animate_value_with_time(
+        egui::Id::unique("launcher_mode_slide"),
+        state.active_mode.index() as f32,
+        dur,
+    );
+
+    egui::Frame::new()
+        .fill(palette.capsule_alt_bg)
+        .stroke(palette.hairline_stroke())
+        .corner_radius(palette.capsule_radius)
+        .inner_margin(Margin::symmetric(3, 3))
+        .show(ui, |ui| {
+            let item_w = 88.0;
+            let item_h = 24.0;
+            let gap = 2.0;
+            let total_w = item_w * 3.0 + gap * 2.0;
+            let (track_rect, _) =
+                ui.allocate_exact_size(Vec2::new(total_w, item_h), egui::Sense::hover());
+
+            // Smoothly sliding active mode pill indicator
+            let indicator_x = track_rect.left() + anim_pos * (item_w + gap);
+            let indicator_rect = egui::Rect::from_min_size(
+                egui::pos2(indicator_x, track_rect.top()),
+                Vec2::new(item_w, item_h),
+            );
+            ui.painter()
+                .rect_filled(indicator_rect, palette.capsule_radius, palette.capsule_bg);
+
+            for mode in SearchMode::ALL {
+                let idx = mode.index() as f32;
+                let rect = egui::Rect::from_min_size(
+                    egui::pos2(track_rect.left() + idx * (item_w + gap), track_rect.top()),
+                    Vec2::new(item_w, item_h),
+                );
+                let resp = ui.interact(
+                    rect,
+                    ui.make_persistent_id(("mode_pill", mode.index())),
+                    egui::Sense::click(),
+                );
+                let active = state.active_mode == mode;
+                let text_col = if active {
+                    palette.capsule_ink
+                } else if resp.hovered() {
+                    palette.ink
+                } else {
+                    palette.capsule_alt_ink
+                };
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    mode.short_label(),
+                    FontId::new(10.5, mono_medium_family()),
+                    text_col,
+                );
+                if resp.clicked() && !active {
+                    cmds.push(LauncherUiCommand::ModeSelected(mode));
+                }
+                resp.on_hover_text(format!(
+                    "{} ({} / {})",
+                    mode.label(),
+                    state.prev_mode_shortcut,
+                    state.next_mode_shortcut
+                ));
+            }
+        });
+}
+
+fn render_ai_bar_controls(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    state: &LauncherViewState<'_>,
+    cmds: &mut Vec<LauncherUiCommand>,
+) {
+    // Refresh models compact button
+    let refresh_btn = egui::Button::new(
+        RichText::new(if state.ai_state.models_loading {
+            "..."
+        } else {
+            "↻"
+        })
+        .font(FontId::new(12.0, mono_medium_family()))
+        .color(palette.capsule_alt_ink),
+    )
+    .fill(palette.capsule_alt_bg)
+    .stroke(palette.hairline_stroke())
+    .corner_radius(palette.capsule_radius)
+    .min_size(Vec2::new(26.0, 26.0));
+    if ui
+        .add(refresh_btn)
+        .on_hover_text("Refresh available models")
+        .clicked()
+    {
+        cmds.push(LauncherUiCommand::RefreshAiModels);
+    }
+
+    ui.add_space(4.0);
+
+    // Model dropdown on the right side of search input
+    let models = state.ai_state.models_for(state.ai_provider);
+    let selected_display = if state.ai_state.models_loading && models.is_empty() {
+        "Loading models...".to_string()
+    } else if let Some(cur) = state.active_ai_model {
+        truncate_middle(cur, 22)
+    } else if models.is_empty() {
+        "No models".to_string()
+    } else {
+        "Select model".to_string()
+    };
+
+    egui::ComboBox::from_id_salt("ai_model_picker")
+        .selected_text(
+            RichText::new(selected_display)
+                .font(FontId::new(11.0, mono_medium_family()))
+                .color(palette.ink),
+        )
+        .width(156.0)
+        .show_ui(ui, |ui| {
+            if state.ai_state.models_loading {
+                ui.label(
+                    RichText::new("Loading models...")
+                        .font(FontId::new(11.0, mono_family()))
+                        .color(palette.ink_muted),
+                );
+            }
+            if models.is_empty() && !state.ai_state.models_loading {
+                let msg = state
+                    .ai_state
+                    .models_error
+                    .as_deref()
+                    .unwrap_or("No compatible chat models found.");
+                ui.label(
+                    RichText::new(msg)
+                        .font(FontId::new(11.0, mono_family()))
+                        .color(palette.ink_muted),
+                );
+                if ui.button("Open AI Settings").clicked() {
+                    cmds.push(LauncherUiCommand::OpenSettingsTab(SettingsTab::Ai));
+                }
+            }
+            for m in models {
+                let selected = state.active_ai_model == Some(m.id.as_str());
+                if ui
+                    .selectable_label(
+                        selected,
+                        RichText::new(&m.display_name).font(FontId::new(11.0, mono_family())),
+                    )
+                    .clicked()
+                {
+                    cmds.push(LauncherUiCommand::AiProviderModelSelected(m.id.clone()));
+                }
+            }
+        });
+
+    ui.add_space(6.0);
+
+    // Compact "Search the web" toggle pill (default Off)
+    let web_on = state.ai_web_search;
+    let (fill, fg, stroke) = if web_on {
+        (palette.terracotta, Color32::WHITE, Stroke::NONE)
+    } else {
+        (
+            palette.capsule_alt_bg,
+            palette.capsule_alt_ink,
+            palette.hairline_stroke(),
+        )
+    };
+    let toggle_btn = egui::Button::new(
+        RichText::new("SEARCH THE WEB")
+            .font(FontId::new(9.5, mono_medium_family()))
+            .color(fg),
+    )
+    .fill(fill)
+    .stroke(stroke)
+    .corner_radius(palette.capsule_radius)
+    .min_size(Vec2::new(96.0, 26.0));
+    if ui
+        .add(toggle_btn)
+        .on_hover_text("Ground AI answers with SerpAPI live web search")
+        .clicked()
+    {
+        cmds.push(LauncherUiCommand::ToggleAiWebSearch(!web_on));
+    }
+}
+
+fn render_default_mode_body(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    state: &mut LauncherViewState<'_>,
+    mut body_height: f32,
+    scroll_to_selected: bool,
+    cmds: &mut Vec<LauncherUiCommand>,
+) {
+    // View toggle capsule strip & live index readout
     if state.show_category_tabs {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
@@ -203,17 +599,15 @@ pub fn render_launcher_view(
         });
         ui.add_space(10.0);
         draw_hairline(ui, palette.rule);
+        body_height = (body_height - 54.0).max(140.0);
     }
 
-    // Main Content Area
-    let footer_h = 44.0;
-    let body_height = (ui.available_height() - footer_h).max(160.0);
     if state.results.is_empty() {
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), body_height),
             Layout::top_down(Align::LEFT),
             |ui| {
-                render_empty_state(ui, palette, state, &mut cmds);
+                render_empty_state(ui, palette, state, cmds);
             },
         );
     } else {
@@ -232,7 +626,6 @@ pub fn render_launcher_view(
             Vec2::new(total_w, body_height),
             Layout::left_to_right(Align::TOP),
             |ui| {
-                // Left Ruled Results List
                 ui.allocate_ui_with_layout(
                     Vec2::new(left_w, body_height),
                     Layout::top_down(Align::LEFT),
@@ -272,7 +665,6 @@ pub fn render_launcher_view(
                     },
                 );
 
-                // Right Ruled Preview & Actions Pane
                 if show_right {
                     let rect = ui.available_rect_before_wrap();
                     ui.painter().line_segment(
@@ -287,9 +679,7 @@ pub fn render_launcher_view(
                             if let Some(selected) =
                                 state.results.get(*state.selected_index).cloned()
                             {
-                                render_preview_and_actions(
-                                    ui, palette, &selected, state, &mut cmds,
-                                );
+                                render_preview_and_actions(ui, palette, &selected, state, cmds);
                             }
                         },
                     );
@@ -297,54 +687,665 @@ pub fn render_launcher_view(
             },
         );
     }
+}
 
-    // Charcoal Closing Band (DESIGN.md: solid charcoal footer with white reversed mono utility)
-    egui::Frame::new()
-        .fill(palette.closing_bg)
-        .corner_radius(CornerRadius::ZERO)
-        .inner_margin(Margin::symmetric(24, 12))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                if let Some(banner) = state.status_banner {
+fn render_search_engine_mode_body(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    state: &mut LauncherViewState<'_>,
+    body_height: f32,
+    cmds: &mut Vec<LauncherUiCommand>,
+) {
+    let ctx = ui.ctx().clone();
+    let enabled_engines = state.web_search_cfg.active_engines();
+    let active_engine = state.active_engine;
+    let query_trimmed = state.query.trim().to_string();
+    let active_url = provider_for_engine(active_engine).build_url(&query_trimmed);
+    let viewport_w = ui.available_width();
+    let content_w = (viewport_w - 48.0).max(300.0);
+
+    ui.allocate_ui_with_layout(
+        Vec2::new(viewport_w, body_height),
+        Layout::top_down(Align::LEFT),
+        |ui| {
+            egui::Frame::new()
+                .inner_margin(Margin {
+                    left: 24,
+                    right: 24,
+                    top: 20,
+                    bottom: 16,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(content_w);
+                    ui.set_max_width(content_w);
+
+                    // Active Engine Hero Card (symmetric flush width)
+                    let hero_inner_w = (content_w - 38.0).max(240.0);
+                    egui::Frame::new()
+                        .fill(palette.parchment)
+                        .stroke(palette.hairline_stroke())
+                        .corner_radius(CornerRadius::ZERO)
+                        .inner_margin(Margin::same(18))
+                        .show(ui, |ui| {
+                            ui.set_width(hero_inner_w);
+                            ui.set_max_width(hero_inner_w);
+                            ui.horizontal(|ui| {
+                                if let Some(tex) =
+                                    state.brand_assets.search_engine_texture(&ctx, active_engine)
+                                {
+                                    let (r, _) = ui.allocate_exact_size(
+                                        Vec2::splat(42.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().image(
+                                        tex.id(),
+                                        r,
+                                        egui::Rect::from_min_max(
+                                            egui::Pos2::ZERO,
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        Color32::WHITE,
+                                    );
+                                    ui.add_space(14.0);
+                                }
+
+                                let action_reserve = if query_trimmed.is_empty() { 8.0 } else { 156.0 };
+                                let info_w = (hero_inner_w - 58.0 - action_reserve).max(160.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(info_w, 0.0),
+                                    Layout::top_down(Align::LEFT),
+                                    |ui| {
+                                        ui.set_width(info_w);
+                                        ui.set_max_width(info_w);
+                                        ui.label(
+                                            RichText::new("WEB SEARCH ENGINE")
+                                                .font(FontId::new(10.0, broad_sans_family()))
+                                                .color(palette.terracotta),
+                                        );
+                                        ui.label(
+                                            RichText::new(active_engine.display_name())
+                                                .font(FontId::new(26.0, serif_family()))
+                                                .color(palette.ink),
+                                        );
+                                        let sub = if query_trimmed.is_empty() {
+                                            "Type a query above and press Enter to open results in your default browser.".to_string()
+                                        } else {
+                                            format!(
+                                                "Press Enter to search \"{}\" in your browser",
+                                                truncate_middle(&query_trimmed, 46)
+                                            )
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(sub)
+                                                    .font(FontId::new(11.5, mono_family()))
+                                                    .color(palette.ink_muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                    },
+                                );
+
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if !query_trimmed.is_empty()
+                                        && render_capsule_button(ui, palette, "SEARCH BROWSER", true)
+                                            .clicked()
+                                    {
+                                        cmds.push(LauncherUiCommand::SubmitWebSearch {
+                                            engine: active_engine,
+                                            query: query_trimmed.clone(),
+                                        });
+                                    }
+                                });
+                            });
+
+                            if let Some(url) = &active_url {
+                                ui.add_space(10.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(truncate_middle(url, 86))
+                                            .font(FontId::new(10.5, mono_family()))
+                                            .color(palette.ink_muted),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        });
+
+                    ui.add_space(18.0);
                     ui.label(
-                        RichText::new(banner)
-                            .font(FontId::new(11.5, mono_medium_family()))
-                            .color(palette.closing_ink),
+                        RichText::new("AVAILABLE SEARCH PROVIDERS")
+                            .font(FontId::new(10.5, broad_sans_family()))
+                            .color(palette.ink_muted),
                     );
-                } else {
+                    ui.add_space(8.0);
+
+                    // Equal-width provider cards aligned flush with hero card margins
+                    let count = enabled_engines.len().max(1);
+                    let cols = count.min(4);
+                    let gap = 10.0;
+                    let card_outer_w =
+                        ((content_w - gap * (cols as f32 - 1.0)) / cols as f32).max(110.0);
+                    let card_inner_w = (card_outer_w - 26.0).max(84.0);
+
+                    for row_engines in enabled_engines.chunks(cols) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for &engine in row_engines {
+                                let is_sel = engine == active_engine;
+                                let stroke = if is_sel {
+                                    Stroke::new(1.5, palette.terracotta)
+                                } else {
+                                    palette.hairline_stroke()
+                                };
+                                let fill = if is_sel {
+                                    palette.capsule_alt_bg
+                                } else {
+                                    palette.canvas
+                                };
+                                let resp = egui::Frame::new()
+                                    .fill(fill)
+                                    .stroke(stroke)
+                                    .corner_radius(CornerRadius::ZERO)
+                                    .inner_margin(Margin::symmetric(12, 12))
+                                    .show(ui, |ui| {
+                                        ui.set_width(card_inner_w);
+                                        ui.set_max_width(card_inner_w);
+                                        ui.horizontal(|ui| {
+                                            if let Some(tex) =
+                                                state.brand_assets.search_engine_texture(&ctx, engine)
+                                            {
+                                                let (r, _) = ui.allocate_exact_size(
+                                                    Vec2::splat(22.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                ui.painter().image(
+                                                    tex.id(),
+                                                    r,
+                                                    egui::Rect::from_min_max(
+                                                        egui::Pos2::ZERO,
+                                                        egui::pos2(1.0, 1.0),
+                                                    ),
+                                                    Color32::WHITE,
+                                                );
+                                                ui.add_space(8.0);
+                                            }
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new(engine.display_name())
+                                                        .font(FontId::new(
+                                                            12.0,
+                                                            mono_medium_family(),
+                                                        ))
+                                                        .color(palette.ink),
+                                                );
+                                                ui.label(
+                                                    RichText::new(if is_sel {
+                                                        "ACTIVE"
+                                                    } else {
+                                                        "SELECT"
+                                                    })
+                                                    .font(FontId::new(9.5, broad_sans_family()))
+                                                    .color(if is_sel {
+                                                        palette.terracotta
+                                                    } else {
+                                                        palette.ink_muted
+                                                    }),
+                                                );
+                                            });
+                                        });
+                                    })
+                                    .response
+                                    .interact(egui::Sense::click());
+                                if resp.double_clicked() && !query_trimmed.is_empty() {
+                                    cmds.push(LauncherUiCommand::SubmitWebSearch {
+                                        engine,
+                                        query: query_trimmed.clone(),
+                                    });
+                                } else if resp.clicked() {
+                                    cmds.push(LauncherUiCommand::EngineSelected(engine));
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
+                    }
+                });
+        },
+    );
+}
+
+fn render_ai_mode_body(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    state: &mut LauncherViewState<'_>,
+    body_height: f32,
+    cmds: &mut Vec<LauncherUiCommand>,
+) {
+    let is_streaming = state.ai_state.is_streaming();
+    let has_turns = !state.ai_state.turns.is_empty();
+
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), body_height),
+        Layout::top_down(Align::LEFT),
+        |ui| {
+            // Compact AI Toolbar
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                let provider_label = state.ai_provider.display_name().to_ascii_uppercase();
+                let model_label = state.active_ai_model.unwrap_or("NO MODEL SELECTED");
+                ui.label(
+                    RichText::new(format!("{provider_label}  ·  {model_label}"))
+                        .font(FontId::new(10.5, broad_sans_family()))
+                        .color(palette.ink_muted),
+                );
+                if state.ai_web_search {
+                    ui.add_space(8.0);
                     ui.label(
-                        RichText::new(
-                            "UP/DOWN NAVIGATE   ENTER OPEN   CTRL+K ACTIONS   TAB FILTER   ESC HIDE",
-                        )
-                        .font(FontId::new(10.5, mono_family()))
-                        .color(palette.closing_muted),
+                        RichText::new("WEB GROUNDED (SERPAPI)")
+                            .font(FontId::new(10.0, mono_medium_family()))
+                            .color(palette.terracotta),
                     );
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(state.hotkey_badge.to_ascii_uppercase())
-                            .font(FontId::new(10.5, mono_medium_family()))
-                            .color(palette.closing_ink),
-                    );
-                    if !state.results.is_empty() {
-                        ui.add_space(14.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "{} RESULTS ({:.1} MS)",
-                                state.results.len(),
-                                state.last_elapsed_ms
-                            ))
-                            .font(FontId::new(10.5, mono_family()))
-                            .color(palette.closing_muted),
-                        );
+                    ui.add_space(24.0);
+                    if has_turns
+                        && render_capsule_button(ui, palette, "CLEAR CHAT", false).clicked()
+                    {
+                        cmds.push(LauncherUiCommand::ClearAiConversation);
+                    }
+                    if is_streaming {
+                        ui.add_space(6.0);
+                        if render_capsule_button(ui, palette, "STOP", true).clicked() {
+                            cmds.push(LauncherUiCommand::StopAiGeneration);
+                        }
+                    } else if has_turns {
+                        ui.add_space(6.0);
+                        if render_capsule_button(ui, palette, "REGENERATE", false).clicked() {
+                            cmds.push(LauncherUiCommand::RegenerateAi);
+                        }
+                        if let Some(last) = state.ai_state.turns.last()
+                            && !last.answer.is_empty()
+                        {
+                            ui.add_space(6.0);
+                            if render_capsule_button(ui, palette, "COPY", false).clicked() {
+                                cmds.push(LauncherUiCommand::CopyText(last.answer.clone()));
+                            }
+                        }
                     }
                 });
             });
-        });
+            ui.add_space(6.0);
+            draw_hairline(ui, palette.rule);
 
-    cmds
+            let scroll_h = (body_height - 42.0).max(120.0);
+            let viewport_w = ui.available_width();
+            let content_w = (viewport_w - 64.0).max(240.0);
+
+            egui::ScrollArea::vertical()
+                .id_salt("ai_conversation_scroll")
+                .max_width(viewport_w)
+                .max_height(scroll_h)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .stick_to_bottom(is_streaming)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    egui::Frame::new()
+                        .inner_margin(Margin {
+                            left: 24,
+                            right: 32,
+                            top: 12,
+                            bottom: 12,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(content_w);
+                            ui.set_max_width(content_w);
+
+                            if !has_turns {
+                                render_ai_empty_state(ui, palette, state, content_w, cmds);
+                                return;
+                            }
+
+                            let total_turns = state.ai_state.turns.len();
+                            for (idx, turn) in state.ai_state.turns.iter().enumerate() {
+                                // User Question Card strictly bounded inside content_w
+                                let card_inner_w = (content_w - 28.0).max(200.0);
+                                egui::Frame::new()
+                                    .fill(palette.parchment)
+                                    .stroke(palette.hairline_stroke())
+                                    .corner_radius(CornerRadius::ZERO)
+                                    .inner_margin(Margin::symmetric(14, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_width(card_inner_w);
+                                        ui.set_max_width(card_inner_w);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!("TURN {:02}", idx + 1))
+                                                    .font(FontId::new(9.5, broad_sans_family()))
+                                                    .color(palette.terracotta),
+                                            );
+                                            ui.add_space(8.0);
+                                            ui.label(
+                                                RichText::new(&turn.model)
+                                                    .font(FontId::new(9.5, mono_family()))
+                                                    .color(palette.ink_muted),
+                                            );
+                                            if turn.web_grounded {
+                                                ui.add_space(8.0);
+                                                ui.label(
+                                                    RichText::new("WEB SEARCH")
+                                                        .font(FontId::new(
+                                                            9.5,
+                                                            mono_medium_family(),
+                                                        ))
+                                                        .color(palette.terracotta),
+                                                );
+                                            }
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if !turn.answer.is_empty()
+                                                        && !turn.is_streaming
+                                                        && render_capsule_button(
+                                                            ui, palette, "COPY", false,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        cmds.push(LauncherUiCommand::CopyText(
+                                                            turn.answer.clone(),
+                                                        ));
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&turn.question)
+                                                    .font(FontId::new(14.0, serif_family()))
+                                                    .color(palette.ink),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+
+                                ui.add_space(10.0);
+
+                                if turn.is_searching_web {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("Searching the web via SerpAPI...")
+                                                .font(FontId::new(12.0, mono_medium_family()))
+                                                .color(palette.terracotta),
+                                        )
+                                        .wrap(),
+                                    );
+                                } else if turn.is_streaming && turn.answer.is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "Generating response with {}...",
+                                                turn.model
+                                            ))
+                                            .font(FontId::new(12.0, mono_medium_family()))
+                                            .color(palette.ink_muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+
+                                if let Some(err) = &turn.error {
+                                    let err_inner_w = (content_w - 24.0).max(200.0);
+                                    egui::Frame::new()
+                                        .fill(palette.canvas)
+                                        .stroke(Stroke::new(1.0, palette.danger))
+                                        .corner_radius(CornerRadius::ZERO)
+                                        .inner_margin(Margin::same(12))
+                                        .show(ui, |ui| {
+                                            ui.set_width(err_inner_w);
+                                            ui.set_max_width(err_inner_w);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(err)
+                                                        .font(FontId::new(
+                                                            12.0,
+                                                            mono_medium_family(),
+                                                        ))
+                                                        .color(palette.danger),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.add_space(8.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                if (turn.missing_groq_key
+                                                    || turn.missing_serpapi_key)
+                                                    && render_capsule_button(
+                                                        ui,
+                                                        palette,
+                                                        "OPEN AI SETTINGS",
+                                                        true,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    cmds.push(LauncherUiCommand::OpenSettingsTab(
+                                                        SettingsTab::Ai,
+                                                    ));
+                                                }
+                                                if turn.web_search_failed {
+                                                    ui.add_space(6.0);
+                                                    if render_capsule_button(
+                                                        ui, palette, "RETRY", true,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        cmds.push(
+                                                            LauncherUiCommand::SubmitAiPrompt {
+                                                                prompt: turn.question.clone(),
+                                                                web_search: true,
+                                                            },
+                                                        );
+                                                    }
+                                                    ui.add_space(6.0);
+                                                    if render_capsule_button(
+                                                        ui,
+                                                        palette,
+                                                        "ASK WITHOUT WEB",
+                                                        false,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        cmds.push(
+                                                            LauncherUiCommand::ToggleAiWebSearch(
+                                                                false,
+                                                            ),
+                                                        );
+                                                        cmds.push(
+                                                            LauncherUiCommand::SubmitAiPrompt {
+                                                                prompt: turn.question.clone(),
+                                                                web_search: false,
+                                                            },
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    ui.add_space(8.0);
+                                }
+
+                                if !turn.answer.is_empty() {
+                                    if let Some(md_act) =
+                                        render_markdown(ui, palette, &turn.answer, content_w)
+                                    {
+                                        match md_act {
+                                            MarkdownAction::OpenUrl(url) => {
+                                                cmds.push(LauncherUiCommand::OpenUrl(url));
+                                            }
+                                            MarkdownAction::CopyCode(code) => {
+                                                cmds.push(LauncherUiCommand::CopyText(code));
+                                            }
+                                        }
+                                    }
+                                    if turn.is_streaming {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new("Streaming...")
+                                                .font(FontId::new(10.5, mono_family()))
+                                                .color(palette.terracotta),
+                                        );
+                                    }
+                                }
+
+                                if state.show_ai_citations && !turn.citations.is_empty() {
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        RichText::new("SOURCES")
+                                            .font(FontId::new(10.0, broad_sans_family()))
+                                            .color(palette.ink_muted),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(content_w, 0.0),
+                                        Layout::left_to_right(Align::Center).with_main_wrap(true),
+                                        |ui| {
+                                            ui.set_max_width(content_w);
+                                            for c in &turn.citations {
+                                                let label = format!(
+                                                    "[{}] {}",
+                                                    c.index,
+                                                    truncate_middle(&c.domain, 26)
+                                                );
+                                                if render_capsule_button(ui, palette, &label, false)
+                                                    .on_hover_text(format!(
+                                                        "{}\n{}",
+                                                        c.title, c.url
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    cmds.push(LauncherUiCommand::OpenUrl(
+                                                        c.url.clone(),
+                                                    ));
+                                                }
+                                            }
+                                        },
+                                    );
+                                }
+
+                                if idx + 1 < total_turns {
+                                    ui.add_space(14.0);
+                                    draw_hairline(ui, palette.rule);
+                                    ui.add_space(14.0);
+                                }
+                            }
+                        });
+                });
+        },
+    );
+}
+
+fn render_ai_empty_state(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    state: &mut LauncherViewState<'_>,
+    content_w: f32,
+    cmds: &mut Vec<LauncherUiCommand>,
+) {
+    ui.add_space(6.0);
+    ui.allocate_ui_with_layout(
+        Vec2::new(content_w, 0.0),
+        Layout::top_down(Align::LEFT),
+        |ui| {
+            ui.set_width(content_w);
+            ui.set_max_width(content_w);
+            ui.label(
+                RichText::new("Ask AQIRO anything.")
+                    .font(FontId::new(34.0, serif_family()))
+                    .color(palette.ink),
+            );
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Press Enter to ask your selected AI provider. Toggle \"Search the web\" above to ground answers with live SerpAPI citations.",
+                    )
+                    .font(FontId::new(12.0, mono_family()))
+                    .color(palette.ink_muted),
+                )
+                .wrap(),
+            );
+
+            // Missing credential callouts
+            let box_w = (content_w - 24.0).max(200.0);
+            if state.ai_provider == AiProviderKind::Groq && !state.groq_key_configured {
+                ui.add_space(12.0);
+                egui::Frame::new()
+                    .fill(palette.parchment)
+                    .stroke(Stroke::new(1.0, palette.terracotta))
+                    .corner_radius(CornerRadius::ZERO)
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(box_w);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Groq API key is not configured yet.")
+                                    .font(FontId::new(12.0, mono_medium_family()))
+                                    .color(palette.ink),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if render_capsule_button(ui, palette, "CONFIGURE AI", true)
+                                    .clicked()
+                                {
+                                    cmds.push(LauncherUiCommand::OpenSettingsTab(SettingsTab::Ai));
+                                }
+                            });
+                        });
+                    });
+            }
+            if state.ai_web_search && !state.serpapi_key_configured {
+                ui.add_space(8.0);
+                egui::Frame::new()
+                    .fill(palette.parchment)
+                    .stroke(Stroke::new(1.0, palette.terracotta))
+                    .corner_radius(CornerRadius::ZERO)
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(box_w);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("SerpAPI key required for \"Search the web\".")
+                                    .font(FontId::new(12.0, mono_medium_family()))
+                                    .color(palette.ink),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if render_capsule_button(ui, palette, "ADD SERPAPI KEY", true)
+                                    .clicked()
+                                {
+                                    cmds.push(LauncherUiCommand::OpenSettingsTab(SettingsTab::Ai));
+                                }
+                            });
+                        });
+                    });
+            }
+
+            ui.add_space(16.0);
+            ui.label(
+                RichText::new("EXAMPLE PROMPTS")
+                    .font(FontId::new(10.0, broad_sans_family()))
+                    .color(palette.ink_muted),
+            );
+            ui.add_space(8.0);
+            for example in [
+                "Explain how Rust ownership works with an example.",
+                "Find the latest Rust GUI frameworks and compare their performance.",
+            ] {
+                if render_capsule_button(ui, palette, example, false).clicked() {
+                    *state.query = example.to_string();
+                    *state.request_focus_input = true;
+                }
+                ui.add_space(6.0);
+            }
+        },
+    );
 }
 
 fn handle_keyboard_navigation(
@@ -352,6 +1353,16 @@ fn handle_keyboard_navigation(
     state: &mut LauncherViewState<'_>,
     cmds: &mut Vec<LauncherUiCommand>,
 ) -> bool {
+    // Focused-only mode switching shortcuts (never globally captured)
+    if shortcut_matches_input(ctx, state.next_mode_shortcut) {
+        cmds.push(LauncherUiCommand::ModeSelected(state.active_mode.next()));
+        return false;
+    }
+    if shortcut_matches_input(ctx, state.prev_mode_shortcut) {
+        cmds.push(LauncherUiCommand::ModeSelected(state.active_mode.prev()));
+        return false;
+    }
+
     let mut down = false;
     let mut up = false;
     let mut page_down = false;
@@ -385,6 +1396,34 @@ fn handle_keyboard_navigation(
     if open_settings {
         cmds.push(LauncherUiCommand::OpenSettings);
         return false;
+    }
+
+    match state.active_mode {
+        SearchMode::SearchEngine => {
+            if activate {
+                let q = state.query.trim().to_string();
+                if !q.is_empty() {
+                    cmds.push(LauncherUiCommand::SubmitWebSearch {
+                        engine: state.active_engine,
+                        query: q,
+                    });
+                }
+            }
+            return false;
+        }
+        SearchMode::Ai => {
+            if activate {
+                let prompt = state.query.trim().to_string();
+                if !prompt.is_empty() {
+                    cmds.push(LauncherUiCommand::SubmitAiPrompt {
+                        prompt,
+                        web_search: state.ai_web_search,
+                    });
+                }
+            }
+            return false;
+        }
+        SearchMode::Default => {}
     }
 
     if tab_next || tab_prev {
@@ -451,6 +1490,115 @@ fn handle_keyboard_navigation(
     scrolled
 }
 
+pub fn shortcut_matches_input(ctx: &egui::Context, spec: &str) -> bool {
+    let Some((req_ctrl, req_alt, req_shift, req_cmd, req_key)) = parse_egui_shortcut(spec) else {
+        return false;
+    };
+    ctx.input_mut(|i| {
+        let matched = i.events.iter().any(|ev| {
+            let egui::Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } = ev
+            else {
+                return false;
+            };
+            if *key != req_key {
+                return false;
+            }
+            let has_cmd = modifiers.mac_cmd || (modifiers.command && !modifiers.ctrl);
+            modifiers.ctrl == req_ctrl
+                && modifiers.alt == req_alt
+                && modifiers.shift == req_shift
+                && has_cmd == req_cmd
+        });
+        if matched {
+            let mods = egui::Modifiers {
+                alt: req_alt,
+                ctrl: req_ctrl,
+                shift: req_shift,
+                mac_cmd: req_cmd,
+                command: req_ctrl || req_cmd,
+            };
+            i.consume_key(mods, req_key);
+        }
+        matched
+    })
+}
+
+fn parse_egui_shortcut(spec: &str) -> Option<(bool, bool, bool, bool, Key)> {
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut cmd = false;
+    let mut key_out = None;
+
+    for raw in spec.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+        match raw.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "alt" | "option" => alt = true,
+            "shift" => shift = true,
+            "super" | "meta" | "win" | "cmd" => cmd = true,
+            k => key_out = token_to_egui_key(k),
+        }
+    }
+    key_out.map(|k| (ctrl, alt, shift, cmd, k))
+}
+
+fn token_to_egui_key(k: &str) -> Option<Key> {
+    Some(match k {
+        "left" | "arrowleft" => Key::ArrowLeft,
+        "right" | "arrowright" => Key::ArrowRight,
+        "up" | "arrowup" => Key::ArrowUp,
+        "down" | "arrowdown" => Key::ArrowDown,
+        "space" => Key::Space,
+        "enter" | "return" => Key::Enter,
+        "tab" => Key::Tab,
+        "a" => Key::A,
+        "b" => Key::B,
+        "c" => Key::C,
+        "d" => Key::D,
+        "e" => Key::E,
+        "f" => Key::F,
+        "g" => Key::G,
+        "h" => Key::H,
+        "i" => Key::I,
+        "j" => Key::J,
+        "k" => Key::K,
+        "l" => Key::L,
+        "m" => Key::M,
+        "n" => Key::N,
+        "o" => Key::O,
+        "p" => Key::P,
+        "q" => Key::Q,
+        "r" => Key::R,
+        "s" => Key::S,
+        "t" => Key::T,
+        "u" => Key::U,
+        "v" => Key::V,
+        "w" => Key::W,
+        "x" => Key::X,
+        "y" => Key::Y,
+        "z" => Key::Z,
+        "f1" => Key::F1,
+        "f2" => Key::F2,
+        "f3" => Key::F3,
+        "f4" => Key::F4,
+        "f5" => Key::F5,
+        "f6" => Key::F6,
+        "f7" => Key::F7,
+        "f8" => Key::F8,
+        "f9" => Key::F9,
+        "f10" => Key::F10,
+        "f11" => Key::F11,
+        "f12" => Key::F12,
+        _ => return None,
+    })
+}
+
 #[derive(PartialEq, Eq)]
 enum RowClick {
     None,
@@ -483,7 +1631,6 @@ fn render_result_row(
         ui.scroll_to_rect(row_rect, None);
     }
 
-    // DESIGN.md Archive tile: reversal to charcoal with white text on selection
     let (bg, title_col, sub_col, num_col, match_col) = if is_selected {
         (
             palette.capsule_bg,
@@ -514,7 +1661,6 @@ fn render_result_row(
         ui.painter().rect_filled(row_rect, CornerRadius::ZERO, bg);
     }
 
-    // Broad-sans index marker (DESIGN.md process/editorial numbering)
     let marker = format!("{:02}", idx + 1);
     ui.painter().text(
         egui::pos2(row_rect.left() + 18.0, row_rect.center().y),
@@ -524,7 +1670,6 @@ fn render_result_row(
         num_col,
     );
 
-    // Application / entry icon
     let icon_side = icon_size.clamp(18.0, 28.0);
     let icon_rect = egui::Rect::from_center_size(
         egui::pos2(
@@ -549,7 +1694,6 @@ fn render_result_row(
         egui::pos2(right_limit, row_rect.bottom()),
     );
 
-    // Title in Instrument Serif
     let title_size = (palette.font_size + 6.0).clamp(17.0, 24.0);
     let title_job = build_highlighted_job(
         &item.title,
@@ -583,7 +1727,6 @@ fn render_result_row(
         );
     }
 
-    // Unboxed directional northeast arrow on selection (DESIGN.md Icons: 1.5px stroke)
     if is_selected {
         paint_northeast_arrow(
             ui.painter(),
@@ -601,7 +1744,6 @@ fn render_result_row(
         );
     }
 
-    // Bottom 1px hairline rule
     ui.painter().line_segment(
         [
             egui::pos2(row_rect.left(), row_rect.bottom()),
@@ -918,7 +2060,7 @@ fn render_capsule_button(
     .fill(fill)
     .stroke(stroke)
     .corner_radius(palette.capsule_radius)
-    .min_size(Vec2::new(72.0, 32.0));
+    .min_size(Vec2::new(72.0, 30.0));
     ui.add(btn)
 }
 
@@ -953,6 +2095,26 @@ fn render_close_button(ui: &mut egui::Ui, palette: &ThemePalette) -> egui::Respo
         stroke,
     );
     resp.on_hover_text("Close (Esc)")
+}
+
+fn paint_ai_spark_mark(ui: &mut egui::Ui, color: Color32, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+    let c = rect.center();
+    let r = size * 0.42;
+    let stroke = Stroke::new(1.5, color);
+    ui.painter()
+        .line_segment([egui::pos2(c.x, c.y - r), egui::pos2(c.x, c.y + r)], stroke);
+    ui.painter()
+        .line_segment([egui::pos2(c.x - r, c.y), egui::pos2(c.x + r, c.y)], stroke);
+    let d = r * 0.55;
+    ui.painter().line_segment(
+        [egui::pos2(c.x - d, c.y - d), egui::pos2(c.x + d, c.y + d)],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [egui::pos2(c.x + d, c.y - d), egui::pos2(c.x - d, c.y + d)],
+        stroke,
+    );
 }
 
 fn paint_result_icon(
@@ -1043,32 +2205,6 @@ fn paint_result_icon(
             );
         }
     }
-}
-
-fn render_two_hairline_menu_button(ui: &mut egui::Ui, palette: &ThemePalette) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(34.0, 24.0), egui::Sense::click());
-    let color = if resp.hovered() {
-        palette.accent
-    } else {
-        palette.ink
-    };
-    let y1 = rect.center().y - 3.5;
-    let y2 = rect.center().y + 3.5;
-    ui.painter().line_segment(
-        [
-            egui::pos2(rect.left() + 4.0, y1),
-            egui::pos2(rect.right() - 4.0, y1),
-        ],
-        Stroke::new(1.2, color),
-    );
-    ui.painter().line_segment(
-        [
-            egui::pos2(rect.left() + 4.0, y2),
-            egui::pos2(rect.right() - 4.0, y2),
-        ],
-        Stroke::new(1.2, color),
-    );
-    resp.on_hover_text("Settings")
 }
 
 fn paint_northeast_arrow(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {

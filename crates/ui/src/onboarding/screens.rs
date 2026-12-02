@@ -1,10 +1,11 @@
+use crate::ai_state::{AiRuntimeUiState, SecretUiState};
 use crate::assets::BrandAssets;
 use crate::fonts::{
     broad_sans_family, mono_family, mono_medium_family, serif_family, serif_italic_family,
 };
 use crate::onboarding::motion::{ScreenTransition, WelcomeTimeline};
 use crate::theme::ThemePalette;
-use aqiro_core::{AppConfig, ThemeMode};
+use aqiro_core::{AiProviderKind, AppConfig, SearchMode, ThemeMode, WebSearchEngine};
 use egui::{
     Align, Color32, CornerRadius, FontId, Key, Layout, Margin, Pos2, Rect, RichText, Stroke,
     TextureHandle, Vec2,
@@ -16,8 +17,12 @@ pub enum OnboardingStep {
     Welcome = 0,
     Startup = 1,
     SearchScope = 2,
-    Personalize = 3,
-    Ready = 4,
+    SearchEngine = 3,
+    AiSetup = 4,
+    WebGrounding = 5,
+    SearchModes = 6,
+    Personalize = 7,
+    Ready = 8,
 }
 
 impl OnboardingStep {
@@ -26,7 +31,11 @@ impl OnboardingStep {
             0 => Self::Welcome,
             1 => Self::Startup,
             2 => Self::SearchScope,
-            3 => Self::Personalize,
+            3 => Self::SearchEngine,
+            4 => Self::AiSetup,
+            5 => Self::WebGrounding,
+            6 => Self::SearchModes,
+            7 => Self::Personalize,
             _ => Self::Ready,
         }
     }
@@ -37,11 +46,15 @@ impl OnboardingStep {
 
     pub fn number_label(self) -> &'static str {
         match self {
-            Self::Welcome => "01 / 05",
-            Self::Startup => "02 / 05",
-            Self::SearchScope => "03 / 05",
-            Self::Personalize => "04 / 05",
-            Self::Ready => "05 / 05",
+            Self::Welcome => "01 / 09",
+            Self::Startup => "02 / 09",
+            Self::SearchScope => "03 / 09",
+            Self::SearchEngine => "04 / 09",
+            Self::AiSetup => "05 / 09",
+            Self::WebGrounding => "06 / 09",
+            Self::SearchModes => "07 / 09",
+            Self::Personalize => "08 / 09",
+            Self::Ready => "09 / 09",
         }
     }
 
@@ -49,7 +62,11 @@ impl OnboardingStep {
         match self {
             Self::Welcome => Some(Self::Startup),
             Self::Startup => Some(Self::SearchScope),
-            Self::SearchScope => Some(Self::Personalize),
+            Self::SearchScope => Some(Self::SearchEngine),
+            Self::SearchEngine => Some(Self::AiSetup),
+            Self::AiSetup => Some(Self::WebGrounding),
+            Self::WebGrounding => Some(Self::SearchModes),
+            Self::SearchModes => Some(Self::Personalize),
             Self::Personalize => Some(Self::Ready),
             Self::Ready => None,
         }
@@ -60,10 +77,21 @@ impl OnboardingStep {
             Self::Welcome => None,
             Self::Startup => Some(Self::Welcome),
             Self::SearchScope => Some(Self::Startup),
-            Self::Personalize => Some(Self::SearchScope),
+            Self::SearchEngine => Some(Self::SearchScope),
+            Self::AiSetup => Some(Self::SearchEngine),
+            Self::WebGrounding => Some(Self::AiSetup),
+            Self::SearchModes => Some(Self::WebGrounding),
+            Self::Personalize => Some(Self::SearchModes),
             Self::Ready => Some(Self::Personalize),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnboardingShortcutTarget {
+    Launcher,
+    NextMode,
+    PrevMode,
 }
 
 pub enum OnboardingCommand {
@@ -71,6 +99,19 @@ pub enum OnboardingCommand {
     SetStartupEnabled(bool),
     ApplyHotkey(String),
     RestoreDefaultHotkey,
+    ApplyModeShortcuts {
+        next_mode: String,
+        prev_mode: String,
+    },
+    RestoreDefaultModeShortcuts,
+    SaveGroqKey(String),
+    TestGroqConnection,
+    SwitchAiProvider(AiProviderKind),
+    TestOllamaConnection,
+    RefreshAiModels(AiProviderKind),
+    SaveSerpApiKey(String),
+    TestSerpApiConnection,
+    OpenUrl(String),
     ThemeChanged,
     SaveProgress,
     CompleteOnboarding,
@@ -81,9 +122,10 @@ pub struct OnboardingState {
     pub timeline: WelcomeTimeline,
     pub transition: Option<ScreenTransition>,
     pub explore_open: bool,
-    pub capturing_shortcut: bool,
+    pub capturing_target: Option<OnboardingShortcutTarget>,
     pub startup_feedback: Option<(bool, String)>,
     pub shortcut_feedback: Option<(bool, String)>,
+    pub mode_shortcut_feedback: Option<(bool, String)>,
     pub custom_folder_input: String,
     pub exclude_folder_input: String,
 }
@@ -95,9 +137,10 @@ impl OnboardingState {
             timeline: WelcomeTimeline::new(),
             transition: None,
             explore_open: false,
-            capturing_shortcut: false,
+            capturing_target: None,
             startup_feedback: None,
             shortcut_feedback: None,
+            mode_shortcut_feedback: None,
             custom_folder_input: String::new(),
             exclude_folder_input: String::new(),
         }
@@ -110,7 +153,7 @@ impl OnboardingState {
             -1.0
         };
         self.step = next;
-        self.capturing_shortcut = false;
+        self.capturing_target = None;
         self.explore_open = false;
         self.transition = Some(ScreenTransition::new(dir));
         if next == OnboardingStep::Welcome {
@@ -119,6 +162,7 @@ impl OnboardingState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_onboarding_view(
     ui: &mut egui::Ui,
     palette: &ThemePalette,
@@ -127,6 +171,8 @@ pub fn render_onboarding_view(
     assets: &mut BrandAssets,
     reduced_motion: bool,
     hotkey_status_detail: &str,
+    secrets_ui: &mut SecretUiState,
+    ai_state: &AiRuntimeUiState,
 ) -> Vec<OnboardingCommand> {
     let mut cmds = Vec::new();
     let ctx = ui.ctx().clone();
@@ -146,11 +192,27 @@ pub fn render_onboarding_view(
     }
 
     // Keyboard navigation (disabled while capturing shortcut or typing in text field)
-    if state.capturing_shortcut {
+    if let Some(target) = state.capturing_target {
         if let Some(captured) = capture_hotkey_from_input(&ctx) {
-            state.capturing_shortcut = false;
+            state.capturing_target = None;
             if let Some(spec) = captured {
-                cmds.push(OnboardingCommand::ApplyHotkey(spec));
+                match target {
+                    OnboardingShortcutTarget::Launcher => {
+                        cmds.push(OnboardingCommand::ApplyHotkey(spec));
+                    }
+                    OnboardingShortcutTarget::NextMode => {
+                        cmds.push(OnboardingCommand::ApplyModeShortcuts {
+                            next_mode: spec,
+                            prev_mode: config.hotkeys.prev_mode.clone(),
+                        });
+                    }
+                    OnboardingShortcutTarget::PrevMode => {
+                        cmds.push(OnboardingCommand::ApplyModeShortcuts {
+                            next_mode: config.hotkeys.next_mode.clone(),
+                            prev_mode: spec,
+                        });
+                    }
+                }
             }
         }
     } else if !ctx.egui_wants_keyboard_input() {
@@ -239,7 +301,7 @@ pub fn render_onboarding_view(
         CornerRadius::ZERO,
         palette.rule,
     );
-    let frac = f32::from(state.step.index() + 1) / 5.0;
+    let frac = f32::from(state.step.index() + 1) / 9.0;
     ui.painter().rect_filled(
         Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width() * frac, 2.0)),
         CornerRadius::ZERO,
@@ -268,6 +330,18 @@ pub fn render_onboarding_view(
                 OnboardingStep::SearchScope => {
                     render_search_scope_screen(ui, palette, config, state, &mut cmds);
                 }
+                OnboardingStep::SearchEngine => {
+                    render_search_engine_screen(ui, palette, config, assets, &ctx, &mut cmds);
+                }
+                OnboardingStep::AiSetup => {
+                    render_ai_setup_screen(ui, palette, config, secrets_ui, ai_state, &mut cmds);
+                }
+                OnboardingStep::WebGrounding => {
+                    render_web_grounding_screen(ui, palette, config, secrets_ui, &mut cmds);
+                }
+                OnboardingStep::SearchModes => {
+                    render_search_modes_screen(ui, palette, config, state, &mut cmds);
+                }
                 OnboardingStep::Personalize => {
                     render_personalize_screen(
                         ui,
@@ -279,7 +353,7 @@ pub fn render_onboarding_view(
                     );
                 }
                 OnboardingStep::Ready => {
-                    render_ready_screen(ui, palette, config, logo_tex.as_ref());
+                    render_ready_screen(ui, palette, config, secrets_ui, logo_tex.as_ref());
                 }
             });
     });
@@ -311,7 +385,12 @@ pub fn render_onboarding_view(
                                 cmds.push(OnboardingCommand::CompleteOnboarding);
                             }
                         }
-                        OnboardingStep::SearchScope | OnboardingStep::Personalize => {
+                        OnboardingStep::SearchScope
+                        | OnboardingStep::SearchEngine
+                        | OnboardingStep::AiSetup
+                        | OnboardingStep::WebGrounding
+                        | OnboardingStep::SearchModes
+                        | OnboardingStep::Personalize => {
                             if let Some(next) = state.step.next() {
                                 if render_closing_capsule(ui, palette, "CONTINUE", true).clicked() {
                                     state.go_to(next);
@@ -992,6 +1071,698 @@ fn render_search_scope_screen(
     });
 }
 
+fn render_search_engine_screen(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    config: &mut AppConfig,
+    assets: &mut BrandAssets,
+    ctx: &egui::Context,
+    cmds: &mut Vec<OnboardingCommand>,
+) {
+    ui.horizontal(|ui| {
+        ui.add_space(28.0);
+        ui.vertical(|ui| {
+            ui.set_max_width((ui.available_width() - 28.0).max(320.0));
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Your web, your choice.")
+                    .font(FontId::new(34.0, serif_family()))
+                    .color(palette.ink),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Choose your default search engine for Web Search Mode. You can switch providers at any time inside AQIRO.",
+                )
+                .font(FontId::new(12.5, mono_family()))
+                .color(palette.ink_muted),
+            );
+            ui.add_space(18.0);
+
+            ui.label(
+                RichText::new("DEFAULT WEB SEARCH ENGINE")
+                    .font(FontId::new(10.5, broad_sans_family()))
+                    .color(palette.ink_muted),
+            );
+            ui.add_space(8.0);
+
+            ui.horizontal_wrapped(|ui| {
+                for engine in WebSearchEngine::ALL {
+                    let selected = config.web_search.default_engine == engine;
+                    let tex = assets.search_engine_texture(ctx, engine).cloned();
+                    let stroke = if selected {
+                        Stroke::new(1.5, palette.terracotta)
+                    } else {
+                        palette.hairline_stroke()
+                    };
+                    let fill = if selected {
+                        palette.parchment
+                    } else {
+                        palette.capsule_alt_bg
+                    };
+                    let resp = egui::Frame::new()
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::ZERO)
+                        .inner_margin(Margin::same(14))
+                        .show(ui, |ui| {
+                            ui.set_min_width(178.0);
+                            ui.horizontal(|ui| {
+                                if let Some(t) = &tex {
+                                    ui.add(
+                                        egui::Image::new(t)
+                                            .fit_to_exact_size(Vec2::splat(24.0)),
+                                    );
+                                    ui.add_space(8.0);
+                                }
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(engine.display_name())
+                                            .font(FontId::new(13.0, mono_medium_family()))
+                                            .color(palette.ink),
+                                    );
+                                    ui.label(
+                                        RichText::new(if selected { "DEFAULT" } else { "SELECT" })
+                                            .font(FontId::new(10.0, broad_sans_family()))
+                                            .color(if selected {
+                                                palette.terracotta
+                                            } else {
+                                                palette.ink_muted
+                                            }),
+                                    );
+                                });
+                            });
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if resp.clicked() {
+                        config.web_search.set_default_engine(engine);
+                        cmds.push(OnboardingCommand::SaveProgress);
+                    }
+                    ui.add_space(8.0);
+                }
+            });
+
+            ui.add_space(18.0);
+            draw_hairline(ui, palette.rule);
+            ui.add_space(14.0);
+
+            ui.label(
+                RichText::new("ENABLED PROVIDERS IN SEARCH ENGINE DROPDOWN")
+                    .font(FontId::new(10.5, broad_sans_family()))
+                    .color(palette.ink_muted),
+            );
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                for engine in WebSearchEngine::ALL {
+                    let mut enabled = config.web_search.is_enabled(engine);
+                    let only_one = config.web_search.enabled_engines.len() <= 1 && enabled;
+                    if ui
+                        .add_enabled(
+                            !only_one,
+                            egui::Checkbox::new(&mut enabled, engine.display_name()),
+                        )
+                        .changed()
+                    {
+                        config.web_search.toggle_engine(engine, enabled);
+                        cmds.push(OnboardingCommand::SaveProgress);
+                    }
+                    ui.add_space(12.0);
+                }
+            });
+
+            ui.add_space(14.0);
+            ui.label(
+                RichText::new(
+                    "Pressing Enter in Search Engine Mode opens results directly in your default web browser.",
+                )
+                .font(FontId::new(11.5, mono_family()))
+                .color(palette.ink_muted),
+            );
+        });
+    });
+}
+
+fn render_ai_setup_screen(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    config: &mut AppConfig,
+    secrets_ui: &mut SecretUiState,
+    ai_state: &AiRuntimeUiState,
+    cmds: &mut Vec<OnboardingCommand>,
+) {
+    ui.horizontal(|ui| {
+        ui.add_space(28.0);
+        ui.vertical(|ui| {
+            ui.set_max_width((ui.available_width() - 28.0).max(320.0));
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Give AQIRO an AI assistant.")
+                    .font(FontId::new(34.0, serif_family()))
+                    .color(palette.ink),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Optional: connect Groq for fast cloud responses or use a local Ollama model. Models are discovered dynamically — nothing is hardcoded.",
+                )
+                .font(FontId::new(12.0, mono_family()))
+                .color(palette.ink_muted),
+            );
+            ui.add_space(16.0);
+
+            ui.label(
+                RichText::new("ACTIVE AI PROVIDER")
+                    .font(FontId::new(10.5, broad_sans_family()))
+                    .color(palette.ink_muted),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                for (kind, subtitle) in [
+                    (
+                        AiProviderKind::Groq,
+                        "Fast cloud inference (requires free Groq API key)",
+                    ),
+                    (
+                        AiProviderKind::Ollama,
+                        "Local models on your machine (http://localhost:11434)",
+                    ),
+                ] {
+                    let selected = config.ai.provider == kind;
+                    let resp = egui::Frame::new()
+                        .fill(if selected {
+                            palette.parchment
+                        } else {
+                            palette.capsule_alt_bg
+                        })
+                        .stroke(if selected {
+                            Stroke::new(1.5, palette.terracotta)
+                        } else {
+                            palette.hairline_stroke()
+                        })
+                        .corner_radius(CornerRadius::ZERO)
+                        .inner_margin(Margin::same(14))
+                        .show(ui, |ui| {
+                            ui.set_min_width(290.0);
+                            ui.label(
+                                RichText::new(kind.display_name())
+                                    .font(FontId::new(14.0, mono_medium_family()))
+                                    .color(palette.ink),
+                            );
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new(subtitle)
+                                    .font(FontId::new(11.0, mono_family()))
+                                    .color(palette.ink_muted),
+                            );
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if resp.clicked() {
+                        config.ai.provider = kind;
+                        cmds.push(OnboardingCommand::SwitchAiProvider(kind));
+                    }
+                    ui.add_space(10.0);
+                }
+            });
+
+            ui.add_space(16.0);
+            draw_hairline(ui, palette.rule);
+            ui.add_space(14.0);
+
+            match config.ai.provider {
+                AiProviderKind::Groq => {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("GROQ API KEY (STORED IN OS CREDENTIAL MANAGER)")
+                                .font(FontId::new(10.5, broad_sans_family()))
+                                .color(palette.ink_muted),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if render_small_capsule(ui, palette, "GET FREE API KEY").clicked() {
+                                cmds.push(OnboardingCommand::OpenUrl(
+                                    "https://console.groq.com/keys".to_string(),
+                                ));
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(if secrets_ui.groq_key_present {
+                            format!("Stored key: {}", secrets_ui.groq_key_preview)
+                        } else {
+                            "No Groq API key saved yet.".to_string()
+                        })
+                        .font(FontId::new(11.5, mono_family()))
+                        .color(if secrets_ui.groq_key_present {
+                            palette.terracotta
+                        } else {
+                            palette.ink_muted
+                        }),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut secrets_ui.groq_key_input)
+                                .password(!secrets_ui.groq_key_visible)
+                                .hint_text("gsk_...")
+                                .desired_width(340.0)
+                                .font(FontId::new(12.0, mono_family())),
+                        );
+                        if render_small_capsule(
+                            ui,
+                            palette,
+                            if secrets_ui.groq_key_visible {
+                                "HIDE"
+                            } else {
+                                "SHOW"
+                            },
+                        )
+                        .clicked()
+                        {
+                            secrets_ui.groq_key_visible = !secrets_ui.groq_key_visible;
+                        }
+                        if render_small_capsule(ui, palette, "SAVE KEY").clicked() {
+                            let val = secrets_ui.groq_key_input.trim().to_string();
+                            if !val.is_empty() {
+                                cmds.push(OnboardingCommand::SaveGroqKey(val));
+                            }
+                        }
+                        if ui
+                            .add_enabled(
+                                !secrets_ui.groq_testing,
+                                egui::Button::new(
+                                    RichText::new(if secrets_ui.groq_testing {
+                                        "TESTING..."
+                                    } else {
+                                        "TEST CONNECTION"
+                                    })
+                                    .font(FontId::new(10.5, mono_medium_family()))
+                                    .color(palette.capsule_alt_ink),
+                                )
+                                .fill(palette.capsule_alt_bg)
+                                .stroke(palette.hairline_stroke())
+                                .corner_radius(palette.capsule_radius),
+                            )
+                            .clicked()
+                        {
+                            cmds.push(OnboardingCommand::TestGroqConnection);
+                        }
+                    });
+                    if let Some((ok, msg)) = &secrets_ui.groq_status {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(msg)
+                                .font(FontId::new(11.5, mono_medium_family()))
+                                .color(if *ok {
+                                    palette.terracotta
+                                } else {
+                                    palette.danger
+                                }),
+                        );
+                    }
+                    if !ai_state.groq_models.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Discovered {} Groq chat model(s). First active model: {}",
+                                ai_state.groq_models.len(),
+                                ai_state.groq_models[0].id
+                            ))
+                            .font(FontId::new(11.0, mono_family()))
+                            .color(palette.ink_muted),
+                        );
+                    }
+                }
+                AiProviderKind::Ollama => {
+                    ui.label(
+                        RichText::new("LOCAL OLLAMA ENDPOINT")
+                            .font(FontId::new(10.5, broad_sans_family()))
+                            .color(palette.ink_muted),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut config.ai.ollama.server_url)
+                                .hint_text("http://localhost:11434")
+                                .desired_width(300.0)
+                                .font(FontId::new(12.0, mono_family())),
+                        );
+                        if ui
+                            .add_enabled(
+                                !secrets_ui.ollama_testing,
+                                egui::Button::new(
+                                    RichText::new(if secrets_ui.ollama_testing {
+                                        "CHECKING..."
+                                    } else {
+                                        "TEST OLLAMA"
+                                    })
+                                    .font(FontId::new(10.5, mono_medium_family()))
+                                    .color(palette.capsule_alt_ink),
+                                )
+                                .fill(palette.capsule_alt_bg)
+                                .stroke(palette.hairline_stroke())
+                                .corner_radius(palette.capsule_radius),
+                            )
+                            .clicked()
+                        {
+                            cmds.push(OnboardingCommand::SaveProgress);
+                            cmds.push(OnboardingCommand::TestOllamaConnection);
+                        }
+                        if render_small_capsule(ui, palette, "REFRESH MODELS").clicked() {
+                            cmds.push(OnboardingCommand::RefreshAiModels(AiProviderKind::Ollama));
+                        }
+                    });
+                    if let Some((ok, msg)) = &secrets_ui.ollama_status {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(msg)
+                                .font(FontId::new(11.5, mono_medium_family()))
+                                .color(if *ok {
+                                    palette.terracotta
+                                } else {
+                                    palette.danger
+                                }),
+                        );
+                    }
+                    if !ai_state.ollama_models.is_empty() {
+                        let list = ai_state
+                            .ollama_models
+                            .iter()
+                            .take(4)
+                            .map(|m| m.display_name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("Available local models: {list}"))
+                                .font(FontId::new(11.0, mono_family()))
+                                .color(palette.ink_muted),
+                        );
+                    }
+                }
+            }
+        });
+    });
+}
+
+fn render_web_grounding_screen(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    config: &mut AppConfig,
+    secrets_ui: &mut SecretUiState,
+    cmds: &mut Vec<OnboardingCommand>,
+) {
+    ui.horizontal(|ui| {
+        ui.add_space(28.0);
+        ui.vertical(|ui| {
+            ui.set_max_width((ui.available_width() - 28.0).max(320.0));
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Get answers backed by the web.")
+                    .font(FontId::new(34.0, serif_family()))
+                    .color(palette.ink),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Optional: enable live web search for AI Mode using SerpAPI so responses include real-time web context and source links.",
+                )
+                .font(FontId::new(12.0, mono_family()))
+                .color(palette.ink_muted),
+            );
+            ui.add_space(16.0);
+
+            egui::Frame::new()
+                .fill(palette.parchment)
+                .stroke(palette.hairline_stroke())
+                .corner_radius(CornerRadius::ZERO)
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("COMPLETELY OPTIONAL — NEVER HIDES ERRORS")
+                            .font(FontId::new(10.5, broad_sans_family()))
+                            .color(palette.terracotta),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Web grounding is OFF by default. If turned on later without a SerpAPI key or if a search fails, AQIRO warns you clearly instead of pretending answers are web-grounded.",
+                        )
+                        .font(FontId::new(11.5, mono_family()))
+                        .color(palette.ink),
+                    );
+                });
+
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("SERPAPI KEY (STORED IN OS CREDENTIAL MANAGER)")
+                        .font(FontId::new(10.5, broad_sans_family()))
+                        .color(palette.ink_muted),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if render_small_capsule(ui, palette, "GET SERPAPI KEY").clicked() {
+                        cmds.push(OnboardingCommand::OpenUrl(
+                            "https://serpapi.com/manage-api-key".to_string(),
+                        ));
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(if secrets_ui.serpapi_key_present {
+                    format!("Stored key: {}", secrets_ui.serpapi_key_preview)
+                } else {
+                    "No SerpAPI key saved yet.".to_string()
+                })
+                .font(FontId::new(11.5, mono_family()))
+                .color(if secrets_ui.serpapi_key_present {
+                    palette.terracotta
+                } else {
+                    palette.ink_muted
+                }),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut secrets_ui.serpapi_key_input)
+                        .password(!secrets_ui.serpapi_key_visible)
+                        .hint_text("Enter SerpAPI key...")
+                        .desired_width(340.0)
+                        .font(FontId::new(12.0, mono_family())),
+                );
+                if render_small_capsule(
+                    ui,
+                    palette,
+                    if secrets_ui.serpapi_key_visible {
+                        "HIDE"
+                    } else {
+                        "SHOW"
+                    },
+                )
+                .clicked()
+                {
+                    secrets_ui.serpapi_key_visible = !secrets_ui.serpapi_key_visible;
+                }
+                if render_small_capsule(ui, palette, "SAVE KEY").clicked() {
+                    let val = secrets_ui.serpapi_key_input.trim().to_string();
+                    if !val.is_empty() {
+                        cmds.push(OnboardingCommand::SaveSerpApiKey(val));
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        !secrets_ui.serpapi_testing,
+                        egui::Button::new(
+                            RichText::new(if secrets_ui.serpapi_testing {
+                                "TESTING..."
+                            } else {
+                                "TEST SERPAPI"
+                            })
+                            .font(FontId::new(10.5, mono_medium_family()))
+                            .color(palette.capsule_alt_ink),
+                        )
+                        .fill(palette.capsule_alt_bg)
+                        .stroke(palette.hairline_stroke())
+                        .corner_radius(palette.capsule_radius),
+                    )
+                    .clicked()
+                {
+                    cmds.push(OnboardingCommand::TestSerpApiConnection);
+                }
+            });
+            if let Some((ok, msg)) = &secrets_ui.serpapi_status {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(msg)
+                        .font(FontId::new(11.5, mono_medium_family()))
+                        .color(if *ok {
+                            palette.terracotta
+                        } else {
+                            palette.danger
+                        }),
+                );
+            }
+
+            ui.add_space(14.0);
+            if ui
+                .checkbox(
+                    &mut config.ai.web_grounding.enabled_by_default,
+                    "Enable \"Search the web\" by default when switching to AI Mode",
+                )
+                .changed()
+            {
+                cmds.push(OnboardingCommand::SaveProgress);
+            }
+        });
+    });
+}
+
+fn render_search_modes_screen(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    config: &mut AppConfig,
+    state: &mut OnboardingState,
+    cmds: &mut Vec<OnboardingCommand>,
+) {
+    ui.horizontal(|ui| {
+        ui.add_space(28.0);
+        ui.vertical(|ui| {
+            ui.set_max_width((ui.available_width() - 28.0).max(320.0));
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Three focused search modes.")
+                    .font(FontId::new(34.0, serif_family()))
+                    .color(palette.ink),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Cycle smoothly between local files & apps, web search engines, and AI while the launcher is focused — never captured in other apps.",
+                )
+                .font(FontId::new(12.0, mono_family()))
+                .color(palette.ink_muted),
+            );
+            ui.add_space(14.0);
+
+            egui::Frame::new()
+                .fill(palette.parchment)
+                .stroke(palette.hairline_stroke())
+                .corner_radius(CornerRadius::ZERO)
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (idx, mode) in SearchMode::ALL.iter().enumerate() {
+                            if idx > 0 {
+                                ui.label(
+                                    RichText::new("  →  ")
+                                        .font(FontId::new(13.0, mono_medium_family()))
+                                        .color(palette.terracotta),
+                                );
+                            }
+                            let is_def = config.default_search_mode == *mode;
+                            ui.label(
+                                RichText::new(mode.label())
+                                    .font(FontId::new(13.0, mono_medium_family()))
+                                    .color(if is_def {
+                                        palette.terracotta
+                                    } else {
+                                        palette.ink
+                                    }),
+                            );
+                        }
+                    });
+                });
+
+            ui.add_space(16.0);
+            ui.label(
+                RichText::new("MODE-SWITCHING SHORTCUTS (ACTIVE ONLY WHEN AQIRO IS FOCUSED)")
+                    .font(FontId::new(10.5, broad_sans_family()))
+                    .color(palette.ink_muted),
+            );
+            ui.add_space(8.0);
+
+            for (label, target, current) in [
+                (
+                    "Next Mode",
+                    OnboardingShortcutTarget::NextMode,
+                    config.hotkeys.next_mode.as_str(),
+                ),
+                (
+                    "Previous Mode",
+                    OnboardingShortcutTarget::PrevMode,
+                    config.hotkeys.prev_mode.as_str(),
+                ),
+            ] {
+                let capturing = state.capturing_target == Some(target);
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(130.0, 32.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new(label)
+                                    .font(FontId::new(12.5, mono_medium_family()))
+                                    .color(palette.ink),
+                            );
+                        },
+                    );
+                    egui::Frame::new()
+                        .fill(palette.parchment)
+                        .stroke(if capturing {
+                            Stroke::new(1.5, palette.terracotta)
+                        } else {
+                            palette.hairline_stroke()
+                        })
+                        .corner_radius(CornerRadius::ZERO)
+                        .inner_margin(Margin::symmetric(14, 7))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(if capturing {
+                                    "Press shortcut (Esc to cancel)...".to_string()
+                                } else {
+                                    current.to_ascii_uppercase()
+                                })
+                                .font(FontId::new(12.0, mono_medium_family()))
+                                .color(palette.ink),
+                            );
+                        });
+                    ui.add_space(8.0);
+                    if render_small_capsule(
+                        ui,
+                        palette,
+                        if capturing { "CANCEL" } else { "CHANGE" },
+                    )
+                    .clicked()
+                    {
+                        state.capturing_target = if capturing { None } else { Some(target) };
+                    }
+                });
+                ui.add_space(8.0);
+            }
+
+            if render_small_capsule(ui, palette, "RESTORE MODE DEFAULTS").clicked() {
+                state.capturing_target = None;
+                cmds.push(OnboardingCommand::RestoreDefaultModeShortcuts);
+            }
+
+            if let Some((ok, msg)) = &state.mode_shortcut_feedback {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(msg)
+                        .font(FontId::new(11.5, mono_medium_family()))
+                        .color(if *ok {
+                            palette.terracotta
+                        } else {
+                            palette.danger
+                        }),
+                );
+            }
+        });
+    });
+}
+
 fn render_personalize_screen(
     ui: &mut egui::Ui,
     palette: &ThemePalette,
@@ -1096,9 +1867,11 @@ fn render_personalize_screen(
             ui.add_space(8.0);
 
             ui.horizontal(|ui| {
+                let capturing_launcher =
+                    state.capturing_target == Some(OnboardingShortcutTarget::Launcher);
                 egui::Frame::new()
                     .fill(palette.parchment)
-                    .stroke(if state.capturing_shortcut {
+                    .stroke(if capturing_launcher {
                         Stroke::new(1.5, palette.terracotta)
                     } else {
                         palette.hairline_stroke()
@@ -1106,7 +1879,7 @@ fn render_personalize_screen(
                     .corner_radius(CornerRadius::ZERO)
                     .inner_margin(Margin::symmetric(16, 10))
                     .show(ui, |ui| {
-                        let txt = if state.capturing_shortcut {
+                        let txt = if capturing_launcher {
                             "Press modifier + key (Esc to cancel)...".to_string()
                         } else {
                             config.hotkeys.toggle_launcher.to_ascii_uppercase()
@@ -1122,7 +1895,7 @@ fn render_personalize_screen(
                 if render_small_capsule(
                     ui,
                     palette,
-                    if state.capturing_shortcut {
+                    if capturing_launcher {
                         "CANCEL"
                     } else {
                         "CHANGE SHORTCUT"
@@ -1130,11 +1903,15 @@ fn render_personalize_screen(
                 )
                 .clicked()
                 {
-                    state.capturing_shortcut = !state.capturing_shortcut;
+                    state.capturing_target = if capturing_launcher {
+                        None
+                    } else {
+                        Some(OnboardingShortcutTarget::Launcher)
+                    };
                 }
                 ui.add_space(6.0);
                 if render_small_capsule(ui, palette, "RESTORE DEFAULT").clicked() {
-                    state.capturing_shortcut = false;
+                    state.capturing_target = None;
                     cmds.push(OnboardingCommand::RestoreDefaultHotkey);
                 }
             });
@@ -1165,6 +1942,7 @@ fn render_ready_screen(
     ui: &mut egui::Ui,
     palette: &ThemePalette,
     config: &AppConfig,
+    secrets_ui: &SecretUiState,
     logo_tex: Option<&TextureHandle>,
 ) {
     ui.horizontal(|ui| {
@@ -1211,9 +1989,39 @@ fn render_ready_screen(
                 } else {
                     active_providers.join(", ")
                 };
+                let ai_summary = match config.ai.provider {
+                    AiProviderKind::Groq => {
+                        if secrets_ui.groq_key_present {
+                            "Groq (API key saved)"
+                        } else {
+                            "Groq (configure key in Settings)"
+                        }
+                    }
+                    AiProviderKind::Ollama => "Ollama (local)",
+                };
+                let grounding_summary = if config.ai.web_grounding.enabled_by_default {
+                    if secrets_ui.serpapi_key_present {
+                        "Enabled (SerpAPI key saved)"
+                    } else {
+                        "Enabled (add SerpAPI key later)"
+                    }
+                } else {
+                    "Off by default"
+                };
+                let mode_keys = format!(
+                    "{} / {}",
+                    config.hotkeys.prev_mode, config.hotkeys.next_mode
+                );
 
                 for (k, v) in [
                     ("SHORTCUT", config.hotkeys.toggle_launcher.as_str()),
+                    ("MODE SWITCH", mode_keys.as_str()),
+                    (
+                        "WEB ENGINE",
+                        config.web_search.default_engine.display_name(),
+                    ),
+                    ("AI ASSISTANT", ai_summary),
+                    ("WEB GROUNDING", grounding_summary),
                     ("STARTUP", startup_val),
                     ("PROVIDERS", prov_summary.as_str()),
                     (
@@ -1367,6 +2175,10 @@ fn key_to_hotkey_token(key: Key) -> Option<&'static str> {
         Key::Space => "Space",
         Key::Enter => "Enter",
         Key::Tab => "Tab",
+        Key::ArrowLeft => "Left",
+        Key::ArrowRight => "Right",
+        Key::ArrowUp => "Up",
+        Key::ArrowDown => "Down",
         Key::A => "A",
         Key::B => "B",
         Key::C => "C",

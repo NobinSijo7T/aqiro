@@ -91,6 +91,10 @@ fn parse_key_code(key: &str) -> Option<Code> {
         "tab" => Some(Code::Tab),
         "escape" | "esc" => Some(Code::Escape),
         "backspace" => Some(Code::Backspace),
+        "left" | "arrowleft" => Some(Code::ArrowLeft),
+        "right" | "arrowright" => Some(Code::ArrowRight),
+        "up" | "arrowup" => Some(Code::ArrowUp),
+        "down" | "arrowdown" => Some(Code::ArrowDown),
         "a" => Some(Code::KeyA),
         "b" => Some(Code::KeyB),
         "c" => Some(Code::KeyC),
@@ -226,6 +230,79 @@ pub fn register_global_hotkey(spec: &str) -> HotkeyHandle {
     }
 }
 
+pub fn normalize_shortcut_spec(spec: &str) -> Result<String> {
+    let mut has_ctrl = false;
+    let mut has_alt = false;
+    let mut has_shift = false;
+    let mut has_super = false;
+    let mut primary: Option<String> = None;
+
+    for raw in spec.split('+').map(str::trim).filter(|p| !p.is_empty()) {
+        match raw.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => has_ctrl = true,
+            "alt" | "option" => has_alt = true,
+            "shift" => has_shift = true,
+            "super" | "meta" | "win" | "cmd" => has_super = true,
+            key => {
+                if primary.is_some() {
+                    return Err(PlatformError::InvalidHotkey(format!(
+                        "multiple primary keys in '{spec}'"
+                    )));
+                }
+                let _ = parse_key_code(key).ok_or_else(|| {
+                    PlatformError::InvalidHotkey(format!("unsupported key '{key}' in '{spec}'"))
+                })?;
+                primary = Some(canonical_key_label(key));
+            }
+        }
+    }
+
+    let key = primary
+        .ok_or_else(|| PlatformError::InvalidHotkey(format!("missing primary key in '{spec}'")))?;
+    let mut parts = Vec::new();
+    if has_ctrl {
+        parts.push("Ctrl".to_string());
+    }
+    if has_alt {
+        parts.push("Alt".to_string());
+    }
+    if has_shift {
+        parts.push("Shift".to_string());
+    }
+    if has_super {
+        parts.push("Super".to_string());
+    }
+    if parts.is_empty() {
+        return Err(PlatformError::InvalidHotkey(format!(
+            "shortcut '{spec}' must include at least one modifier (Alt, Ctrl, Shift, or Super)"
+        )));
+    }
+    parts.push(key);
+    Ok(parts.join("+"))
+}
+
+pub fn shortcuts_conflict(a: &str, b: &str) -> bool {
+    match (normalize_shortcut_spec(a), normalize_shortcut_spec(b)) {
+        (Ok(na), Ok(nb)) => na.eq_ignore_ascii_case(&nb),
+        _ => a.trim().eq_ignore_ascii_case(b.trim()),
+    }
+}
+
+fn canonical_key_label(lower_or_raw: &str) -> String {
+    match lower_or_raw.to_ascii_lowercase().as_str() {
+        "space" => "Space".to_string(),
+        "enter" | "return" => "Enter".to_string(),
+        "tab" => "Tab".to_string(),
+        "escape" | "esc" => "Escape".to_string(),
+        "backspace" => "Backspace".to_string(),
+        "left" | "arrowleft" => "Left".to_string(),
+        "right" | "arrowright" => "Right".to_string(),
+        "up" | "arrowup" => "Up".to_string(),
+        "down" | "arrowdown" => "Down".to_string(),
+        other => other.to_ascii_uppercase(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,6 +311,14 @@ mod tests {
     fn parses_default_alt_space() {
         let hk = parse_hotkey_string("Alt+Space").expect("valid hotkey");
         assert_ne!(hk.id(), 0);
+    }
+
+    #[test]
+    fn parses_mode_switch_arrow_shortcuts_and_detects_conflicts() {
+        assert!(parse_hotkey_string("Alt+Right").is_ok());
+        assert!(parse_hotkey_string("Alt+Left").is_ok());
+        assert!(shortcuts_conflict("Alt+Left", "alt + left"));
+        assert!(!shortcuts_conflict("Alt+Left", "Alt+Right"));
     }
 
     #[test]

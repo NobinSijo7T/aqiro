@@ -5,6 +5,7 @@ members = [
     "crates/platform",
     "crates/indexer",
     "crates/providers",
+    "crates/ai",
     "crates/search",
     "crates/ui",
     "crates/app",
@@ -29,13 +30,18 @@ eframe = { version = "0.37.0", default-features = false, features = [
     "x11",
 ] }
 egui = "0.37.0"
+futures-util = "0.3"
 global-hotkey = "0.10.0"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
+keyring = { version = "3", features = ["windows-native", "sync-secret-service", "crypto-rust"] }
 notify = "9.0.0"
 nucleo-matcher = "0.3.1"
 raw-window-handle = "0.6"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+resvg = { version = "0.45", default-features = false }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 tantivy = { version = "0.27.0", default-features = false, features = [
     "mmap",
     "stopwords",
@@ -48,6 +54,7 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tray-icon = "0.27.0"
+url = "2.5"
 walkdir = "2.5"
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 windows = { version = "0.58", features = [
@@ -67,6 +74,7 @@ aqiro-core = { path = "crates/core" }
 aqiro-platform = { path = "crates/platform" }
 aqiro-indexer = { path = "crates/indexer" }
 aqiro-providers = { path = "crates/providers" }
+aqiro-ai = { path = "crates/ai" }
 aqiro-search = { path = "crates/search" }
 aqiro-ui = { path = "crates/ui" }
 

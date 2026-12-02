@@ -1,4 +1,5 @@
 use crate::error::Result;
+use crate::modes::{AiConfig, SearchMode, WebSearchModeConfig};
 #[cfg(windows)]
 use directories::BaseDirs;
 use directories::{ProjectDirs, UserDirs};
@@ -83,12 +84,16 @@ impl Default for LayoutConfig {
 #[serde(default)]
 pub struct HotkeyConfig {
     pub toggle_launcher: String,
+    pub next_mode: String,
+    pub prev_mode: String,
 }
 
 impl Default for HotkeyConfig {
     fn default() -> Self {
         Self {
             toggle_launcher: "Alt+Space".to_string(),
+            next_mode: "Alt+Right".to_string(),
+            prev_mode: "Alt+Left".to_string(),
         }
     }
 }
@@ -205,11 +210,14 @@ impl Default for OnboardingConfig {
 #[derive(Default)]
 pub struct AppConfig {
     pub profile_name: String,
+    pub default_search_mode: SearchMode,
     pub appearance: AppearanceConfig,
     pub layout: LayoutConfig,
     pub hotkeys: HotkeyConfig,
     pub behavior: BehaviorConfig,
     pub search: SearchConfig,
+    pub web_search: WebSearchModeConfig,
+    pub ai: AiConfig,
     pub onboarding: OnboardingConfig,
 }
 
