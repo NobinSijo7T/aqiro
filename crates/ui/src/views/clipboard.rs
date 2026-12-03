@@ -431,7 +431,7 @@ fn render_clipboard_row(
                         if entry.kind == ClipboardEntryKind::Image {
                             let lbl = if ocr_busy { "..." } else { "OCR" };
                             if mini_pill(ui, palette, lbl, false)
-                                .on_hover_text("Extract text from screenshot (PP-OCRv5)")
+                                .on_hover_text("Extract text from screenshot locally")
                                 .clicked()
                                 && !ocr_busy
                             {
@@ -559,8 +559,15 @@ fn render_clipboard_inspector(
                     ui.add_space(6.0);
 
                     if ocr_busy {
+                        const OCR_LOADING_PHRASES: &[&str] = &[
+                            "Loading text...",
+                            "Reading image text...",
+                            "Scanning for text...",
+                            "Extracting text...",
+                        ];
+                        let phase = ((ui.input(|i| i.time) * 1.5) as usize) % OCR_LOADING_PHRASES.len();
                         ui.label(
-                            RichText::new("Running PP-OCRv5 text extraction...")
+                            RichText::new(OCR_LOADING_PHRASES[phase])
                                 .font(FontId::new(11.5, mono_family()))
                                 .color(palette.accent_ink),
                         );
@@ -626,7 +633,7 @@ fn render_clipboard_inspector(
                     } else {
                         ui.label(
                             RichText::new(
-                                "Click 'EXTRACT TEXT (OCR)' to pull selectable text from this screenshot using PP-OCRv5.",
+                                "Click 'EXTRACT TEXT (OCR)' to extract selectable text from this screenshot locally.",
                             )
                             .font(FontId::new(11.0, mono_family()))
                             .color(palette.ink_muted),

@@ -13,6 +13,15 @@
 
 A lightweight, customizable Windows 10/11 and Linux productivity search launcher written in Rust (`eframe`/`egui` + `tantivy` + `nucleo-matcher` + `notify` + `SQLite` + native Windows APIs), developed on Fedora Linux.
 
+## Privacy-First & On-Device Local AI
+
+AQIRO is designed around **local inference and offline privacy** so your files, screenshots, and queries stay on your machine:
+
+- **Intelli Search (100% Local AI):** Uses bundled on-device **PP-OCRv5** text recognition (`crates/ocr`) and quantized **All-MiniLM-L6-v2** semantic embeddings (`crates/semantic`) directly on CPU to search inside PDFs, images, screenshots, and documents—with **zero external API calls**. Indexing is strictly opt-in per chosen folder, and local models unload automatically when idle to keep RAM low.
+- **Clipboard History & Local Screenshot Text Extraction:** Capture text and screenshots cleanly, auto-paste to active inputs, and extract selectable text from screenshots offline on-device.
+- **Local AI Chat with Ollama:** Built for private local LLM inference via **Ollama** (`http://localhost:11434`) right on your PC—no cloud account or API keys needed. *(Optional cloud providers remain completely inactive unless explicitly configured by you.)*
+- **Zero Telemetry & Local Storage:** Settings, SQLite databases (`state.db`, `clipboard.db`, `intelli.db`), Tantivy indexes, and OS Credential Manager keys stay local (`%LOCALAPPDATA%\AQIRO\` on Windows, XDG directories on Linux) with no analytics or background update polling.
+
 ## Fedora Development Dependencies
 
 On Fedora Workstation (40+):

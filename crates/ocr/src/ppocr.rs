@@ -78,8 +78,8 @@ impl PpOcrEngine {
             )));
         }
         let mut rgb_data = Vec::with_capacity(rgb_len);
-        for pixel in rgba.chunks_exact(4) {
-            rgb_data.extend_from_slice(&pixel[..3]);
+        for &[r, g, b, _] in rgba.as_chunks::<4>().0 {
+            rgb_data.extend_from_slice(&[r, g, b]);
         }
         let rgb = RgbImage::from_raw(width, height, rgb_data).ok_or_else(|| {
             PirError::Runtime(format!("invalid RGBA buffer for {width}x{height}"))
