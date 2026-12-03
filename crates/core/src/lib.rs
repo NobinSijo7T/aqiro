@@ -13,7 +13,7 @@ pub use clipboard::{ClipboardEntry, ClipboardEntryKind, ClipboardStore, clipboar
 pub use config::{
     AppConfig, AppPaths, AppearanceConfig, BehaviorConfig, ClipboardConfig, HotkeyConfig,
     LayoutConfig, LayoutDensity, LegacyLocations, MigrationReport, OnboardingConfig, SearchConfig,
-    ThemeMode,
+    ThemeMode, UPDATE_CONFIG_SCHEMA_VERSION, UpdateChannel, UpdateCheckInterval, UpdateConfig,
 };
 pub use error::{CoreError, Result};
 pub use intelli::{

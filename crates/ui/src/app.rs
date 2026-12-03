@@ -11,6 +11,9 @@ use crate::views::settings::{
     SettingsCommand, SettingsTab, SettingsViewState, ShortcutTarget, render_settings_view,
 };
 use crate::views::theme_studio::{ThemeStudioCommand, ThemeStudioUiState};
+use crate::views::updates::{
+    UpdateDownloadState, UpdateUiAction, UpdateUiState, render_update_modals,
+};
 use aqiro_ai::{
     AiError, AiModelInfo, AiOrchestrator, AiProvider, AiRequest, AiStreamEvent, CancellationToken,
     ChatMessage, ChatRole, GroqProvider, ModelCache, OllamaProvider, SerpApiClient,
@@ -19,7 +22,7 @@ use aqiro_ai::{
 use aqiro_core::{
     ActionKind, AdaptiveMode, AdaptiveSource, AdaptiveUpdateBehavior, AiProviderKind, AppConfig,
     AppearanceConfig, CategoryFilter, ClipboardEntry, ClipboardEntryKind, ClipboardStore, IconHint,
-    ResultAction, SearchMode, SearchResult, UsageStore, WebSearchEngine,
+    IntelliIndexingStage, ResultAction, SearchMode, SearchResult, UsageStore, WebSearchEngine,
 };
 use aqiro_indexer::{FileIndex, IntelliWorkerHandle, LiveFileWatcher};
 use aqiro_ocr::OcrService;
@@ -38,6 +41,11 @@ use aqiro_search::{SearchEngine, SearchResponse};
 use aqiro_theme::{
     ExtractedWallpaperPalette, ThemeManager, ThemeRegistry, export_theme_json, import_theme_json,
 };
+use aqiro_updater::{
+    DownloadProgress, DownloadResult, GITHUB_OWNER, GITHUB_REPO, PackageDetector,
+    UpdateCheckOutcome, UpdateChecker, UpdateDownloader, UpdateNotification,
+    default_update_download_dir, validate_release_url, verify_downloaded_installer,
+};
 use eframe::egui;
 use egui::{
     Color32, ColorImage, Key, Margin, Shadow, TextureHandle, TextureOptions, Vec2, ViewportCommand,
@@ -47,6 +55,7 @@ use raw_window_handle::HasWindowHandle;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
@@ -136,6 +145,22 @@ impl<T> Drop for PickerSendGuard<T> {
 }
 
 type OcrResultMsg = (i64, u64, Result<String, String>);
+
+enum UpdateEvent {
+    CheckCompleted {
+        manual: bool,
+        checked_at: i64,
+        res: Box<Result<UpdateCheckOutcome, String>>,
+    },
+    DownloadProgress {
+        version: String,
+        progress: DownloadProgress,
+    },
+    DownloadFinished {
+        version: String,
+        res: Result<DownloadResult, String>,
+    },
+}
 
 struct PendingConfirmation {
     result: SearchResult,
@@ -243,6 +268,10 @@ pub struct LauncherApp {
     onboarding_state: OnboardingState,
     startup_status_msg: Option<String>,
     reduced_motion_os: bool,
+    update_state: UpdateUiState,
+    update_tx: tokio_mpsc::UnboundedSender<UpdateEvent>,
+    update_rx: tokio_mpsc::UnboundedReceiver<UpdateEvent>,
+    update_download_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl LauncherApp {
@@ -324,7 +353,17 @@ impl LauncherApp {
         let (folder_pick_tx, folder_pick_rx) = channel();
         let (clipboard_tx, clipboard_rx) = channel();
         let (ocr_tx, ocr_rx) = channel();
+        let (update_tx, update_rx) = tokio_mpsc::unbounded_channel();
         let paths = AppConfig::paths();
+        let cached_update = UpdateChecker::load_cache(&paths.update_cache_path());
+        let update_state = UpdateUiState {
+            install_kind: PackageDetector::detect(),
+            latest_release: cached_update
+                .as_ref()
+                .and_then(|c| c.latest_release.clone()),
+            last_error: cached_update.and_then(|c| c.last_error),
+            ..Default::default()
+        };
         let clipboard_store =
             ClipboardStore::open(&paths.clipboard_db_path(), &paths.clipboard_images_dir())
                 .unwrap_or_else(|err| {
@@ -489,6 +528,10 @@ impl LauncherApp {
             onboarding_state,
             startup_status_msg,
             reduced_motion_os,
+            update_state,
+            update_tx,
+            update_rx,
+            update_download_cancel: None,
         };
 
         app.sync_secrets_ui();
@@ -497,6 +540,12 @@ impl LauncherApp {
             && app.config.appearance.adaptive.source != AdaptiveSource::Disabled
         {
             app.refresh_wallpaper_palette(&cc.egui_ctx, false);
+        }
+
+        if app.config.onboarding.onboarding_completed
+            && UpdateChecker::should_auto_check(&app.config.updates, chrono::Utc::now().timestamp())
+        {
+            app.spawn_update_check(false, Duration::from_secs(4));
         }
 
         if launch.start_visible && app.screen == ActiveScreen::Launcher {
@@ -1718,6 +1767,14 @@ impl LauncherApp {
             self.config.layout.window_width,
             self.config.layout.window_height,
         )));
+        if self.config.updates.automatic_update_checks
+            && UpdateChecker::should_auto_check(
+                &self.config.updates,
+                chrono::Utc::now().timestamp(),
+            )
+        {
+            self.spawn_update_check(false, Duration::from_secs(3));
+        }
         if self.active_mode == SearchMode::Default {
             self.dispatch_search();
         } else if self.active_mode == SearchMode::Ai {
@@ -2049,6 +2106,96 @@ impl LauncherApp {
             ctx.request_repaint();
         }
 
+        let mut update_events = Vec::new();
+        while let Ok(ev) = self.update_rx.try_recv() {
+            update_events.push(ev);
+        }
+        if !update_events.is_empty() {
+            for ev in update_events {
+                match ev {
+                    UpdateEvent::CheckCompleted {
+                        manual,
+                        checked_at,
+                        res,
+                    } => {
+                        self.update_state.checking = false;
+                        self.config.updates.last_update_check = Some(checked_at);
+                        match *res {
+                            Ok(outcome) => {
+                                self.config.updates.last_successful_update_check = Some(checked_at);
+                                self.update_state.last_error = None;
+                                if let Some(rel) = outcome.latest_release {
+                                    self.update_state.latest_release = Some(rel);
+                                }
+                                let _ = self.config.save();
+                                if let Some(notif) = outcome.notification {
+                                    let already_shown_session = !manual
+                                        && self.update_state.session_notified_version.as_deref()
+                                            == Some(notif.available_version.as_str());
+                                    if !already_shown_session {
+                                        self.update_state.session_notified_version =
+                                            Some(notif.available_version.clone());
+                                        self.update_state.active_notification = Some(notif.clone());
+                                        if self.config.updates.effective_automatic_downloads()
+                                            && notif.recommended_asset.is_some()
+                                            && matches!(
+                                                self.update_state.download_state,
+                                                UpdateDownloadState::Idle
+                                                    | UpdateDownloadState::Failed(_)
+                                            )
+                                        {
+                                            self.start_update_download(&notif);
+                                        }
+                                    }
+                                } else {
+                                    self.update_state.active_notification = None;
+                                    if manual {
+                                        self.set_status("AQIRO is up to date");
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let _ = self.config.save();
+                                self.update_state.last_error = Some(err.clone());
+                                if manual {
+                                    self.set_status(format!("Update check failed: {err}"));
+                                }
+                            }
+                        }
+                    }
+                    UpdateEvent::DownloadProgress { version, progress } => {
+                        self.update_state.download_state = UpdateDownloadState::Downloading {
+                            version,
+                            downloaded_bytes: progress.downloaded_bytes,
+                            total_bytes: progress.total_bytes,
+                        };
+                    }
+                    UpdateEvent::DownloadFinished { version, res } => {
+                        self.update_download_cancel = None;
+                        match res {
+                            Ok(dl) => {
+                                self.update_state.download_state =
+                                    UpdateDownloadState::ReadyToInstall {
+                                        version: version.clone(),
+                                        installer_path: dl.path,
+                                        sha256: dl.sha256,
+                                    };
+                                self.set_status(format!(
+                                    "AQIRO v{version} installer downloaded and checksum verified"
+                                ));
+                            }
+                            Err(err) => {
+                                self.update_state.download_state =
+                                    UpdateDownloadState::Failed(err.clone());
+                                self.set_status(format!("Update download failed: {err}"));
+                            }
+                        }
+                    }
+                }
+            }
+            ctx.request_repaint();
+        }
+
         while let Ok(cmd) = self.ipc_rx.try_recv() {
             match cmd {
                 IpcCommand::Toggle => self.toggle_visible(ctx),
@@ -2305,7 +2452,12 @@ impl eframe::App for LauncherApp {
             && (self.ai_state.is_streaming()
                 || self.ai_state.models_loading
                 || self.theme_anim_active
-                || self.ocr_busy_id.is_some())
+                || self.ocr_busy_id.is_some()
+                || self.update_state.checking
+                || matches!(
+                    self.update_state.download_state,
+                    UpdateDownloadState::Downloading { .. }
+                ))
         {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else {
@@ -2630,6 +2782,7 @@ impl eframe::App for LauncherApp {
                                 ocr_last_elapsed_ms: self.ocr_last_elapsed_ms,
                                 thumbnails: &mut self.clipboard_thumbnails,
                             },
+                            update_state: &self.update_state,
                         };
 
                         let cmds = render_launcher_view(ui, &palette, &mut view_state);
@@ -2830,6 +2983,9 @@ impl eframe::App for LauncherApp {
                                         self.set_visible(&ctx, false);
                                     }
                                 }
+                                LauncherUiCommand::UpdateAction(act) => {
+                                    self.handle_update_action(&ctx, act);
+                                }
                             }
                         }
                     }
@@ -2873,6 +3029,7 @@ impl eframe::App for LauncherApp {
                             theme_registry: &self.theme_manager.registry,
                             theme_studio: &mut self.theme_studio_ui,
                             system_is_dark,
+                            update_state: &self.update_state,
                         };
                         let cmds = render_settings_view(ui, &palette, &mut settings_state);
                         for cmd in cmds {
@@ -3065,11 +3222,19 @@ impl eframe::App for LauncherApp {
                                 SettingsCommand::BrowseIntelliFolder => {
                                     self.spawn_folder_picker(&ctx, false);
                                 }
+                                SettingsCommand::UpdateAction(act) => {
+                                    self.handle_update_action(&ctx, act);
+                                }
                             }
                         }
                     }
                 }
             });
+
+        let background_busy = self.is_important_background_task_active();
+        for act in render_update_modals(&ctx, &palette, &self.update_state, background_busy) {
+            self.handle_update_action(&ctx, act);
+        }
 
         // Confirmation overlay for destructive / elevated actions
         if let Some(pending) = &self.pending_confirm {
@@ -3149,6 +3314,208 @@ impl eframe::App for LauncherApp {
                 self.pending_confirm = None;
             } else if confirm_now && let Some(pending) = self.pending_confirm.take() {
                 self.run_confirmed_action(&ctx, &pending.result, &pending.action);
+            }
+        }
+    }
+}
+
+impl LauncherApp {
+    fn is_important_background_task_active(&self) -> bool {
+        if self.ocr_busy_id.is_some() {
+            return true;
+        }
+        if self.config.intelli.enabled {
+            let stage = self.intelli_worker.stats_snapshot().stage;
+            return matches!(
+                stage,
+                IntelliIndexingStage::Discovering
+                    | IntelliIndexingStage::Extracting
+                    | IntelliIndexingStage::ProcessingOcr
+                    | IntelliIndexingStage::GeneratingEmbeddings
+                    | IntelliIndexingStage::UpdatingIndex
+            );
+        }
+        false
+    }
+
+    fn spawn_update_check(&mut self, manual: bool, delay: Duration) {
+        if self.update_state.checking {
+            return;
+        }
+        self.update_state.checking = true;
+        let prefs = self.config.updates.clone();
+        let cache_path = AppConfig::paths().update_cache_path();
+        let tx = self.update_tx.clone();
+        let now_unix = chrono::Utc::now().timestamp();
+
+        self.runtime.spawn(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let checker = UpdateChecker::new(env!("CARGO_PKG_VERSION"), GITHUB_OWNER, GITHUB_REPO);
+            let checked_at = chrono::Utc::now().timestamp().max(now_unix);
+            let res = checker
+                .check_for_updates(&prefs, manual, Some(&cache_path))
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(UpdateEvent::CheckCompleted {
+                manual,
+                checked_at,
+                res: Box::new(res),
+            });
+        });
+    }
+
+    fn start_update_download(&mut self, notif: &UpdateNotification) {
+        if !cfg!(windows) {
+            return;
+        }
+        let Some(asset) = notif.recommended_asset.clone() else {
+            return;
+        };
+        if matches!(
+            self.update_state.download_state,
+            UpdateDownloadState::Downloading { .. }
+        ) {
+            return;
+        }
+
+        let version = notif.available_version.clone();
+        let expected_sha = notif.expected_sha256.clone();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.update_download_cancel = Some(cancel_flag.clone());
+        self.update_state.download_state = UpdateDownloadState::Downloading {
+            version: version.clone(),
+            downloaded_bytes: 0,
+            total_bytes: (asset.size_bytes > 0).then_some(asset.size_bytes),
+        };
+
+        let tx = self.update_tx.clone();
+        let dest_dir = default_update_download_dir();
+        self.runtime.spawn(async move {
+            let downloader = UpdateDownloader::new();
+            let v_prog = version.clone();
+            let tx_prog = tx.clone();
+            let res = downloader
+                .download_verified(
+                    &asset,
+                    expected_sha.as_deref(),
+                    &dest_dir,
+                    &cancel_flag,
+                    move |progress| {
+                        let _ = tx_prog.send(UpdateEvent::DownloadProgress {
+                            version: v_prog.clone(),
+                            progress,
+                        });
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(UpdateEvent::DownloadFinished { version, res });
+        });
+    }
+
+    fn handle_update_action(&mut self, ctx: &egui::Context, action: UpdateUiAction) {
+        match action {
+            UpdateUiAction::CheckNow => {
+                self.spawn_update_check(true, Duration::ZERO);
+            }
+            UpdateUiAction::DownloadAndPromptInstall => {
+                if !cfg!(windows) {
+                    if let Some(notif) = &self.update_state.active_notification {
+                        let url = notif.release_page_url.clone();
+                        self.open_external_url(ctx, url);
+                    }
+                    return;
+                }
+                if matches!(
+                    self.update_state.download_state,
+                    UpdateDownloadState::ReadyToInstall { .. }
+                ) {
+                    self.update_state.confirm_install_modal = true;
+                    return;
+                }
+                if let Some(notif) = self.update_state.active_notification.clone() {
+                    if notif.recommended_asset.is_some() {
+                        self.start_update_download(&notif);
+                    } else {
+                        self.open_external_url(ctx, notif.release_page_url);
+                    }
+                }
+            }
+            UpdateUiAction::PromptLaunchDownloadedInstaller => {
+                if matches!(
+                    self.update_state.download_state,
+                    UpdateDownloadState::ReadyToInstall { .. }
+                ) {
+                    self.update_state.confirm_install_modal = true;
+                }
+            }
+            UpdateUiAction::CancelDownload => {
+                if let Some(flag) = &self.update_download_cancel {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                self.update_download_cancel = None;
+                self.update_state.download_state = UpdateDownloadState::Idle;
+                self.set_status("Cancelled update download");
+            }
+            UpdateUiAction::ConfirmQuitAndLaunchInstaller => {
+                if let UpdateDownloadState::ReadyToInstall {
+                    installer_path,
+                    sha256,
+                    ..
+                } = &self.update_state.download_state
+                {
+                    if let Err(err) =
+                        verify_downloaded_installer(installer_path, None, Some(sha256), true)
+                    {
+                        self.update_state.confirm_install_modal = false;
+                        self.update_state.download_state =
+                            UpdateDownloadState::Failed(err.to_string());
+                        self.set_status(format!("Installer validation failed: {err}"));
+                        return;
+                    }
+                    let path = installer_path.clone();
+                    let _ = self.config.save();
+                    match execute_action(&ActionKind::OpenPath { path }) {
+                        Ok(_) => {
+                            self.update_state.confirm_install_modal = false;
+                            self.file_watcher = None;
+                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                        }
+                        Err(err) => {
+                            self.update_state.confirm_install_modal = false;
+                            self.set_status(format!("Failed to launch installer: {err}"));
+                        }
+                    }
+                }
+            }
+            UpdateUiAction::DismissInstallPrompt => {
+                self.update_state.confirm_install_modal = false;
+            }
+            UpdateUiAction::RemindLater => {
+                if let Some(notif) = self.update_state.active_notification.take() {
+                    self.config.updates.dismissed_update_version = Some(notif.available_version);
+                    let _ = self.config.save();
+                }
+            }
+            UpdateUiAction::ViewReleaseNotes => {
+                if self.update_state.latest_release.is_some() {
+                    self.update_state.show_release_notes_modal = true;
+                }
+            }
+            UpdateUiAction::CloseReleaseNotes => {
+                self.update_state.show_release_notes_modal = false;
+            }
+            UpdateUiAction::OpenUrl(url) => {
+                if validate_release_url(&url).is_ok() {
+                    self.open_external_url(ctx, url);
+                } else {
+                    self.set_status("Blocked untrusted release URL");
+                }
+            }
+            UpdateUiAction::ConfigChanged => {
+                let _ = self.config.save();
             }
         }
     }

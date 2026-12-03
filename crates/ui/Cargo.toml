@@ -17,6 +17,7 @@ aqiro-indexer.workspace = true
 aqiro-platform.workspace = true
 aqiro-providers.workspace = true
 aqiro-search.workspace = true
+aqiro-updater.workspace = true
 global-hotkey.workspace = true
 raw-window-handle.workspace = true
 resvg.workspace = true

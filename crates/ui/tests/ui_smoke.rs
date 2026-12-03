@@ -16,6 +16,10 @@ use aqiro_ui::views::clipboard::{ClipboardFilter, ClipboardUiState};
 use aqiro_ui::views::launcher::{LauncherUiCommand, LauncherViewState, render_launcher_view};
 use aqiro_ui::views::settings::{SettingsTab, SettingsViewState, render_settings_view};
 use aqiro_ui::views::theme_studio::ThemeStudioUiState;
+use aqiro_ui::views::updates::{
+    UpdateDownloadState, UpdateUiAction, UpdateUiState, render_update_modals,
+    render_update_notification_banner, render_updates_settings_tab,
+};
 use egui::{Event, Key, Modifiers, RawInput};
 use std::path::PathBuf;
 
@@ -24,6 +28,7 @@ fn renders_launcher_modes_and_settings_frames_cleanly() {
     let ctx = egui::Context::default();
     install_editorial_fonts(&ctx);
     let mut cfg = AppConfig::default();
+    let update_state = UpdateUiState::default();
     let palette = ThemePalette::from_config(&cfg, &ctx);
 
     let sample_results = vec![SearchResult {
@@ -181,6 +186,7 @@ fn renders_launcher_modes_and_settings_frames_cleanly() {
                     ocr_last_elapsed_ms: None,
                     thumbnails: &mut clip_thumbs,
                 },
+                update_state: &update_state,
             };
             let cmds = render_launcher_view(ui, &palette, &mut state);
             assert!(cmds.is_empty());
@@ -251,6 +257,7 @@ fn renders_launcher_modes_and_settings_frames_cleanly() {
                 ocr_last_elapsed_ms: None,
                 thumbnails: &mut clip_thumbs,
             },
+            update_state: &update_state,
         };
         let cmds = render_launcher_view(ui, &palette, &mut state);
         assert!(
@@ -291,6 +298,7 @@ fn renders_launcher_modes_and_settings_frames_cleanly() {
         SettingsTab::Performance,
         SettingsTab::Ai,
         SettingsTab::Behavior,
+        SettingsTab::Updates,
     ] {
         let mut settings_out = ctx.run_ui(RawInput::default(), |ui| {
             let mut s = SettingsViewState {
@@ -315,6 +323,7 @@ fn renders_launcher_modes_and_settings_frames_cleanly() {
                 theme_registry: &theme_registry,
                 theme_studio: &mut theme_studio_ui,
                 system_is_dark: false,
+                update_state: &update_state,
             };
             let cmds = render_settings_view(ui, &palette, &mut s);
             assert!(cmds.is_empty());
@@ -377,6 +386,7 @@ fn renders_launcher_modes_and_settings_frames_cleanly() {
                 ocr_last_elapsed_ms: None,
                 thumbnails: &mut clip_thumbs,
             },
+            update_state: &update_state,
         };
         let cmds = render_launcher_view(ui, &dark_palette, &mut state);
         assert!(cmds.is_empty());
@@ -448,6 +458,7 @@ fn renders_all_onboarding_screens_and_assets_cleanly() {
         OnboardingStep::WebGrounding,
         OnboardingStep::SearchModes,
         OnboardingStep::Personalize,
+        OnboardingStep::Updates,
         OnboardingStep::Ready,
     ] {
         state.step = step;
@@ -571,6 +582,7 @@ fn renders_all_five_japanese_themes_light_and_dark_and_adaptive() {
     let mut preview_text = None;
     let mut preview_image = None;
     let app_icons = std::collections::HashMap::new();
+    let update_state = UpdateUiState::default();
     let mut assets = BrandAssets::default();
     let mut clip_filter = ClipboardFilter::All;
     let mut clip_sel = 0usize;
@@ -661,6 +673,7 @@ fn renders_all_five_japanese_themes_light_and_dark_and_adaptive() {
                         ocr_last_elapsed_ms: None,
                         thumbnails: &mut clip_thumbs,
                     },
+                    update_state: &update_state,
                 };
                 let _ = render_launcher_view(ui, &palette, &mut state);
             });
@@ -722,6 +735,7 @@ fn renders_all_five_japanese_themes_light_and_dark_and_adaptive() {
                     ocr_last_elapsed_ms: None,
                     thumbnails: &mut clip_thumbs,
                 },
+                update_state: &update_state,
             };
             let _ = render_launcher_view(ui, &palette, &mut state);
         });
@@ -792,6 +806,7 @@ fn settings_layout_sliders_opacity_and_zero_radius_apply_end_to_end() {
     let mut clip_sel = 0usize;
     let mut clip_thumbs = std::collections::HashMap::new();
     let ai_state = AiRuntimeUiState::default();
+    let update_state = UpdateUiState::default();
 
     for (density, row_height, icon_size) in [
         (LayoutDensity::Compact, 38.0_f32, 20.0_f32),
@@ -847,6 +862,7 @@ fn settings_layout_sliders_opacity_and_zero_radius_apply_end_to_end() {
                     ocr_last_elapsed_ms: None,
                     thumbnails: &mut clip_thumbs,
                 },
+                update_state: &update_state,
             };
             let _ = render_launcher_view(ui, &palette, &mut state);
         });
@@ -903,6 +919,7 @@ fn renders_clipboard_mode_with_screenshots_and_paste_key() {
     let mut preview_text = None;
     let mut preview_image = None;
     let app_icons = std::collections::HashMap::new();
+    let update_state = UpdateUiState::default();
     let mut assets = BrandAssets::default();
     let ai_state = AiRuntimeUiState::default();
     let mut clip_filter = ClipboardFilter::All;
@@ -971,6 +988,7 @@ fn renders_clipboard_mode_with_screenshots_and_paste_key() {
                 ocr_last_elapsed_ms: Some((101, 42)),
                 thumbnails: &mut clip_thumbs,
             },
+            update_state: &update_state,
         };
         let cmds = render_launcher_view(ui, &palette, &mut state);
         assert!(
@@ -1039,6 +1057,7 @@ fn renders_intelli_search_badges_snippets_and_performance_settings() {
     let mut preview_text = None;
     let mut preview_image = None;
     let app_icons = std::collections::HashMap::new();
+    let update_state = UpdateUiState::default();
     let mut assets = BrandAssets::default();
     let ai_state = AiRuntimeUiState::default();
     let mut clip_filter = ClipboardFilter::All;
@@ -1095,6 +1114,7 @@ fn renders_intelli_search_badges_snippets_and_performance_settings() {
                 ocr_last_elapsed_ms: None,
                 thumbnails: &mut clip_thumbs,
             },
+            update_state: &update_state,
         };
         let cmds = render_launcher_view(ui, &palette, &mut state);
         assert!(cmds.is_empty());
@@ -1108,4 +1128,94 @@ fn renders_intelli_search_badges_snippets_and_performance_settings() {
             .is_empty(),
         "IntelliSearchConfig must default to empty opt-in folder list for minimal idle RAM"
     );
+}
+
+#[test]
+fn renders_update_onboarding_settings_and_platform_notifications() {
+    use aqiro_updater::{
+        InstallKind, LinuxPackageKind, ReleaseAsset, ReleaseMetadata, TargetPlatform,
+        UpdateNotification,
+    };
+
+    let ctx = egui::Context::default();
+    install_editorial_fonts(&ctx);
+    let mut cfg = AppConfig::default();
+    let palette = ThemePalette::from_config(&cfg, &ctx);
+
+    let win_notif = UpdateNotification {
+        current_version: "1.0.0".to_string(),
+        available_version: "1.1.0".to_string(),
+        channel: aqiro_core::UpdateChannel::Stable,
+        is_prerelease: false,
+        published_at: "2026-12-03T12:00:00Z".to_string(),
+        release_notes: "Faster startup and Windows installer support.".to_string(),
+        release_notes_summary: "Faster startup and Windows installer support.".to_string(),
+        release_page_url: "https://github.com/NobinSijo7T/aqiro/releases/tag/v1.1.0".to_string(),
+        notes_url: "https://github.com/NobinSijo7T/aqiro/releases/tag/v1.1.0".to_string(),
+        recommended_asset: Some(ReleaseAsset {
+            name: "AQIRO-Setup-1.1.0-x64.exe".to_string(),
+            download_url: "https://github.com/NobinSijo7T/aqiro/releases/download/v1.1.0/AQIRO-Setup-1.1.0-x64.exe".to_string(),
+            size_bytes: 66_000_000,
+            sha256: Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string()),
+        }),
+        install_kind: InstallKind::WindowsInstaller,
+        platform: TargetPlatform::Windows,
+        guidance_message: "Installer ready".to_string(),
+        download_size_bytes: Some(66_000_000),
+        expected_sha256: Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string()),
+    };
+
+    let mut win_state = UpdateUiState {
+        latest_release: Some(ReleaseMetadata {
+            tag_name: "v1.1.0".to_string(),
+            version: "1.1.0".to_string(),
+            is_prerelease: false,
+            is_draft: false,
+            published_at: "2026-12-03T12:00:00Z".to_string(),
+            release_notes: "Detailed notes".to_string(),
+            html_url: "https://github.com/NobinSijo7T/aqiro/releases/tag/v1.1.0".to_string(),
+            assets: vec![],
+            checksums: Default::default(),
+        }),
+        active_notification: Some(win_notif),
+        download_state: UpdateDownloadState::ReadyToInstall {
+            version: "1.1.0".to_string(),
+            installer_path: PathBuf::from(r"C:\Temp\AQIRO-Setup-1.1.0-x64.exe"),
+            sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+        },
+        show_release_notes_modal: true,
+        confirm_install_modal: true,
+        install_kind: InstallKind::WindowsInstaller,
+        ..Default::default()
+    };
+
+    let out_win = ctx.run_ui(RawInput::default(), |ui| {
+        let banner_cmds = render_update_notification_banner(ui, &palette, &win_state, true);
+        assert!(banner_cmds.is_empty());
+        let tab_cmds =
+            render_updates_settings_tab(ui, &palette, &mut cfg.updates, &win_state, true);
+        assert!(tab_cmds.is_empty());
+        let modal_cmds = render_update_modals(ui.ctx(), &palette, &win_state, true);
+        assert!(modal_cmds.is_empty());
+    });
+    assert!(!out_win.shapes.is_empty());
+
+    win_state.download_state = UpdateDownloadState::Idle;
+    win_state.install_kind = InstallKind::Linux(LinuxPackageKind::Rpm);
+    if let Some(n) = &mut win_state.active_notification {
+        n.platform = TargetPlatform::Linux;
+        n.install_kind = InstallKind::Linux(LinuxPackageKind::Rpm);
+        n.guidance_message =
+            "Detected Fedora/RPM (.rpm) installation. Download aqiro-1.1.0-1.x86_64.rpm manually."
+                .to_string();
+    }
+    let out_linux = ctx.run_ui(RawInput::default(), |ui| {
+        let banner_cmds = render_update_notification_banner(ui, &palette, &win_state, false);
+        assert!(banner_cmds.is_empty());
+        let tab_cmds =
+            render_updates_settings_tab(ui, &palette, &mut cfg.updates, &win_state, false);
+        assert!(tab_cmds.is_empty());
+    });
+    assert!(!out_linux.shapes.is_empty());
+    let _ = UpdateUiAction::CheckNow;
 }

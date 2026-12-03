@@ -332,6 +332,7 @@ dependencies = [
  "aqiro-providers",
  "aqiro-search",
  "aqiro-theme",
+ "aqiro-updater",
  "chrono",
  "eframe",
  "egui",
@@ -342,6 +343,24 @@ dependencies = [
  "tokio",
  "tracing",
  "tray-icon",
+]
+
+[[package]]
+name = "aqiro-updater"
+version = "0.1.0"
+dependencies = [
+ "aqiro-core",
+ "chrono",
+ "futures-util",
+ "reqwest",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]

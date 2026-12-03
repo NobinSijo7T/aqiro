@@ -5,6 +5,7 @@ use crate::theme::ThemePalette;
 use crate::views::theme_studio::{
     ThemeStudioCommand, ThemeStudioUiState, ThemeStudioViewContext, render_appearance_studio,
 };
+use crate::views::updates::{UpdateUiAction, UpdateUiState, render_updates_settings_tab};
 use aqiro_core::{
     AiProviderKind, AppConfig, IntelliStatsSnapshot, LayoutDensity, PerformanceProfile, SearchMode,
     WebSearchEngine, normalize_folder_input, suggested_intelli_folders,
@@ -22,6 +23,7 @@ pub enum SettingsTab {
     Performance,
     Ai,
     Behavior,
+    Updates,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +67,7 @@ pub enum SettingsCommand {
     IntelliClearIndex,
     IntelliUnloadModels,
     BrowseIntelliFolder,
+    UpdateAction(UpdateUiAction),
 }
 
 pub struct SettingsViewState<'a> {
@@ -89,6 +92,7 @@ pub struct SettingsViewState<'a> {
     pub theme_registry: &'a ThemeRegistry,
     pub theme_studio: &'a mut ThemeStudioUiState,
     pub system_is_dark: bool,
+    pub update_state: &'a UpdateUiState,
 }
 
 pub fn render_settings_view(
@@ -168,6 +172,7 @@ pub fn render_settings_view(
                             (SettingsTab::Performance, "PERFORMANCE"),
                             (SettingsTab::Ai, "AI & WEB"),
                             (SettingsTab::Behavior, "SHORTCUTS & BEHAVIOR"),
+                            (SettingsTab::Updates, "UPDATES"),
                         ] {
                             let active = *tab == t;
                             let fill = if active {
@@ -268,6 +273,17 @@ pub fn render_settings_view(
                             state.startup_status,
                             &mut cmds,
                         ),
+                        SettingsTab::Updates => {
+                            for act in render_updates_settings_tab(
+                                ui,
+                                palette,
+                                &mut state.config.updates,
+                                state.update_state,
+                                cfg!(windows),
+                            ) {
+                                cmds.push(SettingsCommand::UpdateAction(act));
+                            }
+                        }
                     }
                 });
             });

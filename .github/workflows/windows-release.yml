@@ -1,0 +1,258 @@
+name: Windows Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish Windows release artifacts to GitHub Releases for v<version>"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-release:
+    name: Build Windows Installer & Publish Release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install Rust stable with x86_64-pc-windows-msvc
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Validate Cargo.toml and tag semantic version
+        id: version
+        shell: pwsh
+        run: |
+          $toml = Get-Content Cargo.toml -Raw
+          if ($toml -match '(?ms)\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
+            $ver = $Matches[1].Trim()
+          } else {
+            throw "Failed to parse [workspace.package].version from Cargo.toml"
+          }
+          if ($ver -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?$') {
+            throw "Cargo.toml version '$ver' is not valid semantic versioning"
+          }
+          $tag = "v$ver"
+          if ($env:GITHUB_REF -like "refs/tags/*") {
+            $pushedTag = $env:GITHUB_REF.Substring("refs/tags/".Length)
+            if ($pushedTag -ne $tag) {
+              throw "Tag '$pushedTag' does not match Cargo.toml version '$tag'"
+            }
+          }
+          $isPrerelease = if ($ver -match '-') { "true" } else { "false" }
+          $channel = if ($isPrerelease -eq "true") { "beta" } else { "stable" }
+          $pubAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          "app_version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag_name=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "is_prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "channel=$channel" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "published_at=$pubAt" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Validated release tag $tag (version=$ver, channel=$channel)"
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run Clippy (Windows MSVC)
+        run: cargo clippy --workspace --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+
+      - name: Run workspace tests (Windows MSVC)
+        run: cargo test --workspace --target x86_64-pc-windows-msvc
+
+      - name: Build optimized Windows executable
+        run: cargo build -p aqiro --release --target x86_64-pc-windows-msvc
+
+      - name: Verify PE architecture, GUI subsystem, icon, manifest, and CRT
+        shell: pwsh
+        run: |
+          $exe = "target\x86_64-pc-windows-msvc\release\aqiro.exe"
+          if (-not (Test-Path $exe)) { throw "Missing executable at $exe" }
+          python scripts/verify-windows-pe.py $exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage Windows runtime executable and bundled assets
+        shell: pwsh
+        run: |
+          $stage = "dist\windows-stage"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path "$stage\assets" | Out-Null
+
+          Copy-Item "target\x86_64-pc-windows-msvc\release\aqiro.exe" "$stage\AQIRO.exe" -Force
+          Copy-Item "assets\logo\logo.ico" "$stage\AQIRO.ico" -Force
+          Copy-Item "README.md" "$stage\README.md" -Force
+          Copy-Item "assets\*" "$stage\assets\" -Recurse -Force
+
+          $requiredAssets = @(
+            "$stage\AQIRO.exe",
+            "$stage\AQIRO.ico",
+            "$stage\assets\models\ocr\pp-ocrv5\detection\PP-OCRv5_mobile_det_infer\inference.json",
+            "$stage\assets\models\ocr\pp-ocrv5\recognition\en_PP-OCRv5_mobile_rec_infer\inference.json",
+            "$stage\assets\models\semantic\all-minilm-l6-v2\onnx\model_quantized.onnx"
+          )
+          foreach ($req in $requiredAssets) {
+            if (-not (Test-Path $req)) { throw "Required runtime asset missing: $req" }
+          }
+
+      - name: Build portable ZIP
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.version.outputs.app_version }}"
+          $zipPath = "dist\AQIRO-Portable-$ver-x64.zip"
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          Compress-Archive -Path "dist\windows-stage\*" -DestinationPath $zipPath -CompressionLevel Optimal
+          if (-not (Test-Path $zipPath) -or (Get-Item $zipPath).Length -le 0) {
+            throw "Failed to create portable archive at $zipPath"
+          }
+
+      - name: Ensure Inno Setup is available
+        id: inno
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "ISCC.exe not found after installing Inno Setup"
+          }
+          "iscc=$iscc" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Compile Inno Setup installer
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.version.outputs.app_version }}"
+          $iscc = "${{ steps.inno.outputs.iscc }}"
+          $stageAbs = (Resolve-Path "dist\windows-stage").Path
+          & $iscc "/DAppVersion=$ver" "/DStageDir=$stageAbs" "installer\windows\aqiro.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE" }
+          $setupExe = "dist\AQIRO-Setup-$ver-x64.exe"
+          if (-not (Test-Path $setupExe)) { throw "Expected installer not found at $setupExe" }
+          $setupLen = (Get-Item $setupExe).Length
+          if ($setupLen -lt 1048576) { throw "Installer size too small ($setupLen bytes) at $setupExe" }
+          $fs = [System.IO.File]::OpenRead($setupExe)
+          try {
+            $hdr = New-Object byte[] 2
+            [void]$fs.Read($hdr, 0, 2)
+            if ($hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) {
+              throw "Installer $setupExe is missing valid MZ executable header"
+            }
+          } finally {
+            $fs.Dispose()
+          }
+          Write-Host "Validated installer: $setupExe ($setupLen bytes)"
+
+      - name: Generate SHA-256 checksums, release notes, and update metadata
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.version.outputs.app_version }}"
+          $tag = "${{ steps.version.outputs.tag_name }}"
+          $channel = "${{ steps.version.outputs.channel }}"
+          $pubAt = "${{ steps.version.outputs.published_at }}"
+          $repo = "${{ github.repository }}"
+          $setupName = "AQIRO-Setup-$ver-x64.exe"
+          $zipName = "AQIRO-Portable-$ver-x64.zip"
+
+          Push-Location dist
+          $setupItem = Get-Item $setupName
+          $zipItem = Get-Item $zipName
+          $setupHash = (Get-FileHash -Algorithm SHA256 $setupName).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -Algorithm SHA256 $zipName).Hash.ToLowerInvariant()
+
+          $sumLines = @(
+            "$setupHash  $setupName",
+            "$zipHash  $zipName"
+          )
+          $sumLines | Set-Content -Encoding ascii "SHA256SUMS.windows.txt"
+          $sumLines | Set-Content -Encoding ascii "SHA256SUMS"
+
+          $notes = @(
+            "## AQIRO $ver (Windows x64 Release)",
+            "",
+            "- **Windows Installer**: ``$setupName`` (installs to ``Program Files\AQIRO``, preserves ``%LOCALAPPDATA%\AQIRO\``, standard-user ``asInvoker`` launch)",
+            "- **Windows Portable Archive**: ``$zipName``",
+            "- **Integrity Checksums**: ``SHA256SUMS.windows.txt`` / ``SHA256SUMS``",
+            "",
+            "**Signing Status**: Unsigned build. SHA-256 checksums are provided to verify download integrity only; cryptographic Authenticode/GPG signing will be introduced in a future phase."
+          )
+          $notes | Set-Content -Encoding utf8 "release_notes.md"
+
+          $manifest = [ordered]@{
+            schema_version = 1
+            version = $ver
+            channel = $channel
+            published_at = $pubAt
+            release_notes_url = "https://github.com/$repo/releases/tag/$tag"
+            signed = $false
+            artifacts = @(
+              [ordered]@{
+                name = $setupName
+                platform = "windows"
+                arch = "x86_64"
+                kind = "installer"
+                size_bytes = [int64]$setupItem.Length
+                sha256 = $setupHash
+                url = "https://github.com/$repo/releases/download/$tag/$setupName"
+              },
+              [ordered]@{
+                name = $zipName
+                platform = "windows"
+                arch = "x86_64"
+                kind = "portable"
+                size_bytes = [int64]$zipItem.Length
+                sha256 = $zipHash
+                url = "https://github.com/$repo/releases/download/$tag/$zipName"
+              }
+            )
+          } | ConvertTo-Json -Depth 6
+          $manifest | Set-Content -Encoding utf8 "update-manifest.json"
+          Pop-Location
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: aqiro-windows-${{ steps.version.outputs.app_version }}-x64
+          path: |
+            dist/AQIRO-Setup-${{ steps.version.outputs.app_version }}-x64.exe
+            dist/AQIRO-Portable-${{ steps.version.outputs.app_version }}-x64.zip
+            dist/SHA256SUMS.windows.txt
+            dist/SHA256SUMS
+            dist/release_notes.md
+            dist/update-manifest.json
+
+      - name: Publish Windows release assets (preserving existing Linux assets)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag_name }}
+          name: AQIRO ${{ steps.version.outputs.tag_name }}
+          prerelease: ${{ steps.version.outputs.is_prerelease == 'true' }}
+          body_path: dist/release_notes.md
+          fail_on_unmatched_files: true
+          files: |
+            dist/AQIRO-Setup-${{ steps.version.outputs.app_version }}-x64.exe
+            dist/AQIRO-Portable-${{ steps.version.outputs.app_version }}-x64.zip
+            dist/SHA256SUMS.windows.txt
+            dist/SHA256SUMS
+            dist/release_notes.md
+            dist/update-manifest.json

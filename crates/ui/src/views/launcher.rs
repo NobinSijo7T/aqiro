@@ -11,6 +11,7 @@ use crate::views::clipboard::{
     render_clipboard_mode_body,
 };
 use crate::views::settings::SettingsTab;
+use crate::views::updates::{UpdateUiAction, UpdateUiState, render_update_notification_banner};
 use aqiro_core::{
     AiProviderKind, CategoryFilter, IconHint, IntelliStatsSnapshot, LayoutDensity, PatternConfig,
     PatternStyle, ResultAction, ResultCategory, SearchMode, SearchResult, WebSearchEngine,
@@ -67,6 +68,7 @@ pub enum LauncherUiCommand {
     RebuildIndex,
     ClearQuery,
     CloseRequested,
+    UpdateAction(UpdateUiAction),
 }
 
 pub struct LauncherViewState<'a> {
@@ -112,6 +114,7 @@ pub struct LauncherViewState<'a> {
     pub app_icons: &'a HashMap<String, TextureHandle>,
     pub brand_assets: &'a mut BrandAssets,
     pub clipboard: ClipboardUiState<'a>,
+    pub update_state: &'a UpdateUiState,
 }
 
 const TABS: &[(CategoryFilter, &str)] = &[
@@ -308,6 +311,13 @@ pub fn render_launcher_view(
     });
     ui.add_space(10.0);
     draw_hairline(ui, palette.rule);
+
+    if state.update_state.active_notification.is_some() {
+        for act in render_update_notification_banner(ui, palette, state.update_state, cfg!(windows))
+        {
+            cmds.push(LauncherUiCommand::UpdateAction(act));
+        }
+    }
 
     // Body Content Area (mode-dependent)
     let footer_h = 44.0;

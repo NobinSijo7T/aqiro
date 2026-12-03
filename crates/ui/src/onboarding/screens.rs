@@ -25,7 +25,8 @@ pub enum OnboardingStep {
     WebGrounding = 5,
     SearchModes = 6,
     Personalize = 7,
-    Ready = 8,
+    Updates = 8,
+    Ready = 9,
 }
 
 impl OnboardingStep {
@@ -39,6 +40,7 @@ impl OnboardingStep {
             5 => Self::WebGrounding,
             6 => Self::SearchModes,
             7 => Self::Personalize,
+            8 => Self::Updates,
             _ => Self::Ready,
         }
     }
@@ -49,15 +51,16 @@ impl OnboardingStep {
 
     pub fn number_label(self) -> &'static str {
         match self {
-            Self::Welcome => "01 / 09",
-            Self::Startup => "02 / 09",
-            Self::SearchScope => "03 / 09",
-            Self::SearchEngine => "04 / 09",
-            Self::AiSetup => "05 / 09",
-            Self::WebGrounding => "06 / 09",
-            Self::SearchModes => "07 / 09",
-            Self::Personalize => "08 / 09",
-            Self::Ready => "09 / 09",
+            Self::Welcome => "01 / 10",
+            Self::Startup => "02 / 10",
+            Self::SearchScope => "03 / 10",
+            Self::SearchEngine => "04 / 10",
+            Self::AiSetup => "05 / 10",
+            Self::WebGrounding => "06 / 10",
+            Self::SearchModes => "07 / 10",
+            Self::Personalize => "08 / 10",
+            Self::Updates => "09 / 10",
+            Self::Ready => "10 / 10",
         }
     }
 
@@ -70,7 +73,8 @@ impl OnboardingStep {
             Self::AiSetup => Some(Self::WebGrounding),
             Self::WebGrounding => Some(Self::SearchModes),
             Self::SearchModes => Some(Self::Personalize),
-            Self::Personalize => Some(Self::Ready),
+            Self::Personalize => Some(Self::Updates),
+            Self::Updates => Some(Self::Ready),
             Self::Ready => None,
         }
     }
@@ -85,7 +89,8 @@ impl OnboardingStep {
             Self::WebGrounding => Some(Self::AiSetup),
             Self::SearchModes => Some(Self::WebGrounding),
             Self::Personalize => Some(Self::SearchModes),
-            Self::Ready => Some(Self::Personalize),
+            Self::Updates => Some(Self::Personalize),
+            Self::Ready => Some(Self::Updates),
         }
     }
 }
@@ -314,7 +319,7 @@ pub fn render_onboarding_view(
         CornerRadius::ZERO,
         palette.rule,
     );
-    let frac = f32::from(state.step.index() + 1) / 9.0;
+    let frac = f32::from(state.step.index() + 1) / 10.0;
     ui.painter().rect_filled(
         Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width() * frac, 2.0)),
         CornerRadius::ZERO,
@@ -367,6 +372,9 @@ pub fn render_onboarding_view(
                         &mut cmds,
                     );
                 }
+                OnboardingStep::Updates => {
+                    render_updates_screen(ui, palette, config, &mut cmds);
+                }
                 OnboardingStep::Ready => {
                     render_ready_screen(
                         ui,
@@ -412,7 +420,8 @@ pub fn render_onboarding_view(
                         | OnboardingStep::AiSetup
                         | OnboardingStep::WebGrounding
                         | OnboardingStep::SearchModes
-                        | OnboardingStep::Personalize => {
+                        | OnboardingStep::Personalize
+                        | OnboardingStep::Updates => {
                             if let Some(next) = state.step.next() {
                                 if render_closing_capsule(ui, palette, "CONTINUE", true).clicked() {
                                     state.go_to(next);
@@ -422,6 +431,10 @@ pub fn render_onboarding_view(
                                 if render_closing_capsule(ui, palette, "SKIP FOR NOW", false)
                                     .clicked()
                                 {
+                                    if state.step == OnboardingStep::Updates {
+                                        config.updates.automatic_downloads = false;
+                                        cmds.push(OnboardingCommand::SaveProgress);
+                                    }
                                     state.go_to(next);
                                     cmds.push(OnboardingCommand::StepChanged(next));
                                 }
@@ -2211,6 +2224,13 @@ fn render_ready_screen(
                 } else {
                     "Off (manual theme palette)"
                 };
+                let updates_str = if !config.updates.automatic_update_checks {
+                    "Manual checks only"
+                } else if config.updates.effective_automatic_downloads() {
+                    "Daily checks + Windows auto-download"
+                } else {
+                    "Daily notifications"
+                };
 
                 for (k, v) in [
                     ("THEME", theme_name),
@@ -2224,6 +2244,7 @@ fn render_ready_screen(
                     ("AI ASSISTANT", ai_summary),
                     ("WEB GROUNDING", grounding_summary),
                     ("STARTUP", startup_val),
+                    ("UPDATES", updates_str),
                     ("PROVIDERS", prov_summary.as_str()),
                     (
                         "INDEXED FOLDERS",
@@ -2315,14 +2336,22 @@ fn render_ready_screen(
                             }
                             ui.vertical(|ui| {
                                 ui.label(
-                                    RichText::new("AQIRO.exe")
-                                        .font(FontId::new(18.0, mono_medium_family()))
-                                        .color(palette.ink),
+                                    RichText::new(if cfg!(windows) {
+                                        "AQIRO.exe"
+                                    } else {
+                                        "aqiro"
+                                    })
+                                    .font(FontId::new(18.0, mono_medium_family()))
+                                    .color(palette.ink),
                                 );
                                 ui.label(
-                                    RichText::new("Windows application")
-                                        .font(FontId::new(12.0, mono_family()))
-                                        .color(palette.ink_muted),
+                                    RichText::new(if cfg!(windows) {
+                                        "Windows application"
+                                    } else {
+                                        "Linux desktop launcher"
+                                    })
+                                    .font(FontId::new(12.0, mono_family()))
+                                    .color(palette.ink_muted),
                                 );
                                 ui.label(
                                     RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
@@ -2334,6 +2363,135 @@ fn render_ready_screen(
                     });
             },
         );
+    });
+}
+
+fn render_updates_screen(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    config: &mut AppConfig,
+    cmds: &mut Vec<OnboardingCommand>,
+) {
+    ui.horizontal(|ui| {
+        ui.add_space(28.0);
+        ui.vertical(|ui| {
+            let content_w = (ui.available_width() - 28.0).clamp(320.0, 760.0);
+            ui.set_max_width(content_w);
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Stay up to date.")
+                    .font(FontId::new(34.0, serif_family()))
+                    .color(palette.ink),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Get the latest AQIRO features, improvements and fixes.")
+                    .font(FontId::new(12.5, mono_family()))
+                    .color(palette.ink_muted),
+            );
+            ui.add_space(14.0);
+            draw_hairline(ui, palette.rule);
+            ui.add_space(14.0);
+
+            egui::Frame::new()
+                .fill(palette.parchment)
+                .stroke(palette.hairline_stroke())
+                .corner_radius(CornerRadius::ZERO)
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_width((content_w - 32.0).max(260.0));
+                    ui.label(
+                        RichText::new("AUTOMATICALLY CHECK FOR UPDATES")
+                            .font(FontId::new(10.5, broad_sans_family()))
+                            .color(palette.ink_muted),
+                    );
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "AQIRO will periodically check whether a newer version is available.",
+                            )
+                            .font(FontId::new(12.0, mono_family()))
+                            .color(palette.ink_muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    if ui
+                        .checkbox(
+                            &mut config.updates.automatic_update_checks,
+                            "Enabled (recommended — checks once per day in the background)",
+                        )
+                        .changed()
+                    {
+                        cmds.push(OnboardingCommand::SaveProgress);
+                    }
+                });
+
+            ui.add_space(12.0);
+
+            egui::Frame::new()
+                .fill(palette.parchment)
+                .stroke(palette.hairline_stroke())
+                .corner_radius(CornerRadius::ZERO)
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_width((content_w - 32.0).max(260.0));
+                    if cfg!(windows) {
+                        ui.label(
+                            RichText::new("AUTOMATICALLY DOWNLOAD WINDOWS UPDATES")
+                                .font(FontId::new(10.5, broad_sans_family()))
+                                .color(palette.ink_muted),
+                        );
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Download new AQIRO installers in the background when updates are available.",
+                                )
+                                .font(FontId::new(12.0, mono_family()))
+                                .color(palette.ink_muted),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(8.0);
+                        if ui
+                            .checkbox(
+                                &mut config.updates.automatic_downloads,
+                                "Enabled (downloads and verifies checksum before prompting to install)",
+                            )
+                            .changed()
+                        {
+                            cmds.push(OnboardingCommand::SaveProgress);
+                        }
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Optional — AQIRO never silently closes or installs without asking first.",
+                            )
+                            .font(FontId::new(11.0, mono_family()))
+                            .color(palette.ink_muted),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("LINUX UPDATE NOTIFICATIONS")
+                                .font(FontId::new(10.5, broad_sans_family()))
+                                .color(palette.ink_muted),
+                        );
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "On Linux, AQIRO notifies you when a newer version is published and directs you to the official GitHub Releases page so you can download and install the matching .rpm, .deb, or AppImage package manually.",
+                                )
+                                .font(FontId::new(12.0, mono_family()))
+                                .color(palette.ink_muted),
+                            )
+                            .wrap(),
+                        );
+                    }
+                });
+        });
     });
 }
 
