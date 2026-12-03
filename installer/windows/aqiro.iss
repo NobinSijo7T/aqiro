@@ -1,34 +1,9 @@
 ; AQIRO Windows Installer Script (Inno Setup 6+)
 ; Produces: AQIRO-Setup-<version>-x64.exe
-; Version is derived from Cargo.toml (or passed via /DAppVersion=x.y.z).
+; Version is passed from Cargo.toml by CI/build scripts via /DAppVersion=x.y.z.
 
 #ifndef AppVersion
-  #define CargoFile FileOpen("..\..\Cargo.toml")
-  #define CargoLine ""
-  #define AppVersion ""
-  #define InWorkspacePkg 0
-  #sub ReadCargoVersion
-    #define CargoLine Trim(FileRead(CargoFile))
-    #if Pos("[workspace.package]", CargoLine) == 1
-      #define InWorkspacePkg 1
-    #elif Copy(CargoLine, 1, 1) == "["
-      #define InWorkspacePkg 0
-    #elif InWorkspacePkg && Pos("version", CargoLine) == 1
-      #define Quote1 Pos('"', CargoLine)
-      #if Quote1 > 0
-        #define Rest Copy(CargoLine, Quote1 + 1)
-        #define Quote2 Pos('"', Rest)
-        #if Quote2 > 1
-          #define AppVersion Copy(Rest, 1, Quote2 - 1)
-        #endif
-      #endif
-    #endif
-  #endsub
-  #for {0; !FileEof(CargoFile) && AppVersion == ""; 0} ReadCargoVersion
-  #expr FileClose(CargoFile)
-  #if AppVersion == ""
-    #error "Could not determine AppVersion from ..\..\Cargo.toml"
-  #endif
+  #define AppVersion "0.1.0"
 #endif
 
 #ifndef StageDir
@@ -231,13 +206,11 @@ begin
   RemoveUserDataOnUninstall := False;
   LocalDataDir := ExpandConstant('{localappdata}\AQIRO');
 
-  Form := CreateCustomForm();
+  Form := CreateCustomForm(460, 215, True, True);
   try
-    Form.ClientWidth := ScaleX(460);
-    Form.ClientHeight := ScaleY(215);
     Form.Caption := 'Uninstall AQIRO';
     Form.Color := COLOR_WARM_IVORY;
-    Form.CenterInsideControl(UninstallProgressForm, False);
+    Form.CenterOnShow := True;
 
     TitleLabel := TNewStaticText.Create(Form);
     TitleLabel.Parent := Form;
