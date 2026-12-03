@@ -34,6 +34,7 @@ cat > "$RPM_TOP/SOURCES/aqiro.desktop" <<'EOF'
 Name=AQIRO
 Comment=Everything, one search away.
 Exec=/usr/bin/aqiro
+Icon=aqiro
 Terminal=false
 Type=Application
 Categories=Utility;
@@ -41,6 +42,7 @@ StartupNotify=true
 EOF
 
 cp "$OUT_BIN" "$RPM_TOP/SOURCES/aqiro"
+cp "$ROOT_DIR/assets/logo/logo.png" "$RPM_TOP/SOURCES/aqiro.png"
 cp "$ROOT_DIR/README.md" "$RPM_TOP/SOURCES/README.md"
 
 cat > "$RPM_TOP/SPECS/aqiro.spec" <<EOF
@@ -49,8 +51,9 @@ Version:        ${VERSION}
 Release:        ${RELEASE}
 Summary:        AQIRO - Everything, one search away.
 License:        MIT OR Apache-2.0
-URL:            https://github.com/aqiro/aqiro
+URL:            https://github.com/NobinSijo7T/aqiro
 
+%global debug_package %{nil}
 %define _build_id_links none
 
 %description
@@ -60,14 +63,17 @@ with Tantivy indexing, fuzzy matching, and live filesystem monitoring.
 %install
 mkdir -p %{buildroot}/usr/bin
 mkdir -p %{buildroot}/usr/share/applications
+mkdir -p %{buildroot}/usr/share/pixmaps
 mkdir -p %{buildroot}/usr/share/doc/aqiro
 install -m 0755 %{_sourcedir}/aqiro %{buildroot}/usr/bin/aqiro
 install -m 0644 %{_sourcedir}/aqiro.desktop %{buildroot}/usr/share/applications/aqiro.desktop
+install -m 0644 %{_sourcedir}/aqiro.png %{buildroot}/usr/share/pixmaps/aqiro.png
 install -m 0644 %{_sourcedir}/README.md %{buildroot}/usr/share/doc/aqiro/README.md
 
 %files
 /usr/bin/aqiro
 /usr/share/applications/aqiro.desktop
+/usr/share/pixmaps/aqiro.png
 /usr/share/doc/aqiro/README.md
 
 %changelog
