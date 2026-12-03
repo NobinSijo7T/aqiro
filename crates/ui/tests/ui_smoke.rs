@@ -271,6 +271,7 @@ fn renders_launcher_modes_and_settings_frames_cleanly() {
     };
     let mut new_dir = String::new();
     let mut new_excl = String::new();
+    let mut new_intelli_dir = String::new();
     let mut new_intelli_ext = String::new();
     let mut confirm_rebuild_intelli = false;
     let mut capturing_shortcut = None;
@@ -297,6 +298,7 @@ fn renders_launcher_modes_and_settings_frames_cleanly() {
                 tab: &mut tab,
                 new_dir_input: &mut new_dir,
                 new_excl_input: &mut new_excl,
+                new_intelli_dir_input: &mut new_intelli_dir,
                 new_intelli_ext_input: &mut new_intelli_ext,
                 confirm_rebuild_intelli: &mut confirm_rebuild_intelli,
                 index_stats: &stats,
@@ -1099,4 +1101,11 @@ fn renders_intelli_search_badges_snippets_and_performance_settings() {
     });
     assert!(!out.shapes.is_empty());
     out.textures_delta.clear();
+
+    assert!(
+        aqiro_core::IntelliSearchConfig::default()
+            .indexed_directories
+            .is_empty(),
+        "IntelliSearchConfig must default to empty opt-in folder list for minimal idle RAM"
+    );
 }

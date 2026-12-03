@@ -200,6 +200,7 @@ mod tests {
 
         let mut cfg = AppConfig::default();
         cfg.search.indexed_directories = vec![base.clone()];
+        cfg.intelli.indexed_directories = vec![base.clone()];
         cfg.search.enable_app_provider = false;
         cfg.search.enable_file_provider = true;
 
@@ -234,6 +235,7 @@ mod tests {
 
         let mut cfg = AppConfig::default();
         cfg.search.indexed_directories = vec![base.clone()];
+        cfg.intelli.indexed_directories = vec![base.clone()];
         cfg.search.excluded_directories = vec!["skip_me".to_string()];
         cfg.search.enable_app_provider = false;
         cfg.search.enable_file_provider = true;
@@ -298,6 +300,7 @@ mod tests {
 
         let mut cfg = AppConfig::default();
         cfg.search.indexed_directories = vec![base.clone()];
+        cfg.intelli.indexed_directories = vec![base.clone()];
         cfg.search.enable_app_provider = false;
         cfg.search.enable_file_provider = true;
 

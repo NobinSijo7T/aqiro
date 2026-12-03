@@ -1,0 +1,91 @@
+name: Bug Report
+description: Report a bug, crash, shortcut issue, RAM/CPU spike, or UI defect in AQIRO
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue with **AQIRO**!
+        - **Security issues?** Do **not** post secrets, API keys, clipboard contents, or exploit details here—use the [Security Report template](https://github.com/NobinSijo7T/aqiro/issues/new?template=security_report.md).
+        - Make sure you're testing the latest release or `test` branch.
+
+  - type: input
+    id: version
+    attributes:
+      label: AQIRO Version / Commit
+      description: Output of installed release version or `git rev-parse --short HEAD`
+      placeholder: "e.g. 0.1.0 (Setup / Portable / RPM / DEB)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform & Environment
+      options:
+        - Windows 11 (x64 Installer)
+        - Windows 11 (x64 Portable ZIP)
+        - Windows 10 (x64 Installer)
+        - Windows 10 (x64 Portable ZIP)
+        - Linux Fedora (RPM / Wayland)
+        - Linux Fedora (RPM / X11)
+        - Linux Debian / Ubuntu (DEB / Wayland)
+        - Linux Debian / Ubuntu (DEB / X11)
+        - Built from source
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - Normal Search (Apps / Files / Tantivy)
+        - Intelli Search (OCR / Semantic / Folder Scoping)
+        - Clipboard History & Text Extraction
+        - AI Assistant (Groq / Ollama / SerpAPI)
+        - Web Search Mode
+        - Themes / Onboarding / Settings UI
+        - Global Hotkey / Window Focus / Folder Picker
+        - Memory (RAM) / CPU / Background Processes
+        - Installer / Packaging (.exe / .rpm / .deb)
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug. Include observed RAM/CPU numbers if reporting a resource issue.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Minimal numbered steps to reproduce the issue.
+      placeholder: |
+        1. Open AQIRO with Alt+Space
+        2. Go to Settings -> Search
+        3. Click ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs or Screenshots (Sanitized)
+      description: Remove any API keys, private clipboard entries, or personal filenames/paths before pasting.
+      render: text
+    validations:
+      required: false

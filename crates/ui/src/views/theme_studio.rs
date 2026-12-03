@@ -122,7 +122,7 @@ pub fn render_appearance_studio(
         palette,
         "Base Font Size",
         &mut ctx.config.appearance.font_size,
-        12.0..=18.0,
+        14.0..=18.0,
         "px",
     ) {
         cmds.push(ThemeStudioCommand::PatternChanged);
@@ -512,7 +512,7 @@ pub fn render_appearance_studio(
                 ui.label(
                     RichText::new("ADAPTIVE PALETTE PREVIEW")
                         .font(FontId::new(10.0, broad_sans_family()))
-                        .color(palette.terracotta),
+                        .color(palette.accent_ink),
                 );
                 if !ctx.studio.adaptive_status.is_empty() {
                     ui.add_space(8.0);
@@ -547,7 +547,7 @@ pub fn render_appearance_studio(
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new("BASE THEME")
-                            .font(FontId::new(9.5, broad_sans_family()))
+                            .font(FontId::new(10.5, broad_sans_family()))
                             .color(palette.ink_muted),
                     );
                     ui.add_space(4.0);
@@ -560,7 +560,7 @@ pub fn render_appearance_studio(
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new("WALLPAPER")
-                            .font(FontId::new(9.5, broad_sans_family()))
+                            .font(FontId::new(10.5, broad_sans_family()))
                             .color(palette.ink_muted),
                     );
                     ui.add_space(4.0);
@@ -587,7 +587,7 @@ pub fn render_appearance_studio(
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new("FINAL PALETTE")
-                            .font(FontId::new(9.5, broad_sans_family()))
+                            .font(FontId::new(10.5, broad_sans_family()))
                             .color(palette.ink_muted),
                     );
                     ui.add_space(4.0);
@@ -611,7 +611,7 @@ pub fn render_appearance_studio(
                 ui.label(
                     RichText::new("WCAG Contrast adjustment applied automatically to preserve readability.")
                         .font(FontId::new(10.5, mono_medium_family()))
-                        .color(palette.terracotta),
+                        .color(palette.accent_ink),
                 );
             }
 
@@ -785,7 +785,7 @@ pub fn render_theme_card_preview(
                     Pos2::new(sb_rect.left() + 20.0, sb_rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     "Search apps, files...",
-                    FontId::new(9.5, mono_family()),
+                    FontId::new(10.5, mono_family()),
                     to_color32_opaque(tokens.search.placeholder),
                 );
 
@@ -808,7 +808,7 @@ pub fn render_theme_card_preview(
                     Pos2::new(r1_rect.left() + 10.0, r1_rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     "Active Result Item",
-                    FontId::new(9.5, mono_bold_family()),
+                    FontId::new(10.5, mono_bold_family()),
                     to_color32_opaque(tokens.result.title),
                 );
 
@@ -825,7 +825,7 @@ pub fn render_theme_card_preview(
                     Pos2::new(r2_rect.left() + 10.0, r2_rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     "Secondary Document",
-                    FontId::new(9.5, mono_family()),
+                    FontId::new(10.5, mono_family()),
                     to_color32_opaque(tokens.result.description),
                 );
 
@@ -853,8 +853,8 @@ pub fn render_theme_card_preview(
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(def.subtitle.to_ascii_uppercase())
-                                            .font(FontId::new(8.5, broad_sans_family()))
-                                            .color(to_color32_opaque(tokens.accent.primary)),
+                                            .font(FontId::new(10.5, broad_sans_family()))
+                                            .color(to_color32_opaque(tokens.text.accent)),
                                     )
                                     .truncate(),
                                 );
@@ -873,7 +873,7 @@ pub fn render_theme_card_preview(
                             let (badge_bg, badge_fg) = if is_active || is_previewing {
                                 (
                                     to_color32_opaque(tokens.accent.primary),
-                                    to_color32_opaque(tokens.text.inverse),
+                                    ThemePalette::best_contrast_ink(tokens, tokens.accent.primary),
                                 )
                             } else {
                                 (
@@ -889,7 +889,7 @@ pub fn render_theme_card_preview(
                                 .show(ui, |ui| {
                                     ui.label(
                                         RichText::new(badge)
-                                            .font(FontId::new(8.5, mono_bold_family()))
+                                            .font(FontId::new(10.5, mono_bold_family()))
                                             .color(badge_fg),
                                     );
                                 });
@@ -925,8 +925,11 @@ pub fn render_theme_card_preview(
                             if !is_active {
                                 let apply_btn = egui::Button::new(
                                     RichText::new("APPLY")
-                                        .font(FontId::new(9.5, mono_bold_family()))
-                                        .color(to_color32_opaque(tokens.text.inverse)),
+                                        .font(FontId::new(10.5, mono_bold_family()))
+                                        .color(ThemePalette::best_contrast_ink(
+                                            tokens,
+                                            tokens.accent.primary,
+                                        )),
                                 )
                                 .fill(to_color32_opaque(tokens.accent.primary))
                                 .corner_radius(CornerRadius::same(14))
@@ -936,7 +939,7 @@ pub fn render_theme_card_preview(
                                 }
                                 let prev_btn = egui::Button::new(
                                     RichText::new(if is_previewing { "LIVE" } else { "PREVIEW" })
-                                        .font(FontId::new(9.5, mono_medium_family()))
+                                        .font(FontId::new(10.5, mono_medium_family()))
                                         .color(to_color32_opaque(tokens.text.primary)),
                                 )
                                 .fill(to_color32_opaque(tokens.surface.elevated))

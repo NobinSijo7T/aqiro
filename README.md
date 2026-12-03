@@ -1,6 +1,15 @@
+<p align="center">
+  <img src="assets/banner.png" alt="AQIRO banner" width="100%">
+</p>
+
 # AQIRO
 
 > *"Everything, one search away."*
+
+<p align="center">
+  <a href="https://buymeacoffee.com/nobinsijo3m"><img src="https://img.shields.io/badge/Buy%20me%20a%20coffee-Support%20AQIRO-FF5F5F?logo=buymeacoffee&logoColor=white" alt="Buy me a coffee"></a>
+  <a href="https://github.com/NobinSijo7T/aqiro/releases"><img src="https://img.shields.io/badge/Download-GitHub%20Releases-2ea44f?logo=github&logoColor=white" alt="Download AQIRO from GitHub Releases"></a>
+</p>
 
 A lightweight, customizable Windows 10/11 and Linux productivity search launcher written in Rust (`eframe`/`egui` + `tantivy` + `nucleo-matcher` + `notify` + `SQLite` + native Windows APIs), developed on Fedora Linux.
 

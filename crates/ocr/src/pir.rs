@@ -256,10 +256,62 @@ enum CompiledOp {
     },
 }
 
+impl CompiledOp {
+    fn input_slots(&self) -> Vec<usize> {
+        match self {
+            Self::Combine { inputs, .. } => inputs.clone(),
+            Self::Data { .. } | Self::Full { .. } | Self::FullIntArray { .. } => Vec::new(),
+            Self::Assign { x, .. }
+            | Self::Dropout { x, .. }
+            | Self::Relu { x, .. }
+            | Self::Sigmoid { x, .. }
+            | Self::Hardsigmoid { x, .. }
+            | Self::Hardswish { x, .. }
+            | Self::Swish { x, .. }
+            | Self::NearestInterp { x, .. }
+            | Self::Transpose { x, .. }
+            | Self::Flatten { x, .. }
+            | Self::Shape64 { x, .. }
+            | Self::Softmax { x, .. }
+            | Self::Fetch { x, .. } => vec![*x],
+            Self::Scale { x, scale, .. } => vec![*x, *scale],
+            Self::Add { a, b, .. } | Self::Multiply { a, b, .. } | Self::Matmul { a, b, .. } => {
+                vec![*a, *b]
+            }
+            Self::Conv2d { x, w, .. } | Self::Conv2dTranspose { x, w, .. } => vec![*x, *w],
+            Self::BatchNorm {
+                x,
+                mean,
+                var,
+                scale,
+                bias,
+                ..
+            } => vec![*x, *mean, *var, *scale, *bias],
+            Self::LayerNorm { x, scale, bias, .. } => vec![*x, *scale, *bias],
+            Self::Pool2d { x, ksize_slot, .. } => vec![*x, *ksize_slot],
+            Self::Reshape { x, shape_slot, .. } => vec![*x, *shape_slot],
+            Self::Squeeze { x, axes_slot, .. } => vec![*x, *axes_slot],
+            Self::Slice {
+                x,
+                starts_slot,
+                ends_slot,
+                ..
+            } => vec![*x, *starts_slot, *ends_slot],
+            Self::Concat {
+                bundle_slot,
+                axis_slot,
+                ..
+            } => vec![*bundle_slot, *axis_slot],
+            Self::Stack { bundle_slot, .. } => vec![*bundle_slot],
+        }
+    }
+}
+
 pub struct PirModel {
     slot_count: usize,
-    params: HashMap<usize, Tensor>,
+    params: Vec<Option<Tensor>>,
     ops: Vec<CompiledOp>,
+    slot_last_use: Vec<usize>,
     fetch_slot: usize,
 }
 
@@ -599,7 +651,7 @@ impl PirModel {
             )));
         }
 
-        let mut params = HashMap::with_capacity(p_entries.len());
+        let mut params = vec![None; max_slot + 1];
         for ((name, slot, expected_dims), blob) in p_entries.into_iter().zip(blobs) {
             if !expected_dims.is_empty() && expected_dims != blob.dims {
                 return Err(PirError::Params(format!(
@@ -607,13 +659,23 @@ impl PirModel {
                     blob.dims
                 )));
             }
-            params.insert(slot, Tensor::from_f32(blob.dims, blob.data));
+            params[slot] = Some(Tensor::from_f32(blob.dims, blob.data));
+        }
+
+        let mut slot_last_use = vec![usize::MAX; max_slot + 1];
+        for (op_idx, op) in compiled.iter().enumerate() {
+            for id in op.input_slots() {
+                if id < slot_last_use.len() {
+                    slot_last_use[id] = op_idx;
+                }
+            }
         }
 
         Ok(Self {
             slot_count: max_slot + 1,
             params,
             ops: compiled,
+            slot_last_use,
             fetch_slot: fetch_slot.ok_or_else(|| PirError::Json("missing 1.fetch op".into()))?,
         })
     }
@@ -628,16 +690,14 @@ impl PirModel {
 
     fn forward_with_mt(&self, input: Tensor, allow_mt: bool) -> Result<Tensor, PirError> {
         let mut slots: Vec<Option<Tensor>> = vec![None; self.slot_count];
-        for (&slot, tensor) in &self.params {
-            slots[slot] = Some(tensor.clone());
-        }
+        let mut data_opt = Some(input);
 
-        for op in &self.ops {
+        for (op_idx, op) in self.ops.iter().enumerate() {
             match op {
                 CompiledOp::Combine { inputs, out } => {
                     let mut list = Vec::with_capacity(inputs.len());
                     for &id in inputs {
-                        list.push(get_slot(&slots, id)?.clone());
+                        list.push(get_slot(&slots, &self.params, id)?.clone());
                     }
                     slots[*out] = Some(Tensor {
                         dims: vec![list.len()],
@@ -645,7 +705,7 @@ impl PirModel {
                     });
                 }
                 CompiledOp::Data { out } => {
-                    slots[*out] = Some(input.clone());
+                    slots[*out] = data_opt.take();
                 }
                 CompiledOp::Full {
                     dims,
@@ -664,16 +724,16 @@ impl PirModel {
                     slots[*out] = Some(Tensor::from_i64(vec![vals.len()], vals.clone()));
                 }
                 CompiledOp::Assign { x, out } | CompiledOp::Dropout { x, out } => {
-                    slots[*out] = Some(get_slot(&slots, *x)?.clone());
+                    slots[*out] = Some(get_slot(&slots, &self.params, *x)?.clone());
                 }
                 CompiledOp::Relu { x, out } => {
-                    let t = get_slot(&slots, *x)?;
+                    let t = get_slot(&slots, &self.params, *x)?;
                     let src = t.as_f32()?;
                     let data = src.iter().map(|&v| v.max(0.0)).collect();
                     slots[*out] = Some(Tensor::from_f32(t.dims.clone(), data));
                 }
                 CompiledOp::Sigmoid { x, out } => {
-                    let t = get_slot(&slots, *x)?;
+                    let t = get_slot(&slots, &self.params, *x)?;
                     let src = t.as_f32()?;
                     let data = src.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
                     slots[*out] = Some(Tensor::from_f32(t.dims.clone(), data));
@@ -684,7 +744,7 @@ impl PirModel {
                     offset,
                     out,
                 } => {
-                    let t = get_slot(&slots, *x)?;
+                    let t = get_slot(&slots, &self.params, *x)?;
                     let src = t.as_f32()?;
                     let s = *slope;
                     let off = *offset;
@@ -692,7 +752,7 @@ impl PirModel {
                     slots[*out] = Some(Tensor::from_f32(t.dims.clone(), data));
                 }
                 CompiledOp::Hardswish { x, out } => {
-                    let t = get_slot(&slots, *x)?;
+                    let t = get_slot(&slots, &self.params, *x)?;
                     let src = t.as_f32()?;
                     let data = src
                         .iter()
@@ -701,7 +761,7 @@ impl PirModel {
                     slots[*out] = Some(Tensor::from_f32(t.dims.clone(), data));
                 }
                 CompiledOp::Swish { x, out } => {
-                    let t = get_slot(&slots, *x)?;
+                    let t = get_slot(&slots, &self.params, *x)?;
                     let src = t.as_f32()?;
                     let data = src.iter().map(|&v| v / (1.0 + (-v).exp())).collect();
                     slots[*out] = Some(Tensor::from_f32(t.dims.clone(), data));
@@ -713,8 +773,8 @@ impl PirModel {
                     bias_after_scale,
                     out,
                 } => {
-                    let t = get_slot(&slots, *x)?;
-                    let s = *get_slot(&slots, *scale)?
+                    let t = get_slot(&slots, &self.params, *x)?;
+                    let s = *get_slot(&slots, &self.params, *scale)?
                         .as_f32()?
                         .first()
                         .ok_or_else(|| PirError::Runtime("empty scale tensor".into()))?;
@@ -734,15 +794,15 @@ impl PirModel {
                 }
                 CompiledOp::Add { a, b, out } => {
                     slots[*out] = Some(broadcast_binary(
-                        get_slot(&slots, *a)?,
-                        get_slot(&slots, *b)?,
+                        get_slot(&slots, &self.params, *a)?,
+                        get_slot(&slots, &self.params, *b)?,
                         |x, y| x + y,
                     )?);
                 }
                 CompiledOp::Multiply { a, b, out } => {
                     slots[*out] = Some(broadcast_binary(
-                        get_slot(&slots, *a)?,
-                        get_slot(&slots, *b)?,
+                        get_slot(&slots, &self.params, *a)?,
+                        get_slot(&slots, &self.params, *b)?,
                         |x, y| x * y,
                     )?);
                 }
@@ -756,8 +816,8 @@ impl PirModel {
                     out,
                 } => {
                     slots[*out] = Some(op_conv2d(
-                        get_slot(&slots, *x)?,
-                        get_slot(&slots, *w)?,
+                        get_slot(&slots, &self.params, *x)?,
+                        get_slot(&slots, &self.params, *w)?,
                         *strides,
                         *paddings,
                         *dilations,
@@ -774,8 +834,8 @@ impl PirModel {
                     out,
                 } => {
                     slots[*out] = Some(op_conv2d_transpose(
-                        get_slot(&slots, *x)?,
-                        get_slot(&slots, *w)?,
+                        get_slot(&slots, &self.params, *x)?,
+                        get_slot(&slots, &self.params, *w)?,
                         *strides,
                         *paddings,
                         *groups,
@@ -791,11 +851,11 @@ impl PirModel {
                     out,
                 } => {
                     slots[*out] = Some(op_batch_norm(
-                        get_slot(&slots, *x)?,
-                        get_slot(&slots, *mean)?,
-                        get_slot(&slots, *var)?,
-                        get_slot(&slots, *scale)?,
-                        get_slot(&slots, *bias)?,
+                        get_slot(&slots, &self.params, *x)?,
+                        get_slot(&slots, &self.params, *mean)?,
+                        get_slot(&slots, &self.params, *var)?,
+                        get_slot(&slots, &self.params, *scale)?,
+                        get_slot(&slots, &self.params, *bias)?,
                         *eps,
                     )?);
                 }
@@ -808,9 +868,9 @@ impl PirModel {
                     out,
                 } => {
                     slots[*out] = Some(op_layer_norm(
-                        get_slot(&slots, *x)?,
-                        get_slot(&slots, *scale)?,
-                        get_slot(&slots, *bias)?,
+                        get_slot(&slots, &self.params, *x)?,
+                        get_slot(&slots, &self.params, *scale)?,
+                        get_slot(&slots, &self.params, *bias)?,
                         *begin_norm_axis,
                         *eps,
                     )?);
@@ -827,8 +887,8 @@ impl PirModel {
                     out,
                 } => {
                     slots[*out] = Some(op_pool2d(
-                        get_slot(&slots, *x)?,
-                        get_slot(&slots, *ksize_slot)?,
+                        get_slot(&slots, &self.params, *x)?,
+                        get_slot(&slots, &self.params, *ksize_slot)?,
                         *strides,
                         *paddings,
                         *adaptive,
@@ -844,19 +904,19 @@ impl PirModel {
                     out,
                 } => {
                     slots[*out] = Some(op_nearest_interp(
-                        get_slot(&slots, *x)?,
+                        get_slot(&slots, &self.params, *x)?,
                         *scale_h,
                         *scale_w,
                     )?);
                 }
                 CompiledOp::Reshape { x, shape_slot, out } => {
                     slots[*out] = Some(op_reshape(
-                        get_slot(&slots, *x)?,
-                        get_slot(&slots, *shape_slot)?,
+                        get_slot(&slots, &self.params, *x)?,
+                        get_slot(&slots, &self.params, *shape_slot)?,
                     )?);
                 }
                 CompiledOp::Transpose { x, perm, out } => {
-                    slots[*out] = Some(op_transpose(get_slot(&slots, *x)?, perm)?);
+                    slots[*out] = Some(op_transpose(get_slot(&slots, &self.params, *x)?, perm)?);
                 }
                 CompiledOp::Flatten {
                     x,
@@ -864,16 +924,20 @@ impl PirModel {
                     stop_axis,
                     out,
                 } => {
-                    slots[*out] = Some(op_flatten(get_slot(&slots, *x)?, *start_axis, *stop_axis)?);
+                    slots[*out] = Some(op_flatten(
+                        get_slot(&slots, &self.params, *x)?,
+                        *start_axis,
+                        *stop_axis,
+                    )?);
                 }
                 CompiledOp::Squeeze { x, axes_slot, out } => {
                     slots[*out] = Some(op_squeeze(
-                        get_slot(&slots, *x)?,
-                        get_slot(&slots, *axes_slot)?,
+                        get_slot(&slots, &self.params, *x)?,
+                        get_slot(&slots, &self.params, *axes_slot)?,
                     )?);
                 }
                 CompiledOp::Shape64 { x, out } => {
-                    let t = get_slot(&slots, *x)?;
+                    let t = get_slot(&slots, &self.params, *x)?;
                     let dims_i64 = t.dims.iter().map(|&d| d as i64).collect::<Vec<_>>();
                     slots[*out] = Some(Tensor::from_i64(vec![dims_i64.len()], dims_i64));
                 }
@@ -886,9 +950,9 @@ impl PirModel {
                     out,
                 } => {
                     slots[*out] = Some(op_slice(
-                        get_slot(&slots, *x)?,
-                        get_slot(&slots, *starts_slot)?,
-                        get_slot(&slots, *ends_slot)?,
+                        get_slot(&slots, &self.params, *x)?,
+                        get_slot(&slots, &self.params, *starts_slot)?,
+                        get_slot(&slots, &self.params, *ends_slot)?,
                         axes,
                         decrease_axis,
                     )?);
@@ -899,8 +963,8 @@ impl PirModel {
                     out,
                 } => {
                     slots[*out] = Some(op_concat(
-                        get_slot(&slots, *bundle_slot)?,
-                        get_slot(&slots, *axis_slot)?,
+                        get_slot(&slots, &self.params, *bundle_slot)?,
+                        get_slot(&slots, &self.params, *axis_slot)?,
                     )?);
                 }
                 CompiledOp::Stack {
@@ -908,7 +972,10 @@ impl PirModel {
                     axis,
                     out,
                 } => {
-                    slots[*out] = Some(op_stack(get_slot(&slots, *bundle_slot)?, *axis)?);
+                    slots[*out] = Some(op_stack(
+                        get_slot(&slots, &self.params, *bundle_slot)?,
+                        *axis,
+                    )?);
                 }
                 CompiledOp::Matmul {
                     a,
@@ -918,18 +985,25 @@ impl PirModel {
                     out,
                 } => {
                     slots[*out] = Some(op_matmul(
-                        get_slot(&slots, *a)?,
-                        get_slot(&slots, *b)?,
+                        get_slot(&slots, &self.params, *a)?,
+                        get_slot(&slots, &self.params, *b)?,
                         *transpose_x,
                         *transpose_y,
                         allow_mt,
                     )?);
                 }
                 CompiledOp::Softmax { x, axis, out } => {
-                    slots[*out] = Some(op_softmax(get_slot(&slots, *x)?, *axis)?);
+                    slots[*out] = Some(op_softmax(get_slot(&slots, &self.params, *x)?, *axis)?);
                 }
                 CompiledOp::Fetch { x, out } => {
-                    slots[*out] = Some(get_slot(&slots, *x)?.clone());
+                    slots[*out] = Some(get_slot(&slots, &self.params, *x)?.clone());
+                }
+            }
+
+            // Free transient activation buffers immediately after their last consumer.
+            for id in op.input_slots() {
+                if id != self.fetch_slot && self.slot_last_use.get(id).copied() == Some(op_idx) {
+                    slots[id] = None;
                 }
             }
         }
@@ -940,10 +1014,15 @@ impl PirModel {
     }
 }
 
-fn get_slot(slots: &[Option<Tensor>], id: usize) -> Result<&Tensor, PirError> {
+fn get_slot<'a>(
+    slots: &'a [Option<Tensor>],
+    params: &'a [Option<Tensor>],
+    id: usize,
+) -> Result<&'a Tensor, PirError> {
     slots
         .get(id)
         .and_then(|s| s.as_ref())
+        .or_else(|| params.get(id).and_then(|s| s.as_ref()))
         .ok_or_else(|| PirError::Runtime(format!("uninitialized value slot %{id}")))
 }
 

@@ -186,7 +186,9 @@ fn main() -> eframe::Result<()> {
         if config.search.enable_file_provider {
             file_index.spawn_rebuild(config.search.clone());
         }
-        if config.intelli.background_indexing_enabled {
+        if config.intelli.background_indexing_enabled
+            && !config.intelli.indexed_directories.is_empty()
+        {
             intelli_worker.request_scan();
         }
     }

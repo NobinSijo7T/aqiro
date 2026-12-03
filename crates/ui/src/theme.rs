@@ -31,6 +31,7 @@ pub struct ThemePalette {
     pub capsule_alt_bg: Color32,
     pub capsule_alt_ink: Color32,
     pub accent: Color32,
+    pub accent_ink: Color32,
     pub terracotta: Color32,
     pub caramel: Color32,
     pub espresso: Color32,
@@ -49,7 +50,7 @@ impl ThemePalette {
     }
 
     pub fn from_tokens(tokens: ThemeTokens, font_size: f32) -> Self {
-        let font_size = font_size.clamp(12.0, 18.0);
+        let font_size = font_size.clamp(14.0, 18.0);
         let panel_radius = CornerRadius::same(tokens.effect.corner_radius.clamp(0.0, 24.0) as u8);
         let capsule_radius =
             CornerRadius::same(tokens.effect.capsule_radius.clamp(4.0, 24.0) as u8);
@@ -60,6 +61,7 @@ impl ThemePalette {
         let surf_hover = to_color32(tokens.surface.hover);
         let text_primary = to_color32_opaque(tokens.text.primary);
         let text_muted = to_color32_opaque(tokens.text.secondary);
+        let text_accent = to_color32_opaque(tokens.text.accent);
         let accent_primary = to_color32_opaque(tokens.accent.primary);
         let accent_secondary = to_color32_opaque(tokens.accent.secondary);
         let accent_tertiary = to_color32_opaque(tokens.accent.tertiary);
@@ -81,7 +83,7 @@ impl ThemePalette {
         };
 
         let capsule_bg = to_color32_opaque(tokens.accent.primary);
-        let capsule_ink = to_color32_opaque(tokens.text.inverse);
+        let capsule_ink = Self::best_contrast_ink(&tokens, tokens.accent.primary);
         let capsule_alt_bg = to_color32_opaque(tokens.control.background);
         let capsule_alt_ink = to_color32_opaque(tokens.text.primary);
 
@@ -102,6 +104,7 @@ impl ThemePalette {
             capsule_alt_bg,
             capsule_alt_ink,
             accent: accent_primary,
+            accent_ink: text_accent,
             terracotta: accent_primary,
             caramel: accent_secondary,
             espresso: accent_tertiary,
@@ -117,11 +120,29 @@ impl ThemePalette {
         Stroke::new(1.0, self.rule)
     }
 
+    pub fn best_contrast_ink(tokens: &ThemeTokens, background: RgbaColor) -> Color32 {
+        [
+            tokens.text.inverse,
+            tokens.text.primary,
+            RgbaColor::rgb(16, 16, 16),
+        ]
+        .into_iter()
+        .max_by(|a, b| {
+            a.contrast_ratio(background)
+                .total_cmp(&b.contrast_ratio(background))
+        })
+        .map(to_color32_opaque)
+        .unwrap_or(Color32::BLACK)
+    }
+
     pub fn focus_stroke(&self) -> Stroke {
         Stroke::new(1.5, to_color32_opaque(self.tokens.border.focus))
     }
 
     pub fn apply_to_ctx(&self, ctx: &egui::Context) {
+        // Apply the user's base text-size setting to every egui view, including labels
+        // that use explicit FontIds instead of the named text styles.
+        ctx.set_zoom_factor(self.font_size / 14.0);
         let mut visuals = if self.is_dark {
             egui::Visuals::dark()
         } else {

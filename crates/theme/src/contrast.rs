@@ -42,11 +42,11 @@ impl ContrastValidator {
             &mut audit,
         );
 
-        // 3. Muted text vs primary bg & surface
+        // 3. Muted text is still readable content, so keep WCAG AA contrast.
         Self::ensure_fg(
             &mut tokens.text.muted,
             &[tokens.background.primary, tokens.surface.default],
-            3.2,
+            4.5,
             fallback.text.muted,
             "text.muted",
             &mut audit,
@@ -65,7 +65,13 @@ impl ContrastValidator {
         // 5. Accent text on canvas & elevated surface
         Self::ensure_fg(
             &mut tokens.text.accent,
-            &[tokens.background.primary, tokens.surface.elevated],
+            &[
+                tokens.background.primary,
+                tokens.surface.elevated,
+                tokens.result.background,
+                tokens.result.hover,
+                tokens.result.selected,
+            ],
             4.5,
             fallback.text.accent,
             "text.accent",
@@ -84,7 +90,7 @@ impl ContrastValidator {
         Self::ensure_fg(
             &mut tokens.search.placeholder,
             &[tokens.search.background],
-            3.2,
+            4.5,
             fallback.search.placeholder,
             "search.placeholder",
             &mut audit,
@@ -101,7 +107,11 @@ impl ContrastValidator {
         // 7. Result title & description against base, hover, selected states
         Self::ensure_fg(
             &mut tokens.result.title,
-            &[tokens.result.background, tokens.result.hover],
+            &[
+                tokens.result.background,
+                tokens.result.hover,
+                tokens.result.selected,
+            ],
             4.5,
             fallback.result.title,
             "result.title",
@@ -109,8 +119,12 @@ impl ContrastValidator {
         );
         Self::ensure_fg(
             &mut tokens.result.description,
-            &[tokens.result.background, tokens.result.hover],
-            3.2,
+            &[
+                tokens.result.background,
+                tokens.result.hover,
+                tokens.result.selected,
+            ],
+            4.5,
             fallback.result.description,
             "result.description",
             &mut audit,

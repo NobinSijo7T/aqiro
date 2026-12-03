@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability Policy
+    url: https://github.com/NobinSijo7T/aqiro/blob/main/SECURITY.md
+    about: Read our security guidelines before reporting a vulnerability publicly.
+  - name: Documentation & Setup Guide
+    url: https://github.com/NobinSijo7T/aqiro/blob/main/INSTALLATION.md
+    about: Check Windows/Linux installation and troubleshooting steps first.

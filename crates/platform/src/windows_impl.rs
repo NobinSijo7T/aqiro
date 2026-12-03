@@ -15,7 +15,8 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 use walkdir::WalkDir;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, HWND, MAX_PATH, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, HWND, MAX_PATH, RPC_E_CHANGED_MODE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMSBT_MAINWINDOW, DWMSBT_NONE,
@@ -39,16 +40,18 @@ use windows::Win32::System::Registry::{
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, INFINITE, OpenEventW, ResetEvent, SYNCHRONIZATION_ACCESS_RIGHTS,
-    SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    CreateEventW, CreateMutexW, GetCurrentProcess, INFINITE, OpenEventW, ResetEvent,
+    SYNCHRONIZATION_ACCESS_RIGHTS, SetEvent, SetProcessWorkingSetSize, WaitForMultipleObjects,
+    WaitForSingleObject,
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, FileOpenDialog, IFileOpenDialog,
-    IShellLinkW, SHFILEINFOW, SHFILEOPSTRUCTW, SHFileOperationW, SHGFI_ICON, SHGFI_LARGEICON,
-    SHGetFileInfoW, SIGDN_FILESYSPATH, SLGP_RAWPATH, SetCurrentProcessExplicitAppUserModelID,
-    ShellExecuteW, ShellLink,
+    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST,
+    FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem, IShellLinkW,
+    SHCreateItemFromParsingName, SHFILEINFOW, SHFILEOPSTRUCTW, SHFileOperationW, SHGFI_ICON,
+    SHGFI_LARGEICON, SHGetFileInfoW, SIGDN, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
+    SLGP_RAWPATH, SetCurrentProcessExplicitAppUserModelID, ShellExecuteW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GetIconInfo, HICON, ICONINFO, MB_ICONERROR, MB_OK, MessageBoxW,
@@ -1254,32 +1257,125 @@ pub fn start_wallpaper_watcher(
     })
 }
 
-pub fn pick_image_file() -> Option<PathBuf> {
-    let mut picked = None;
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        if let Ok(dialog) =
-            CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
-        {
-            let filters = [COMDLG_FILTERSPEC {
-                pszName: w!("Image Files (*.png;*.jpg;*.jpeg;*.webp;*.bmp)"),
-                pszSpec: w!("*.png;*.jpg;*.jpeg;*.webp;*.bmp"),
-            }];
-            let _ = dialog.SetFileTypes(&filters);
-            let _ = dialog.SetTitle(w!("Select Wallpaper Image"));
-            if dialog.Show(HWND::default()).is_ok()
-                && let Ok(item) = dialog.GetResult()
-                && let Ok(pwstr) = item.GetDisplayName(SIGDN_FILESYSPATH)
-            {
-                if let Ok(s) = pwstr.to_string()
-                    && !s.trim().is_empty()
-                {
-                    picked = Some(PathBuf::from(s));
-                }
-                CoTaskMemFree(Some(pwstr.as_ptr().cast()));
+struct ComApartmentGuard(bool);
+
+impl Drop for ComApartmentGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
             }
         }
-        CoUninitialize();
     }
-    picked
+}
+
+unsafe fn shell_item_display_name(item: &IShellItem, sigdn: SIGDN) -> Option<String> {
+    let pwstr = unsafe { item.GetDisplayName(sigdn) }.ok()?;
+    let text = unsafe { pwstr.to_string() }.ok();
+    unsafe {
+        CoTaskMemFree(Some(pwstr.as_ptr().cast()));
+    }
+    text.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+unsafe fn shell_item_to_path(item: &IShellItem, expect_dir: bool) -> Option<PathBuf> {
+    if let Some(fs_path) = unsafe { shell_item_display_name(item, SIGDN_FILESYSPATH) } {
+        let candidate = PathBuf::from(&fs_path);
+        if !expect_dir || candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    if let Some(parsing_name) =
+        unsafe { shell_item_display_name(item, SIGDN_DESKTOPABSOLUTEPARSING) }
+        && !parsing_name.starts_with("::{")
+    {
+        let candidate = PathBuf::from(&parsing_name);
+        if (!expect_dir && candidate.is_file()) || (expect_dir && candidate.is_dir()) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+unsafe fn run_file_open_dialog_sta(title: &str, folder_picker: bool) -> Option<PathBuf> {
+    let dialog_res = unsafe {
+        CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+    };
+    let Ok(dialog) = dialog_res else {
+        return None;
+    };
+
+    if let Ok(opts) = unsafe { dialog.GetOptions() } {
+        let mut next = opts | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR;
+        if folder_picker {
+            next |= FOS_PICKFOLDERS;
+        }
+        let _ = unsafe { dialog.SetOptions(next) };
+    }
+
+    if !folder_picker {
+        let filters = [COMDLG_FILTERSPEC {
+            pszName: w!("Image Files (*.png;*.jpg;*.jpeg;*.webp;*.bmp)"),
+            pszSpec: w!("*.png;*.jpg;*.jpeg;*.webp;*.bmp"),
+        }];
+        let _ = unsafe { dialog.SetFileTypes(&filters) };
+    }
+
+    if let Ok(user_profile) = std::env::var("USERPROFILE") {
+        let h_default = HSTRING::from(user_profile);
+        if let Ok(default_item) =
+            unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(&h_default, None) }
+        {
+            let _ = unsafe { dialog.SetDefaultFolder(&default_item) };
+        }
+    }
+
+    let h_title = HSTRING::from(title);
+    let _ = unsafe { dialog.SetTitle(&h_title) };
+
+    if unsafe { dialog.Show(HWND::default()) }.is_ok()
+        && let Ok(item) = unsafe { dialog.GetResult() }
+    {
+        return unsafe { shell_item_to_path(&item, folder_picker) };
+    }
+    None
+}
+
+fn run_file_open_dialog(title: &str, folder_picker: bool) -> Option<PathBuf> {
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if com_hr == RPC_E_CHANGED_MODE {
+        // IFileOpenDialog requires STA; spawn a clean worker thread when the caller is MTA.
+        let owned_title = title.to_string();
+        return std::thread::Builder::new()
+            .name("aqiro-win32-sta-dialog".to_string())
+            .spawn(move || {
+                let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                let _guard = ComApartmentGuard(hr.is_ok());
+                if hr.is_err() {
+                    return None;
+                }
+                unsafe { run_file_open_dialog_sta(&owned_title, folder_picker) }
+            })
+            .ok()
+            .and_then(|handle| handle.join().ok().flatten());
+    }
+    let _guard = ComApartmentGuard(com_hr.is_ok());
+    if com_hr.is_err() {
+        return None;
+    }
+    unsafe { run_file_open_dialog_sta(title, folder_picker) }
+}
+
+pub fn pick_image_file() -> Option<PathBuf> {
+    run_file_open_dialog("Select Wallpaper Image", false)
+}
+
+pub fn pick_folder(title: &str) -> Option<PathBuf> {
+    run_file_open_dialog(title, true)
+}
+
+pub fn trim_process_memory() {
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
 }

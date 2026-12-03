@@ -36,8 +36,8 @@ pub use startup::{
 };
 pub use wallpaper::{
     WallpaperDescriptor, WallpaperWatcherHandle, available_wallpaper_monitors,
-    build_wallpaper_source_key, pick_wallpaper_image_file, query_current_wallpaper,
-    start_wallpaper_watcher,
+    build_wallpaper_source_key, pick_directory_path, pick_wallpaper_image_file,
+    query_current_wallpaper, start_wallpaper_watcher,
 };
 pub use window::apply_native_window_effects;
 
@@ -66,6 +66,22 @@ pub fn extract_shell_icon_rgba(path: &std::path::Path) -> Option<(Vec<u8>, u32, 
     {
         let _ = path;
         None
+    }
+}
+
+pub fn trim_process_memory() {
+    #[cfg(windows)]
+    {
+        crate::windows_impl::trim_process_memory();
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        unsafe {
+            let _ = malloc_trim(0);
+        }
     }
 }
 

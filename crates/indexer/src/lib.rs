@@ -437,7 +437,10 @@ mod tests {
             indexed_directories: vec![base.clone()],
             ..SearchConfig::default()
         };
-        let i_cfg = aqiro_core::IntelliSearchConfig::default();
+        let i_cfg = aqiro_core::IntelliSearchConfig {
+            indexed_directories: vec![base.clone()],
+            ..aqiro_core::IntelliSearchConfig::default()
+        };
         let tok = aqiro_semantic::SemanticService::load_tokenizer_only().expect("tokenizer");
 
         for p in [

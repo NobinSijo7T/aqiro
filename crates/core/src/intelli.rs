@@ -1,4 +1,6 @@
+use directories::UserDirs;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 pub const INTELLI_EXTRACTION_VERSION: u32 = 1;
 
@@ -36,6 +38,9 @@ impl PerformanceProfile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IntelliSearchConfig {
+    /// Folders explicitly selected by the user for Intelli Search (OCR, PDF content & semantic embeddings).
+    /// Empty by default so heavy content/OCR indexing only runs on user-chosen directories.
+    pub indexed_directories: Vec<PathBuf>,
     /// Whether Intelli Search (OCR + full-text + semantic retrieval) is active in the launcher.
     pub enabled: bool,
     /// Whether background incremental content/OCR/semantic indexing runs automatically.
@@ -73,6 +78,7 @@ pub struct IntelliSearchConfig {
 impl Default for IntelliSearchConfig {
     fn default() -> Self {
         Self {
+            indexed_directories: Vec::new(),
             enabled: false,
             background_indexing_enabled: true,
             performance_profile: PerformanceProfile::Balanced,
@@ -80,11 +86,11 @@ impl Default for IntelliSearchConfig {
             prefer_idle_periods: true,
             max_ocr_workers: 1,
             max_semantic_workers: 1,
-            max_queued_jobs: 512,
+            max_queued_jobs: 256,
             max_file_size_mb: 10,
-            max_image_dimension: 2560,
-            max_pdf_pages: 30,
-            model_idle_unload_secs: 45,
+            max_image_dimension: 1920,
+            max_pdf_pages: 20,
+            model_idle_unload_secs: 20,
             chunk_target_tokens: 110,
             chunk_overlap_tokens: 20,
             excluded_extensions: vec![
@@ -109,27 +115,64 @@ impl IntelliSearchConfig {
                 self.prefer_idle_periods = true;
                 self.max_ocr_workers = 1;
                 self.max_semantic_workers = 1;
-                self.max_image_dimension = 1920;
-                self.model_idle_unload_secs = 20;
+                self.max_image_dimension = 1600;
+                self.model_idle_unload_secs = 15;
             }
             PerformanceProfile::Balanced => {
                 self.pause_on_battery = true;
                 self.prefer_idle_periods = true;
                 self.max_ocr_workers = 1;
                 self.max_semantic_workers = 1;
-                self.max_image_dimension = 2560;
-                self.model_idle_unload_secs = 45;
+                self.max_image_dimension = 1920;
+                self.model_idle_unload_secs = 20;
             }
             PerformanceProfile::Performance => {
                 self.pause_on_battery = false;
                 self.prefer_idle_periods = false;
                 self.max_ocr_workers = 2;
                 self.max_semantic_workers = 1;
-                self.max_image_dimension = 3200;
-                self.model_idle_unload_secs = 120;
+                self.max_image_dimension = 2560;
+                self.model_idle_unload_secs = 60;
             }
         }
     }
+}
+
+/// Return existing standard user directories suitable for focused Intelli Search (OCR & semantic) opt-in.
+pub fn suggested_intelli_folders() -> Vec<(&'static str, PathBuf)> {
+    let Some(user_dirs) = UserDirs::new() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (label, opt) in [
+        ("Documents", user_dirs.document_dir()),
+        ("Pictures", user_dirs.picture_dir()),
+        ("Desktop", user_dirs.desktop_dir()),
+        ("Downloads", user_dirs.download_dir()),
+    ] {
+        if let Some(dir) = opt
+            && dir.is_dir()
+        {
+            out.push((label, dir.to_path_buf()));
+        }
+    }
+    out
+}
+
+/// Normalize a user-entered folder string (trim quotes, expand `~/` or `~\`).
+pub fn normalize_folder_input(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+        && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        return Some(PathBuf::from(home).join(rest));
+    }
+    Some(PathBuf::from(trimmed))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

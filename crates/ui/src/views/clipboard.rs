@@ -562,7 +562,7 @@ fn render_clipboard_inspector(
                         ui.label(
                             RichText::new("Running PP-OCRv5 text extraction...")
                                 .font(FontId::new(11.5, mono_family()))
-                                .color(palette.terracotta),
+                                .color(palette.accent_ink),
                         );
                     } else if let Some(ocr_text) = &entry.extracted_text {
                         ui.horizontal(|ui| {
@@ -575,7 +575,7 @@ fn render_clipboard_inspector(
                                 ui.label(
                                     RichText::new(format!("({ms} ms)"))
                                         .font(FontId::new(10.0, mono_family()))
-                                        .color(palette.terracotta),
+                                        .color(palette.accent_ink),
                                 );
                             }
                         });
@@ -768,7 +768,7 @@ fn mini_pill(
     ui.add(
         egui::Button::new(
             RichText::new(label)
-                .font(FontId::new(9.5, mono_medium_family()))
+                .font(FontId::new(10.5, mono_medium_family()))
                 .color(fg),
         )
         .fill(fill)

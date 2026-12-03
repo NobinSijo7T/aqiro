@@ -116,3 +116,19 @@ pub fn pick_wallpaper_image_file() -> Option<PathBuf> {
         None
     }
 }
+
+pub fn pick_directory_path(title: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        crate::windows_impl::pick_folder(title)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::pick_folder(title)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = title;
+        None
+    }
+}

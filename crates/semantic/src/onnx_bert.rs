@@ -203,14 +203,78 @@ enum OpNode {
     },
 }
 
+impl OpNode {
+    fn input_slots(&self) -> Vec<usize> {
+        match self {
+            Self::Constant { .. } => Vec::new(),
+            Self::Shape { x, .. }
+            | Self::Unsqueeze { x, .. }
+            | Self::Transpose { x, .. }
+            | Self::Cast { x, .. }
+            | Self::Sqrt { x, .. }
+            | Self::Erf { x, .. }
+            | Self::ReduceMean { x, .. }
+            | Self::Softmax { x, .. }
+            | Self::DynamicQuantizeLinear { x, .. } => vec![*x],
+            Self::Gather { data, indices, .. } => vec![*data, *indices],
+            Self::Slice {
+                data,
+                starts,
+                ends,
+                axes,
+                steps,
+                ..
+            } => {
+                let mut v = vec![*data, *starts, *ends];
+                if let Some(a) = axes {
+                    v.push(*a);
+                }
+                if let Some(s) = steps {
+                    v.push(*s);
+                }
+                v
+            }
+            Self::Reshape { x, shape, .. } => vec![*x, *shape],
+            Self::Concat { inputs, .. } => inputs.clone(),
+            Self::Add { a, b, .. }
+            | Self::Sub { a, b, .. }
+            | Self::Mul { a, b, .. }
+            | Self::Div { a, b, .. }
+            | Self::Pow { a, b, .. }
+            | Self::MatMul { a, b, .. } => vec![*a, *b],
+            Self::DequantizeLinear { x, scale, zp, .. } => {
+                let mut v = vec![*x, *scale];
+                if let Some(z) = zp {
+                    v.push(*z);
+                }
+                v
+            }
+            Self::MatMulIntegerPrepacked { a, a_zp, .. } => vec![*a, *a_zp],
+            Self::MatMulIntegerDynamic {
+                a, b, a_zp, b_zp, ..
+            } => {
+                let mut v = vec![*a, *b];
+                if let Some(z) = a_zp {
+                    v.push(*z);
+                }
+                if let Some(z) = b_zp {
+                    v.push(*z);
+                }
+                v
+            }
+        }
+    }
+}
+
 pub struct BertOnnxModel {
     slot_count: usize,
     input_ids_slot: usize,
     attention_mask_slot: usize,
     token_type_ids_slot: usize,
     output_slot: usize,
-    initializers: Vec<(usize, OnnxTensor)>,
+    initializers: Vec<Option<OnnxTensor>>,
     ops: Vec<OpNode>,
+    slot_last_use: Vec<usize>,
 }
 
 impl BertOnnxModel {
@@ -513,14 +577,31 @@ impl BertOnnxModel {
             init_map.remove(&slot);
         }
 
+        let slot_count = name_to_slot.len();
+        let mut initializers = vec![None; slot_count];
+        for (slot, tensor) in init_map {
+            if slot < slot_count {
+                initializers[slot] = Some(tensor);
+            }
+        }
+        let mut slot_last_use = vec![usize::MAX; slot_count];
+        for (op_idx, op) in ops.iter().enumerate() {
+            for id in op.input_slots() {
+                if id < slot_last_use.len() {
+                    slot_last_use[id] = op_idx;
+                }
+            }
+        }
+
         Ok(Self {
-            slot_count: name_to_slot.len(),
+            slot_count,
             input_ids_slot,
             attention_mask_slot,
             token_type_ids_slot,
             output_slot,
-            initializers: init_map.into_iter().collect(),
+            initializers,
             ops,
+            slot_last_use,
         })
     }
 
@@ -535,22 +616,19 @@ impl BertOnnxModel {
             return Err(SemanticError::Runtime("empty token sequence".into()));
         }
         let mut slots: Vec<Option<OnnxTensor>> = vec![None; self.slot_count];
-        for (slot, tensor) in &self.initializers {
-            slots[*slot] = Some(tensor.clone());
-        }
         slots[self.input_ids_slot] = Some(OnnxTensor::i64(vec![1, seq_len], input_ids.to_vec()));
         slots[self.attention_mask_slot] =
             Some(OnnxTensor::i64(vec![1, seq_len], attention_mask.to_vec()));
         slots[self.token_type_ids_slot] =
             Some(OnnxTensor::i64(vec![1, seq_len], token_type_ids.to_vec()));
 
-        for op in &self.ops {
+        for (op_idx, op) in self.ops.iter().enumerate() {
             match op {
                 OpNode::Constant { out, tensor } => {
                     slots[*out] = Some(tensor.clone());
                 }
                 OpNode::Shape { x, out } => {
-                    let t = get_slot(&slots, *x)?;
+                    let t = get_slot(&slots, &self.initializers, *x)?;
                     let dims = t.dims.iter().map(|&d| d as i64).collect::<Vec<_>>();
                     slots[*out] = Some(OnnxTensor::i64(vec![dims.len()], dims));
                 }
@@ -561,8 +639,8 @@ impl BertOnnxModel {
                     out,
                 } => {
                     slots[*out] = Some(op_gather(
-                        get_slot(&slots, *data)?,
-                        get_slot(&slots, *indices)?,
+                        get_slot(&slots, &self.initializers, *data)?,
+                        get_slot(&slots, &self.initializers, *indices)?,
                         *axis,
                     )?);
                 }
@@ -574,80 +652,90 @@ impl BertOnnxModel {
                     steps,
                     out,
                 } => {
-                    let axes_t = axes.map(|s| get_slot(&slots, s)).transpose()?;
-                    let steps_t = steps.map(|s| get_slot(&slots, s)).transpose()?;
+                    let axes_t = axes
+                        .map(|s| get_slot(&slots, &self.initializers, s))
+                        .transpose()?;
+                    let steps_t = steps
+                        .map(|s| get_slot(&slots, &self.initializers, s))
+                        .transpose()?;
                     slots[*out] = Some(op_slice(
-                        get_slot(&slots, *data)?,
-                        get_slot(&slots, *starts)?,
-                        get_slot(&slots, *ends)?,
+                        get_slot(&slots, &self.initializers, *data)?,
+                        get_slot(&slots, &self.initializers, *starts)?,
+                        get_slot(&slots, &self.initializers, *ends)?,
                         axes_t,
                         steps_t,
                     )?);
                 }
                 OpNode::Unsqueeze { x, axes, out } => {
-                    slots[*out] = Some(op_unsqueeze(get_slot(&slots, *x)?, axes)?);
+                    slots[*out] = Some(op_unsqueeze(
+                        get_slot(&slots, &self.initializers, *x)?,
+                        axes,
+                    )?);
                 }
                 OpNode::Reshape { x, shape, out } => {
                     slots[*out] = Some(op_reshape(
-                        get_slot(&slots, *x)?,
-                        get_slot(&slots, *shape)?,
+                        get_slot(&slots, &self.initializers, *x)?,
+                        get_slot(&slots, &self.initializers, *shape)?,
                     )?);
                 }
                 OpNode::Transpose { x, perm, out } => {
-                    slots[*out] = Some(op_transpose(get_slot(&slots, *x)?, perm)?);
+                    slots[*out] = Some(op_transpose(
+                        get_slot(&slots, &self.initializers, *x)?,
+                        perm,
+                    )?);
                 }
                 OpNode::Concat { inputs, axis, out } => {
                     let mut list = Vec::with_capacity(inputs.len());
                     for &s in inputs {
-                        list.push(get_slot(&slots, s)?);
+                        list.push(get_slot(&slots, &self.initializers, s)?);
                     }
                     slots[*out] = Some(op_concat(&list, *axis)?);
                 }
                 OpNode::Cast { x, to, out } => {
-                    slots[*out] = Some(op_cast(get_slot(&slots, *x)?, *to)?);
+                    slots[*out] = Some(op_cast(get_slot(&slots, &self.initializers, *x)?, *to)?);
                 }
                 OpNode::Add { a, b, out } => {
                     slots[*out] = Some(op_binary(
-                        get_slot(&slots, *a)?,
-                        get_slot(&slots, *b)?,
+                        get_slot(&slots, &self.initializers, *a)?,
+                        get_slot(&slots, &self.initializers, *b)?,
                         BinOp::Add,
                     )?);
                 }
                 OpNode::Sub { a, b, out } => {
                     slots[*out] = Some(op_binary(
-                        get_slot(&slots, *a)?,
-                        get_slot(&slots, *b)?,
+                        get_slot(&slots, &self.initializers, *a)?,
+                        get_slot(&slots, &self.initializers, *b)?,
                         BinOp::Sub,
                     )?);
                 }
                 OpNode::Mul { a, b, out } => {
                     slots[*out] = Some(op_binary(
-                        get_slot(&slots, *a)?,
-                        get_slot(&slots, *b)?,
+                        get_slot(&slots, &self.initializers, *a)?,
+                        get_slot(&slots, &self.initializers, *b)?,
                         BinOp::Mul,
                     )?);
                 }
                 OpNode::Div { a, b, out } => {
                     slots[*out] = Some(op_binary(
-                        get_slot(&slots, *a)?,
-                        get_slot(&slots, *b)?,
+                        get_slot(&slots, &self.initializers, *a)?,
+                        get_slot(&slots, &self.initializers, *b)?,
                         BinOp::Div,
                     )?);
                 }
                 OpNode::Pow { a, b, out } => {
                     slots[*out] = Some(op_binary(
-                        get_slot(&slots, *a)?,
-                        get_slot(&slots, *b)?,
+                        get_slot(&slots, &self.initializers, *a)?,
+                        get_slot(&slots, &self.initializers, *b)?,
                         BinOp::Pow,
                     )?);
                 }
                 OpNode::Sqrt { x, out } => {
-                    let t = get_slot(&slots, *x)?;
+                    let t = get_slot(&slots, &self.initializers, *x)?;
                     let v = t.as_f32()?.iter().map(|&z| z.sqrt()).collect();
                     slots[*out] = Some(OnnxTensor::f32(t.dims.clone(), v));
                 }
                 OpNode::Erf { x, out } => {
-                    let t = get_slot(&slots, *x)?;
+                    let t = get_slot(&slots, &self.initializers, *x)?;
                     let v = t.as_f32()?.iter().map(|&z| fast_erf_f32(z)).collect();
                     slots[*out] = Some(OnnxTensor::f32(t.dims.clone(), v));
                 }
@@ -657,13 +745,23 @@ impl BertOnnxModel {
                     keepdims,
                     out,
                 } => {
-                    slots[*out] = Some(op_reduce_mean(get_slot(&slots, *x)?, axes, *keepdims)?);
+                    slots[*out] = Some(op_reduce_mean(
+                        get_slot(&slots, &self.initializers, *x)?,
+                        axes,
+                        *keepdims,
+                    )?);
                 }
                 OpNode::Softmax { x, axis, out } => {
-                    slots[*out] = Some(op_softmax(get_slot(&slots, *x)?, *axis)?);
+                    slots[*out] = Some(op_softmax(
+                        get_slot(&slots, &self.initializers, *x)?,
+                        *axis,
+                    )?);
                 }
                 OpNode::MatMul { a, b, out } => {
-                    slots[*out] = Some(op_matmul(get_slot(&slots, *a)?, get_slot(&slots, *b)?)?);
+                    slots[*out] = Some(op_matmul(
+                        get_slot(&slots, &self.initializers, *a)?,
+                        get_slot(&slots, &self.initializers, *b)?,
+                    )?);
                 }
                 OpNode::DynamicQuantizeLinear {
                     x,
@@ -671,23 +769,26 @@ impl BertOnnxModel {
                     out_scale,
                     out_zp,
                 } => {
-                    let (y, s, z) = op_dynamic_quantize_linear(get_slot(&slots, *x)?)?;
+                    let (y, s, z) =
+                        op_dynamic_quantize_linear(get_slot(&slots, &self.initializers, *x)?)?;
                     slots[*out_y] = Some(y);
                     slots[*out_scale] = Some(s);
                     slots[*out_zp] = Some(z);
                 }
                 OpNode::DequantizeLinear { x, scale, zp, out } => {
-                    let zp_t = zp.map(|s| get_slot(&slots, s)).transpose()?;
+                    let zp_t = zp
+                        .map(|s| get_slot(&slots, &self.initializers, s))
+                        .transpose()?;
                     slots[*out] = Some(op_dequantize_linear(
-                        get_slot(&slots, *x)?,
-                        get_slot(&slots, *scale)?,
+                        get_slot(&slots, &self.initializers, *x)?,
+                        get_slot(&slots, &self.initializers, *scale)?,
                         zp_t,
                     )?);
                 }
                 OpNode::MatMulIntegerPrepacked { a, a_zp, mat, out } => {
                     slots[*out] = Some(op_matmul_int_prepacked(
-                        get_slot(&slots, *a)?,
-                        get_slot(&slots, *a_zp)?,
+                        get_slot(&slots, &self.initializers, *a)?,
+                        get_slot(&slots, &self.initializers, *a_zp)?,
                         mat,
                     )?);
                 }
@@ -698,14 +799,25 @@ impl BertOnnxModel {
                     b_zp,
                     out,
                 } => {
-                    let az = a_zp.map(|s| get_slot(&slots, s)).transpose()?;
-                    let bz = b_zp.map(|s| get_slot(&slots, s)).transpose()?;
+                    let az = a_zp
+                        .map(|s| get_slot(&slots, &self.initializers, s))
+                        .transpose()?;
+                    let bz = b_zp
+                        .map(|s| get_slot(&slots, &self.initializers, s))
+                        .transpose()?;
                     slots[*out] = Some(op_matmul_int_dynamic(
-                        get_slot(&slots, *a)?,
-                        get_slot(&slots, *b)?,
+                        get_slot(&slots, &self.initializers, *a)?,
+                        get_slot(&slots, &self.initializers, *b)?,
                         az,
                         bz,
                     )?);
+                }
+            }
+
+            // Free transient activation slots immediately after their last consumer.
+            for id in op.input_slots() {
+                if id != self.output_slot && self.slot_last_use.get(id).copied() == Some(op_idx) {
+                    slots[id] = None;
                 }
             }
         }
@@ -748,10 +860,15 @@ impl BertOnnxModel {
     }
 }
 
-fn get_slot(slots: &[Option<OnnxTensor>], id: usize) -> Result<&OnnxTensor, SemanticError> {
+fn get_slot<'a>(
+    slots: &'a [Option<OnnxTensor>],
+    initializers: &'a [Option<OnnxTensor>],
+    id: usize,
+) -> Result<&'a OnnxTensor, SemanticError> {
     slots
         .get(id)
         .and_then(|s| s.as_ref())
+        .or_else(|| initializers.get(id).and_then(|s| s.as_ref()))
         .ok_or_else(|| SemanticError::Runtime(format!("uninitialized ONNX slot {id}")))
 }
 

@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use walkdir::WalkDir;
 
 #[derive(Debug, Clone)]
 pub enum WorkerCmd {
@@ -30,8 +31,8 @@ pub enum WorkerCmd {
     RebuildAll,
     ClearIndex,
     UpdateConfig {
-        search: SearchConfig,
-        intelli: IntelliSearchConfig,
+        search: Box<SearchConfig>,
+        intelli: Box<IntelliSearchConfig>,
     },
     Shutdown,
 }
@@ -140,9 +141,10 @@ impl IntelliWorkerHandle {
         if !intelli.background_indexing_enabled {
             self.paused.store(true, Ordering::SeqCst);
         }
-        let _ = self
-            .cmd_tx
-            .send(WorkerCmd::UpdateConfig { search, intelli });
+        let _ = self.cmd_tx.send(WorkerCmd::UpdateConfig {
+            search: Box::new(search),
+            intelli: Box::new(intelli),
+        });
     }
 
     pub fn unload_models_now(&self) {
@@ -218,17 +220,9 @@ fn run_worker_loop(
                     set_live(&live, IntelliIndexingStage::Idle, "Resuming...", None);
                 }
                 WorkerCmd::UpdateConfig { search, intelli } => {
-                    search_cfg = search;
-                    intelli_cfg = intelli;
-                    if intelli_cfg.background_indexing_enabled && !paused.load(Ordering::Relaxed) {
-                        sync_file_index_into_queue(
-                            &store,
-                            &file_index,
-                            &search_cfg,
-                            &intelli_cfg,
-                            &live,
-                        );
-                    }
+                    search_cfg = *search;
+                    intelli_cfg = *intelli;
+                    did_initial_sync = false;
                 }
                 WorkerCmd::ClearIndex => {
                     let _ = store.clear_all();
@@ -263,28 +257,10 @@ fn run_worker_loop(
                 }
                 WorkerCmd::NotifyPathsChanged { upserts, removals } => {
                     let _ = store.remove_paths(&removals);
-                    let jobs: Vec<QueuedJob> = upserts
-                        .into_iter()
-                        .filter(|p| is_path_eligible(p, &search_cfg, &intelli_cfg))
-                        .filter_map(|p| {
-                            let m = std::fs::metadata(&p).ok()?;
-                            if !m.is_file() {
-                                return None;
-                            }
-                            let mtime = m
-                                .modified()
-                                .ok()
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| d.as_secs() as i64)
-                                .unwrap_or(0);
-                            Some(QueuedJob {
-                                path: p,
-                                size_bytes: m.len(),
-                                modified_epoch: mtime,
-                            })
-                        })
-                        .collect();
-                    let _ = store.enqueue_jobs(&jobs, intelli_cfg.max_queued_jobs);
+                    let jobs = collect_eligible_jobs(upserts, &search_cfg, &intelli_cfg);
+                    if !jobs.is_empty() {
+                        let _ = store.enqueue_jobs(&jobs, intelli_cfg.max_queued_jobs);
+                    }
                 }
             }
         }
@@ -297,15 +273,90 @@ fn run_worker_loop(
             }
         }
 
-        // Unload heavy ML sessions after configured idle period.
-        let idle_dur = Duration::from_secs(intelli_cfg.model_idle_unload_secs.max(15));
-        let _ = OcrService::unload_if_idle(idle_dur);
-        if SemanticService::unload_if_idle(idle_dur) {
+        // Unload heavy ML sessions after configured idle period and trim memory.
+        let idle_dur = Duration::from_secs(intelli_cfg.model_idle_unload_secs.max(10));
+        let ocr_unloaded = OcrService::unload_if_idle(idle_dur);
+        let sem_unloaded = SemanticService::unload_if_idle(idle_dur);
+        if sem_unloaded {
             tokenizer_cache = None;
         }
+        if ocr_unloaded || sem_unloaded {
+            aqiro_platform::trim_process_memory();
+        }
 
-        if paused.load(Ordering::Relaxed) || !intelli_cfg.background_indexing_enabled {
-            std::thread::sleep(Duration::from_millis(250));
+        if paused.load(Ordering::Relaxed)
+            || !intelli_cfg.background_indexing_enabled
+            || intelli_cfg.indexed_directories.is_empty()
+        {
+            if intelli_cfg.indexed_directories.is_empty() {
+                set_live(
+                    &live,
+                    IntelliIndexingStage::Idle,
+                    "No Intelli Search folders selected",
+                    Some(0),
+                );
+                if !store.list_all_indexed_paths().is_empty() {
+                    let _ = store.clear_all();
+                }
+            }
+            match cmd_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(WorkerCmd::Shutdown) => return,
+                Ok(other) => match other {
+                    WorkerCmd::Pause => {
+                        set_live(&live, IntelliIndexingStage::Paused, "Paused by user", None);
+                    }
+                    WorkerCmd::Resume => {
+                        set_live(&live, IntelliIndexingStage::Idle, "Resuming...", None);
+                    }
+                    WorkerCmd::UpdateConfig { search, intelli } => {
+                        search_cfg = *search;
+                        intelli_cfg = *intelli;
+                        did_initial_sync = false;
+                    }
+                    WorkerCmd::ClearIndex => {
+                        let _ = store.clear_all();
+                        OcrService::unload_now();
+                        SemanticService::unload_now();
+                        tokenizer_cache = None;
+                        aqiro_platform::trim_process_memory();
+                        set_live(&live, IntelliIndexingStage::Idle, "Index cleared", None);
+                    }
+                    WorkerCmd::RebuildAll => {
+                        let _ = store.clear_all();
+                        sync_file_index_into_queue(
+                            &store,
+                            &file_index,
+                            &search_cfg,
+                            &intelli_cfg,
+                            &live,
+                        );
+                        did_initial_sync = true;
+                        last_file_epoch = file_index.stats().last_indexed_epoch;
+                        last_scan = Instant::now();
+                    }
+                    WorkerCmd::ScanFileIndex => {
+                        sync_file_index_into_queue(
+                            &store,
+                            &file_index,
+                            &search_cfg,
+                            &intelli_cfg,
+                            &live,
+                        );
+                        did_initial_sync = true;
+                        last_file_epoch = file_index.stats().last_indexed_epoch;
+                        last_scan = Instant::now();
+                    }
+                    WorkerCmd::NotifyPathsChanged { upserts, removals } => {
+                        let _ = store.remove_paths(&removals);
+                        let jobs = collect_eligible_jobs(upserts, &search_cfg, &intelli_cfg);
+                        if !jobs.is_empty() {
+                            let _ = store.enqueue_jobs(&jobs, intelli_cfg.max_queued_jobs);
+                        }
+                    }
+                    WorkerCmd::Shutdown => return,
+                },
+                Err(_) => {}
+            }
             continue;
         }
 
@@ -325,13 +376,12 @@ fn run_worker_loop(
             continue;
         }
 
-        // Sync from FileIndex only on initial index readiness, FileIndex epoch changes, or 30m fallback.
+        // Sync directly from user-chosen Intelli Search folders on startup or 30m fallback.
         let fi_stats = file_index.stats();
-        let should_sync = !fi_stats.is_indexing
-            && fi_stats.total_entries > 0
-            && (!did_initial_sync
-                || fi_stats.last_indexed_epoch != last_file_epoch
-                || last_scan.elapsed() >= Duration::from_secs(1800));
+        let should_sync = !did_initial_sync
+            || (fi_stats.last_indexed_epoch.is_some()
+                && fi_stats.last_indexed_epoch != last_file_epoch)
+            || last_scan.elapsed() >= Duration::from_secs(1800);
         if should_sync {
             sync_file_index_into_queue(&store, &file_index, &search_cfg, &intelli_cfg, &live);
             did_initial_sync = true;
@@ -366,7 +416,7 @@ fn run_worker_loop(
                 "Index up to date",
                 None,
             );
-            match cmd_rx.recv_timeout(Duration::from_millis(500)) {
+            match cmd_rx.recv_timeout(Duration::from_secs(2)) {
                 Ok(WorkerCmd::Shutdown) => return,
                 Ok(other) => {
                     // Push back cleanly by executing inline on next wakeup
@@ -402,8 +452,8 @@ fn run_worker_loop(
                             set_live(&live, IntelliIndexingStage::Idle, "Index cleared", None);
                         }
                         WorkerCmd::UpdateConfig { search, intelli } => {
-                            search_cfg = search;
-                            intelli_cfg = intelli;
+                            search_cfg = *search;
+                            intelli_cfg = *intelli;
                         }
                         _ => {}
                     };
@@ -429,24 +479,104 @@ fn should_yield_for_resources(cfg: &IntelliSearchConfig, sys: &SystemResourceSta
     }
 }
 
+fn collect_eligible_jobs(
+    paths: Vec<PathBuf>,
+    search_cfg: &SearchConfig,
+    intelli_cfg: &IntelliSearchConfig,
+) -> Vec<QueuedJob> {
+    paths
+        .into_iter()
+        .filter(|p| is_path_eligible(p, search_cfg, intelli_cfg))
+        .filter_map(|p| {
+            let m = std::fs::metadata(&p).ok()?;
+            if !m.is_file() {
+                return None;
+            }
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            Some(QueuedJob {
+                path: p,
+                size_bytes: m.len(),
+                modified_epoch: mtime,
+            })
+        })
+        .collect()
+}
+
 fn sync_file_index_into_queue(
     store: &IntelliStore,
-    file_index: &FileIndex,
+    _file_index: &FileIndex,
     search_cfg: &SearchConfig,
     intelli_cfg: &IntelliSearchConfig,
     live: &Arc<RwLock<WorkerLiveState>>,
 ) {
+    if intelli_cfg.indexed_directories.is_empty() {
+        if !store.list_all_indexed_paths().is_empty() {
+            let _ = store.clear_all();
+        }
+        set_live(
+            live,
+            IntelliIndexingStage::Idle,
+            "No Intelli Search folders selected",
+            Some(0),
+        );
+        return;
+    }
+
     set_live(
         live,
         IntelliIndexingStage::Discovering,
-        "Checking index state...",
+        "Scanning selected Intelli Search folders...",
         None,
     );
-    let snap = file_index.snapshot();
-    let eligible: Vec<_> = snap
-        .iter()
-        .filter(|e| !e.is_dir && is_path_eligible(&e.path, search_cfg, intelli_cfg))
-        .collect();
+
+    let max_depth = search_cfg.max_index_depth.max(1);
+    let max_discover = intelli_cfg.max_queued_jobs.max(64) * 16;
+    let mut eligible: Vec<QueuedJob> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    for root in &intelli_cfg.indexed_directories {
+        if !root.exists() {
+            continue;
+        }
+        let walker = WalkDir::new(root)
+            .follow_links(false)
+            .max_depth(max_depth)
+            .into_iter();
+        for entry in walker.flatten() {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if !is_path_eligible(path, search_cfg, intelli_cfg) || !seen.insert(path.to_path_buf())
+            {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                eligible.push(QueuedJob {
+                    path: path.to_path_buf(),
+                    size_bytes: meta.len(),
+                    modified_epoch: mtime,
+                });
+                if eligible.len() >= max_discover {
+                    break;
+                }
+            }
+        }
+        if eligible.len() >= max_discover {
+            break;
+        }
+    }
 
     if let Ok(mut g) = live.write() {
         g.total_discovered_files = eligible.len();
@@ -469,15 +599,11 @@ fn sync_file_index_into_queue(
         if !store.is_up_to_date(
             &entry.path,
             entry.size_bytes,
-            entry.modified_epoch_secs,
+            entry.modified_epoch,
             INTELLI_EXTRACTION_VERSION,
             SEMANTIC_MODEL_VERSION,
         ) {
-            to_enqueue.push(QueuedJob {
-                path: entry.path.clone(),
-                size_bytes: entry.size_bytes,
-                modified_epoch: entry.modified_epoch_secs,
-            });
+            to_enqueue.push(entry);
         }
     }
     if !to_enqueue.is_empty() {
@@ -697,6 +823,15 @@ pub fn is_path_eligible(
     search_cfg: &SearchConfig,
     intelli_cfg: &IntelliSearchConfig,
 ) -> bool {
+    if intelli_cfg.indexed_directories.is_empty()
+        || !intelli_cfg
+            .indexed_directories
+            .iter()
+            .any(|root| path.starts_with(root))
+    {
+        return false;
+    }
+
     // Reject symlinks cleanly for security & cycle prevention
     if std::fs::symlink_metadata(path)
         .map(|m| m.file_type().is_symlink())

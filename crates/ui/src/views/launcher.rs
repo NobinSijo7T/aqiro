@@ -275,7 +275,7 @@ pub fn render_launcher_view(
 
         let edit = egui::TextEdit::singleline(state.query)
             .hint_text(hint)
-            .font(FontId::new(palette.font_size + 3.0, mono_family()))
+            .font(FontId::new(17.0, mono_family()))
             .text_color(palette.ink)
             .frame(egui::Frame::NONE)
             .desired_width(input_w);
@@ -493,6 +493,15 @@ fn render_mode_switcher(
                     egui::Sense::click(),
                 );
                 let active = state.active_mode == mode;
+                resp.widget_info(|| {
+                    let mut info = egui::WidgetInfo::labeled(
+                        egui::accesskit::Role::RadioButton,
+                        ui.is_enabled(),
+                        mode.label(),
+                    );
+                    info.selected = Some(active);
+                    info
+                });
                 let text_col = if active {
                     palette.capsule_ink
                 } else if resp.hovered() {
@@ -522,7 +531,7 @@ fn render_mode_switcher(
                 format_mode_shortcut_hint(state.prev_mode_shortcut, state.next_mode_shortcut);
             ui.label(
                 RichText::new(shortcut_hint)
-                    .font(FontId::new(9.0, mono_family()))
+                    .font(FontId::new(10.5, mono_family()))
                     .color(palette.ink_muted),
             );
         },
@@ -620,7 +629,7 @@ fn render_ai_bar_controls(
     // Compact "Search the web" toggle pill (default Off)
     let web_on = state.ai_web_search;
     let (fill, fg, stroke) = if web_on {
-        (palette.terracotta, Color32::WHITE, Stroke::NONE)
+        (palette.terracotta, palette.capsule_ink, Stroke::NONE)
     } else {
         (
             palette.capsule_alt_bg,
@@ -630,7 +639,7 @@ fn render_ai_bar_controls(
     };
     let toggle_btn = egui::Button::new(
         RichText::new("SEARCH THE WEB")
-            .font(FontId::new(9.5, mono_medium_family()))
+            .font(FontId::new(10.5, mono_medium_family()))
             .color(fg),
     )
     .fill(fill)
@@ -654,7 +663,7 @@ fn render_intelli_bar_control(
 ) {
     let on = state.intelli_search_enabled;
     let (fill, fg, stroke) = if on {
-        (palette.terracotta, Color32::WHITE, Stroke::NONE)
+        (palette.terracotta, palette.capsule_ink, Stroke::NONE)
     } else {
         (
             palette.capsule_alt_bg,
@@ -668,7 +677,7 @@ fn render_intelli_bar_control(
         } else {
             "INTELLI SEARCH"
         })
-        .font(FontId::new(9.5, mono_medium_family()))
+        .font(FontId::new(10.5, mono_medium_family()))
         .color(fg),
     )
     .fill(fill)
@@ -943,7 +952,7 @@ fn render_search_engine_mode_body(
                                         ui.label(
                                             RichText::new("WEB SEARCH ENGINE")
                                                 .font(FontId::new(10.0, broad_sans_family()))
-                                                .color(palette.terracotta),
+                                                .color(palette.accent_ink),
                                         );
                                         ui.label(
                                             RichText::new(active_engine.display_name())
@@ -1085,7 +1094,7 @@ fn render_search_engine_mode_body(
                                                                     "SELECT"
                                                                 })
                                                                 .font(FontId::new(
-                                                                    9.5,
+                                                                    10.5,
                                                                     broad_sans_family(),
                                                                 ))
                                                                 .color(if is_sel {
@@ -1150,7 +1159,7 @@ fn render_ai_mode_body(
                     ui.label(
                         RichText::new("WEB GROUNDED (SERPAPI)")
                             .font(FontId::new(10.0, mono_medium_family()))
-                            .color(palette.terracotta),
+                            .color(palette.accent_ink),
                     );
                 }
 
@@ -1228,13 +1237,13 @@ fn render_ai_mode_body(
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 RichText::new(format!("TURN {:02}", idx + 1))
-                                                    .font(FontId::new(9.5, broad_sans_family()))
-                                                    .color(palette.terracotta),
+                                                    .font(FontId::new(10.5, broad_sans_family()))
+                                                    .color(palette.accent_ink),
                                             );
                                             ui.add_space(8.0);
                                             ui.label(
                                                 RichText::new(&turn.model)
-                                                    .font(FontId::new(9.5, mono_family()))
+                                                    .font(FontId::new(10.5, mono_family()))
                                                     .color(palette.ink_muted),
                                             );
                                             if turn.web_grounded {
@@ -1242,10 +1251,10 @@ fn render_ai_mode_body(
                                                 ui.label(
                                                     RichText::new("WEB SEARCH")
                                                         .font(FontId::new(
-                                                            9.5,
+                                                            10.5,
                                                             mono_medium_family(),
                                                         ))
-                                                        .color(palette.terracotta),
+                                                        .color(palette.accent_ink),
                                                 );
                                             }
                                             ui.with_layout(
@@ -1283,7 +1292,7 @@ fn render_ai_mode_body(
                                         egui::Label::new(
                                             RichText::new("Searching the web via SerpAPI...")
                                                 .font(FontId::new(12.0, mono_medium_family()))
-                                                .color(palette.terracotta),
+                                                .color(palette.accent_ink),
                                         )
                                         .wrap(),
                                     );
@@ -1397,7 +1406,7 @@ fn render_ai_mode_body(
                                         ui.label(
                                             RichText::new("Streaming...")
                                                 .font(FontId::new(10.5, mono_family()))
-                                                .color(palette.terracotta),
+                                                .color(palette.accent_ink),
                                         );
                                     }
                                 }
@@ -1870,8 +1879,8 @@ fn render_result_row(
             to_color32_opaque(palette.tokens.result.selected),
             to_color32_opaque(palette.tokens.result.title),
             to_color32_opaque(palette.tokens.result.description),
-            to_color32_opaque(palette.tokens.accent.primary),
-            to_color32_opaque(palette.tokens.accent.primary),
+            palette.accent_ink,
+            palette.accent_ink,
             true,
         )
     } else if resp.hovered() {
@@ -1880,7 +1889,7 @@ fn render_result_row(
             to_color32_opaque(palette.tokens.result.title),
             to_color32_opaque(palette.tokens.result.description),
             palette.ink,
-            palette.accent,
+            palette.accent_ink,
             false,
         )
     } else {
@@ -1889,7 +1898,7 @@ fn render_result_row(
             to_color32_opaque(palette.tokens.result.title),
             to_color32_opaque(palette.tokens.result.description),
             palette.ink_muted,
-            palette.accent,
+            palette.accent_ink,
             false,
         )
     };
@@ -1951,7 +1960,7 @@ fn render_result_row(
         egui::pos2(right_limit, row_rect.bottom()),
     );
 
-    let title_size = (palette.font_size + 4.0).clamp(14.5, 22.0);
+    let title_size = 18.0;
     let title_job = build_highlighted_job(
         &item.title,
         &item.title_match_indices,
@@ -1972,7 +1981,7 @@ fn render_result_row(
     );
 
     if density == LayoutDensity::Expanded {
-        let sub_size = (palette.font_size - 3.0).clamp(9.5, 14.5);
+        let sub_size = 11.0;
         let sub_galley = ui.painter().layout_no_wrap(
             truncate_middle(&item.description, 64),
             FontId::new(sub_size, mono_family()),
@@ -1991,8 +2000,8 @@ fn render_result_row(
                 egui::pos2(row_rect.right() - 44.0, row_rect.center().y),
                 egui::Align2::RIGHT_CENTER,
                 badge,
-                FontId::new(9.5, mono_medium_family()),
-                to_color32_opaque(palette.tokens.accent.primary),
+                FontId::new(10.5, mono_medium_family()),
+                palette.accent_ink,
             );
         }
         paint_northeast_arrow(
@@ -2006,8 +2015,8 @@ fn render_result_row(
             egui::pos2(row_rect.right() - 20.0, row_rect.center().y),
             egui::Align2::RIGHT_CENTER,
             badge,
-            FontId::new(9.5, mono_medium_family()),
-            palette.accent,
+            FontId::new(10.5, mono_medium_family()),
+            palette.accent_ink,
         );
     } else {
         ui.painter().text(
@@ -2158,8 +2167,8 @@ fn render_preview_and_actions(
                                         .show(ui, |ui| {
                                             ui.label(
                                                 RichText::new(badge)
-                                                    .font(FontId::new(9.5, mono_medium_family()))
-                                                    .color(palette.accent),
+                                                    .font(FontId::new(10.5, mono_medium_family()))
+                                                    .color(palette.accent_ink),
                                             );
                                         });
                                 }
@@ -2425,6 +2434,13 @@ fn render_capsule_button(
 
 fn render_close_button(ui: &mut egui::Ui, palette: &ThemePalette) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), egui::Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::accesskit::Role::Button,
+            ui.is_enabled(),
+            "Close launcher",
+        )
+    });
     let fill = if resp.hovered() {
         palette.canvas_hover
     } else {

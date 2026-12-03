@@ -1,5 +1,5 @@
 use crate::pir::{PirError, PirModel, Tensor};
-use image::{DynamicImage, GenericImageView, RgbImage, imageops::FilterType};
+use image::{GenericImageView, RgbImage, imageops::FilterType};
 use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
@@ -57,12 +57,33 @@ impl PpOcrEngine {
         height: u32,
     ) -> Result<OcrOutput, PirError> {
         let t0 = Instant::now();
-        let Some(img_buf) = image::RgbaImage::from_raw(width, height, rgba.to_vec()) else {
+        let Some(pixel_count) = (width as usize).checked_mul(height as usize) else {
             return Err(PirError::Runtime(format!(
                 "invalid RGBA buffer for {width}x{height}"
             )));
         };
-        let rgb = DynamicImage::ImageRgba8(img_buf).to_rgb8();
+        let Some(rgba_len) = pixel_count.checked_mul(4) else {
+            return Err(PirError::Runtime(format!(
+                "invalid RGBA buffer for {width}x{height}"
+            )));
+        };
+        let Some(rgb_len) = pixel_count.checked_mul(3) else {
+            return Err(PirError::Runtime(format!(
+                "invalid RGBA buffer for {width}x{height}"
+            )));
+        };
+        if rgba.len() != rgba_len {
+            return Err(PirError::Runtime(format!(
+                "invalid RGBA buffer for {width}x{height}"
+            )));
+        }
+        let mut rgb_data = Vec::with_capacity(rgb_len);
+        for pixel in rgba.chunks_exact(4) {
+            rgb_data.extend_from_slice(&pixel[..3]);
+        }
+        let rgb = RgbImage::from_raw(width, height, rgb_data).ok_or_else(|| {
+            PirError::Runtime(format!("invalid RGBA buffer for {width}x{height}"))
+        })?;
         self.recognize_rgb(&rgb, t0)
     }
 

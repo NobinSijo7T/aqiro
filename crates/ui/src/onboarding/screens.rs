@@ -115,6 +115,7 @@ pub enum OnboardingCommand {
     SaveSerpApiKey(String),
     TestSerpApiConnection,
     OpenUrl(String),
+    BrowseIntelliFolder,
     SelectTheme(String),
     PreviewTheme(Option<String>),
     ToggleAdaptive(bool),
@@ -133,6 +134,7 @@ pub struct OnboardingState {
     pub shortcut_feedback: Option<(bool, String)>,
     pub mode_shortcut_feedback: Option<(bool, String)>,
     pub custom_folder_input: String,
+    pub custom_intelli_folder_input: String,
     pub exclude_folder_input: String,
     pub preview_theme_id: Option<String>,
 }
@@ -149,6 +151,7 @@ impl OnboardingState {
             shortcut_feedback: None,
             mode_shortcut_feedback: None,
             custom_folder_input: String::new(),
+            custom_intelli_folder_input: String::new(),
             exclude_folder_input: String::new(),
             preview_theme_id: None,
         }
@@ -898,7 +901,7 @@ fn render_startup_screen(
                                 ui.label(
                                     RichText::new(config.hotkeys.toggle_launcher.to_ascii_uppercase())
                                         .font(FontId::new(11.5, mono_medium_family()))
-                                        .color(palette.terracotta),
+                                        .color(palette.accent_ink),
                                 );
                             });
                         });
@@ -981,17 +984,84 @@ fn render_search_scope_screen(
                 {
                     cmds.push(OnboardingCommand::SaveProgress);
                 }
-                cols[0].add_space(8.0);
+                cols[0].add_space(12.0);
                 cols[0].label(
-                    RichText::new("Planned in upcoming milestones:")
-                        .font(FontId::new(11.0, mono_medium_family()))
+                    RichText::new("INTELLI SEARCH FOLDERS (OCR & SEMANTIC)")
+                        .font(FontId::new(10.5, broad_sans_family()))
                         .color(palette.ink_muted),
                 );
-                cols[0].label(
-                    RichText::new("  Document full-text & OCR (Milestone 3)\n  Clipboard history (Milestone 4)")
-                        .font(FontId::new(11.0, mono_family()))
+                cols[0].add_space(4.0);
+                if cols[0]
+                    .checkbox(
+                        &mut config.intelli.enabled,
+                        "Enable Intelli Search (OCR, PDFs & semantic content)",
+                    )
+                    .changed()
+                {
+                    cmds.push(OnboardingCommand::SaveProgress);
+                }
+                cols[0].add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Select only folders that need content/OCR search to keep RAM very low (~100–150 MB).",
+                        )
+                        .font(FontId::new(10.5, mono_family()))
                         .color(palette.ink_muted),
+                    )
+                    .wrap(),
                 );
+                cols[0].add_space(6.0);
+                let mut rm_intelli = None;
+                for (idx, dir) in config.intelli.indexed_directories.iter().enumerate() {
+                    cols[0].horizontal(|ui| {
+                        ui.label(
+                            RichText::new(dir.display().to_string())
+                                .font(FontId::new(11.0, mono_family()))
+                                .color(palette.ink),
+                        );
+                        if render_small_capsule(ui, palette, "REMOVE").clicked() {
+                            rm_intelli = Some(idx);
+                        }
+                    });
+                }
+                if let Some(idx) = rm_intelli {
+                    config.intelli.indexed_directories.remove(idx);
+                    cmds.push(OnboardingCommand::SaveProgress);
+                }
+                cols[0].horizontal_wrapped(|ui| {
+                    for (label, path) in aqiro_core::suggested_intelli_folders() {
+                        if !config.intelli.indexed_directories.contains(&path)
+                            && render_small_capsule(ui, palette, &format!("+ {label}")).clicked()
+                        {
+                            config.intelli.indexed_directories.push(path);
+                            config.intelli.enabled = true;
+                            cmds.push(OnboardingCommand::SaveProgress);
+                        }
+                    }
+                    if render_small_capsule(ui, palette, "BROWSE...").clicked() {
+                        cmds.push(OnboardingCommand::BrowseIntelliFolder);
+                    }
+                });
+                cols[0].add_space(4.0);
+                cols[0].horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.custom_intelli_folder_input)
+                            .hint_text("Add OCR/semantic folder path...")
+                            .font(FontId::new(11.5, mono_family()))
+                            .desired_width(210.0),
+                    );
+                    if render_small_capsule(ui, palette, "ADD").clicked()
+                        && let Some(p) =
+                            aqiro_core::normalize_folder_input(&state.custom_intelli_folder_input)
+                    {
+                        if !config.intelli.indexed_directories.contains(&p) {
+                            config.intelli.indexed_directories.push(p);
+                            config.intelli.enabled = true;
+                        }
+                        state.custom_intelli_folder_input.clear();
+                        cmds.push(OnboardingCommand::SaveProgress);
+                    }
+                });
 
                 cols[1].label(
                     RichText::new("INDEXED LOCATIONS (OPT-IN)")
@@ -1084,7 +1154,7 @@ fn render_search_scope_screen(
                     "Your searches and indexed content stay on your device. Indexing begins only after you click Launch AQIRO.",
                 )
                 .font(FontId::new(11.5, mono_medium_family()))
-                .color(palette.terracotta),
+                .color(palette.accent_ink),
             );
         });
     });
@@ -1545,7 +1615,7 @@ fn render_web_grounding_screen(
                     ui.label(
                         RichText::new("COMPLETELY OPTIONAL — NEVER HIDES ERRORS")
                             .font(FontId::new(10.5, broad_sans_family()))
-                            .color(palette.terracotta),
+                            .color(palette.accent_ink),
                     );
                     ui.add_space(4.0);
                     ui.label(
@@ -1705,7 +1775,7 @@ fn render_search_modes_screen(
                                 ui.label(
                                     RichText::new("  →  ")
                                         .font(FontId::new(13.0, mono_medium_family()))
-                                        .color(palette.terracotta),
+                                        .color(palette.accent_ink),
                                 );
                             }
                             let is_def = config.default_search_mode == *mode;
@@ -2157,7 +2227,11 @@ fn render_ready_screen(
                     ("PROVIDERS", prov_summary.as_str()),
                     (
                         "INDEXED FOLDERS",
-                        &format!("{} directories", config.search.indexed_directories.len()),
+                        &format!(
+                            "{} search / {} intelli",
+                            config.search.indexed_directories.len(),
+                            config.intelli.indexed_directories.len()
+                        ),
                     ),
                 ] {
                     ui.horizontal(|ui| {
@@ -2204,7 +2278,7 @@ fn render_ready_screen(
                                         config.hotkeys.toggle_launcher.to_ascii_uppercase(),
                                     )
                                     .font(FontId::new(10.5, mono_medium_family()))
-                                    .color(palette.terracotta),
+                                    .color(palette.accent_ink),
                                 );
                             });
                         });
@@ -2253,7 +2327,7 @@ fn render_ready_screen(
                                 ui.label(
                                     RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
                                         .font(FontId::new(11.0, mono_family()))
-                                        .color(palette.terracotta),
+                                        .color(palette.accent_ink),
                                 );
                             });
                         });

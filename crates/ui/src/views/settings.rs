@@ -7,7 +7,7 @@ use crate::views::theme_studio::{
 };
 use aqiro_core::{
     AiProviderKind, AppConfig, IntelliStatsSnapshot, LayoutDensity, PerformanceProfile, SearchMode,
-    WebSearchEngine,
+    WebSearchEngine, normalize_folder_input, suggested_intelli_folders,
 };
 use aqiro_indexer::IndexStats;
 use aqiro_theme::ThemeRegistry;
@@ -64,6 +64,7 @@ pub enum SettingsCommand {
     IntelliRebuild,
     IntelliClearIndex,
     IntelliUnloadModels,
+    BrowseIntelliFolder,
 }
 
 pub struct SettingsViewState<'a> {
@@ -71,6 +72,7 @@ pub struct SettingsViewState<'a> {
     pub tab: &'a mut SettingsTab,
     pub new_dir_input: &'a mut String,
     pub new_excl_input: &'a mut String,
+    pub new_intelli_dir_input: &'a mut String,
     pub new_intelli_ext_input: &'a mut String,
     pub confirm_rebuild_intelli: &'a mut bool,
     pub index_stats: &'a IndexStats,
@@ -146,49 +148,55 @@ pub fn render_settings_view(
     ui.add_space(10.0);
 
     // Tab Switcher
-    ui.horizontal(|ui| {
-        ui.add_space(24.0);
-        egui::Frame::new()
-            .fill(palette.capsule_alt_bg)
-            .stroke(palette.hairline_stroke())
-            .corner_radius(palette.capsule_radius)
-            .inner_margin(Margin::symmetric(3, 3))
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                for (t, label) in [
-                    (SettingsTab::Appearance, "APPEARANCE"),
-                    (SettingsTab::Layout, "LAYOUT"),
-                    (SettingsTab::Search, "SEARCH"),
-                    (SettingsTab::Performance, "PERFORMANCE"),
-                    (SettingsTab::Ai, "AI & WEB"),
-                    (SettingsTab::Behavior, "SHORTCUTS & BEHAVIOR"),
-                ] {
-                    let active = *tab == t;
-                    let fill = if active {
-                        palette.capsule_bg
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let text_col = if active {
-                        palette.capsule_ink
-                    } else {
-                        palette.capsule_alt_ink
-                    };
-                    let btn = egui::Button::new(
-                        RichText::new(label)
-                            .font(FontId::new(10.5, mono_medium_family()))
-                            .color(text_col),
-                    )
-                    .fill(fill)
-                    .stroke(Stroke::NONE)
+    egui::ScrollArea::horizontal()
+        .id_salt("settings_tabs")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                egui::Frame::new()
+                    .fill(palette.capsule_alt_bg)
+                    .stroke(palette.hairline_stroke())
                     .corner_radius(palette.capsule_radius)
-                    .min_size(Vec2::new(76.0, 26.0));
-                    if ui.add(btn).clicked() {
-                        *tab = t;
-                    }
-                }
+                    .inner_margin(Margin::symmetric(3, 3))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for (t, label) in [
+                            (SettingsTab::Appearance, "APPEARANCE"),
+                            (SettingsTab::Layout, "LAYOUT"),
+                            (SettingsTab::Search, "SEARCH"),
+                            (SettingsTab::Performance, "PERFORMANCE"),
+                            (SettingsTab::Ai, "AI & WEB"),
+                            (SettingsTab::Behavior, "SHORTCUTS & BEHAVIOR"),
+                        ] {
+                            let active = *tab == t;
+                            let fill = if active {
+                                palette.capsule_bg
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let text_col = if active {
+                                palette.capsule_ink
+                            } else {
+                                palette.capsule_alt_ink
+                            };
+                            let btn = egui::Button::new(
+                                RichText::new(label)
+                                    .font(FontId::new(10.5, mono_medium_family()))
+                                    .color(text_col),
+                            )
+                            .fill(fill)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(palette.capsule_radius)
+                            .min_size(Vec2::new(76.0, 26.0));
+                            if ui.add(btn).clicked() {
+                                *tab = t;
+                            }
+                        }
+                    });
+                ui.add_space(24.0);
             });
-    });
+        });
 
     ui.add_space(10.0);
     draw_hairline(ui, palette.rule);
@@ -225,6 +233,7 @@ pub fn render_settings_view(
                             state.config,
                             state.new_dir_input,
                             state.new_excl_input,
+                            state.new_intelli_dir_input,
                             state.new_intelli_ext_input,
                             state.confirm_rebuild_intelli,
                             state.index_stats,
@@ -357,6 +366,7 @@ fn render_search_tab(
     config: &mut AppConfig,
     new_dir_input: &mut String,
     new_excl_input: &mut String,
+    new_intelli_dir_input: &mut String,
     new_intelli_ext_input: &mut String,
     confirm_rebuild_intelli: &mut bool,
     index_stats: &IndexStats,
@@ -627,6 +637,7 @@ fn render_search_tab(
         ui,
         palette,
         config,
+        new_intelli_dir_input,
         new_intelli_ext_input,
         confirm_rebuild_intelli,
         intelli_stats,
@@ -634,10 +645,12 @@ fn render_search_tab(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_intelli_indexing_section(
     ui: &mut egui::Ui,
     palette: &ThemePalette,
     config: &mut AppConfig,
+    new_intelli_dir_input: &mut String,
     new_intelli_ext_input: &mut String,
     confirm_rebuild_intelli: &mut bool,
     intelli_stats: Option<&IntelliStatsSnapshot>,
@@ -661,6 +674,83 @@ fn render_intelli_indexing_section(
         &mut config.intelli.background_indexing_enabled,
         "Background Content Indexing (ahead of time)",
     );
+
+    ui.add_space(10.0);
+    ui.label(
+        RichText::new("INTELLI SEARCH FOLDERS (OCR & SEMANTIC)")
+            .font(FontId::new(11.0, broad_sans_family()))
+            .color(palette.ink_muted),
+    );
+    ui.label(
+        RichText::new(
+            "Only files inside these folders are extracted for OCR, PDF text, and semantic embeddings. Keep this list focused for ~100–150 MB RAM.",
+        )
+        .font(FontId::new(10.5, mono_family()))
+        .color(palette.ink_muted),
+    );
+    ui.add_space(4.0);
+    if config.intelli.indexed_directories.is_empty() {
+        ui.label(
+            RichText::new("No folders selected yet — background OCR & semantic models stay unloaded (minimal RAM).")
+                .font(FontId::new(11.0, mono_family()))
+                .color(palette.accent_ink),
+        );
+    }
+    let mut rm_intelli_dir = None;
+    for (idx, dir) in config.intelli.indexed_directories.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(dir.display().to_string())
+                    .font(FontId::new(12.0, mono_family()))
+                    .color(palette.ink),
+            );
+            if render_capsule(ui, palette, "REMOVE", false).clicked() {
+                rm_intelli_dir = Some(idx);
+            }
+        });
+    }
+    if let Some(idx) = rm_intelli_dir {
+        config.intelli.indexed_directories.remove(idx);
+    }
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        for (label, path) in suggested_intelli_folders() {
+            if !config.intelli.indexed_directories.contains(&path)
+                && render_capsule(
+                    ui,
+                    palette,
+                    &format!("+ {}", label.to_ascii_uppercase()),
+                    false,
+                )
+                .clicked()
+            {
+                config.intelli.indexed_directories.push(path);
+            }
+        }
+        if render_capsule(ui, palette, "BROWSE FOLDER", false).clicked() {
+            cmds.push(SettingsCommand::BrowseIntelliFolder);
+        }
+    });
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let dir_resp = underlined_input(
+            ui,
+            palette,
+            new_intelli_dir_input,
+            "Add Intelli folder path (e.g. ~/Documents/Notes)...",
+            300.0,
+        );
+        let enter_dir = dir_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        ui.add_space(8.0);
+        if (enter_dir || render_capsule(ui, palette, "ADD INTELLI PATH", true).clicked())
+            && let Some(p) = normalize_folder_input(new_intelli_dir_input)
+        {
+            if !config.intelli.indexed_directories.contains(&p) {
+                config.intelli.indexed_directories.push(p);
+            }
+            new_intelli_dir_input.clear();
+        }
+    });
 
     ui.add_space(10.0);
     if let Some(stats) = intelli_stats {
@@ -692,7 +782,7 @@ fn render_intelli_indexing_section(
                     }
                 ))
                 .font(FontId::new(10.5, mono_family()))
-                .color(palette.accent),
+                .color(palette.accent_ink),
             );
         }
     }

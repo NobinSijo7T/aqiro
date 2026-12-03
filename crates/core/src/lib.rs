@@ -18,7 +18,7 @@ pub use config::{
 pub use error::{CoreError, Result};
 pub use intelli::{
     INTELLI_EXTRACTION_VERSION, IntelliFailureRecord, IntelliIndexingStage, IntelliSearchConfig,
-    IntelliStatsSnapshot, PerformanceProfile,
+    IntelliStatsSnapshot, PerformanceProfile, normalize_folder_input, suggested_intelli_folders,
 };
 pub use logging::{
     DEFAULT_MAX_LOG_BYTES, DEFAULT_MAX_LOG_FILES, LogSinkWriter, RotatingLogFile,

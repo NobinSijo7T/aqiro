@@ -28,9 +28,10 @@ use aqiro_platform::{
     OsSecretStore, SecretId, SecretStore, StartupRegistrationState, WallpaperDescriptor,
     WallpaperWatcherHandle, apply_native_window_effects, available_wallpaper_monitors,
     build_wallpaper_source_key, execute_action, install_desktop_shortcut_binding,
-    mask_secret_preview, normalize_shortcut_spec, parse_hotkey_string, pick_wallpaper_image_file,
-    prefers_reduced_motion, query_current_wallpaper, query_launch_at_login, register_global_hotkey,
-    set_launch_at_login, shortcuts_conflict, start_wallpaper_watcher,
+    mask_secret_preview, normalize_shortcut_spec, parse_hotkey_string, pick_directory_path,
+    pick_wallpaper_image_file, prefers_reduced_motion, query_current_wallpaper,
+    query_launch_at_login, register_global_hotkey, set_launch_at_login, shortcuts_conflict,
+    start_wallpaper_watcher, trim_process_memory,
 };
 use aqiro_providers::{AppProvider, provider_for_engine};
 use aqiro_search::{SearchEngine, SearchResponse};
@@ -93,6 +94,47 @@ type PaletteExtractMsg = (
     bool,
 );
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingPicker {
+    Folder { from_onboarding: bool },
+    Image,
+}
+
+struct PickerSendGuard<T> {
+    tx: Option<Sender<T>>,
+    fallback: Option<T>,
+    ctx: egui::Context,
+}
+
+impl<T> PickerSendGuard<T> {
+    fn new(tx: Sender<T>, fallback: T, ctx: egui::Context) -> Self {
+        Self {
+            tx: Some(tx),
+            fallback: Some(fallback),
+            ctx,
+        }
+    }
+
+    fn finish(mut self, value: T) {
+        if let Some(tx) = self.tx.take() {
+            self.fallback = None;
+            let _ = tx.send(value);
+            self.ctx.request_repaint();
+        }
+    }
+}
+
+impl<T> Drop for PickerSendGuard<T> {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take()
+            && let Some(fallback) = self.fallback.take()
+        {
+            let _ = tx.send(fallback);
+            self.ctx.request_repaint();
+        }
+    }
+}
+
 type OcrResultMsg = (i64, u64, Result<String, String>);
 
 struct PendingConfirmation {
@@ -144,6 +186,10 @@ pub struct LauncherApp {
     palette_extract_rx: Receiver<PaletteExtractMsg>,
     image_pick_tx: Sender<Option<PathBuf>>,
     image_pick_rx: Receiver<Option<PathBuf>>,
+    folder_pick_tx: Sender<(bool, Option<PathBuf>)>,
+    folder_pick_rx: Receiver<(bool, Option<PathBuf>)>,
+    folder_browsing: bool,
+    pending_picker: Option<PendingPicker>,
     active_extracted_palette: Option<(String, String, ExtractedWallpaperPalette)>,
     theme_anim_active: bool,
     last_resolved_theme_key: Option<String>,
@@ -174,6 +220,7 @@ pub struct LauncherApp {
     preview_cache_image: Option<TextureHandle>,
     new_dir_input: String,
     new_excl_input: String,
+    new_intelli_dir_input: String,
     new_intelli_ext_input: String,
     confirm_rebuild_intelli: bool,
 
@@ -234,9 +281,15 @@ impl LauncherApp {
         let hotkey_handle = register_global_hotkey(&config.hotkeys.toggle_launcher);
         let reduced_motion_os = prefers_reduced_motion();
         let file_watcher = if !launch.start_in_onboarding && config.search.enable_file_provider {
+            let mut watch_cfg = config.search.clone();
+            for p in &config.intelli.indexed_directories {
+                if !watch_cfg.indexed_directories.contains(p) {
+                    watch_cfg.indexed_directories.push(p.clone());
+                }
+            }
             LiveFileWatcher::start_with_intelli(
                 file_index.clone(),
-                config.search.clone(),
+                watch_cfg,
                 Some(intelli_worker.clone()),
             )
         } else {
@@ -268,6 +321,7 @@ impl LauncherApp {
         let theme_manager = ThemeManager::new(theme_registry);
         let (palette_extract_tx, palette_extract_rx) = channel();
         let (image_pick_tx, image_pick_rx) = channel();
+        let (folder_pick_tx, folder_pick_rx) = channel();
         let (clipboard_tx, clipboard_rx) = channel();
         let (ocr_tx, ocr_rx) = channel();
         let paths = AppConfig::paths();
@@ -379,6 +433,10 @@ impl LauncherApp {
             palette_extract_rx,
             image_pick_tx,
             image_pick_rx,
+            folder_pick_tx,
+            folder_pick_rx,
+            folder_browsing: false,
+            pending_picker: None,
             active_extracted_palette: None,
             theme_anim_active: false,
             last_resolved_theme_key: None,
@@ -409,6 +467,7 @@ impl LauncherApp {
             preview_cache_image: None,
             new_dir_input: String::new(),
             new_excl_input: String::new(),
+            new_intelli_dir_input: String::new(),
             new_intelli_ext_input: String::new(),
             confirm_rebuild_intelli: false,
             brand_assets: BrandAssets::default(),
@@ -507,7 +566,114 @@ impl LauncherApp {
         } else {
             self.pending_confirm = None;
             self.show_actions_drawer = false;
+            self.results.clear();
+            self.preview_cache_path = None;
+            self.preview_cache_text = None;
+            self.preview_cache_image = None;
+            self.clipboard_thumbnails.clear();
+            if self.app_icons.len() > 32 {
+                self.app_icons.clear();
+                self.icon_requested.clear();
+            }
+            if self.screen != ActiveScreen::Onboarding {
+                self.brand_assets.release_onboarding_bg();
+            }
+            trim_process_memory();
         }
+    }
+
+    fn restore_window_level_if_idle(&self, ctx: &egui::Context) {
+        if !self.folder_browsing
+            && !self.theme_studio_ui.adaptive_browsing
+            && self.pending_picker.is_none()
+        {
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+            if self.is_visible {
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            }
+        }
+    }
+
+    fn begin_picker_launch(&mut self, ctx: &egui::Context, picker: PendingPicker) {
+        if self.pending_picker.is_some() {
+            return;
+        }
+        match picker {
+            PendingPicker::Folder { .. } => {
+                if self.folder_browsing {
+                    return;
+                }
+                self.folder_browsing = true;
+                self.set_status("Opening folder picker...");
+            }
+            PendingPicker::Image => {
+                if self.theme_studio_ui.adaptive_browsing {
+                    return;
+                }
+                self.theme_studio_ui.adaptive_browsing = true;
+            }
+        }
+        // Lower AlwaysOnTop before spawning the native dialog so it cannot open behind AQIRO.
+        self.pending_picker = Some(picker);
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+        ctx.request_repaint();
+    }
+
+    fn flush_pending_picker(&mut self, ctx: &egui::Context) {
+        let Some(picker) = self.pending_picker.take() else {
+            return;
+        };
+        match picker {
+            PendingPicker::Folder { from_onboarding } => {
+                let guard = PickerSendGuard::new(
+                    self.folder_pick_tx.clone(),
+                    (from_onboarding, None),
+                    ctx.clone(),
+                );
+                if let Err(err) = std::thread::Builder::new()
+                    .name("aqiro-folder-picker".to_string())
+                    .spawn(move || {
+                        let picked = pick_directory_path("Select Folder for Intelli Search");
+                        guard.finish((from_onboarding, picked));
+                    })
+                {
+                    tracing::warn!(%err, "failed to spawn folder picker thread");
+                    self.folder_browsing = false;
+                    self.restore_window_level_if_idle(ctx);
+                    self.set_status("Could not open folder picker");
+                }
+            }
+            PendingPicker::Image => {
+                let guard = PickerSendGuard::new(self.image_pick_tx.clone(), None, ctx.clone());
+                if let Err(err) = std::thread::Builder::new()
+                    .name("aqiro-image-picker".to_string())
+                    .spawn(move || {
+                        let picked = pick_wallpaper_image_file();
+                        guard.finish(picked);
+                    })
+                {
+                    tracing::warn!(%err, "failed to spawn image picker thread");
+                    self.theme_studio_ui.adaptive_browsing = false;
+                    self.restore_window_level_if_idle(ctx);
+                    self.theme_studio_ui.adaptive_status =
+                        "Could not open image picker".to_string();
+                }
+            }
+        }
+    }
+
+    fn spawn_folder_picker(&mut self, ctx: &egui::Context, from_onboarding: bool) {
+        self.begin_picker_launch(ctx, PendingPicker::Folder { from_onboarding });
+    }
+
+    fn watch_search_config(&self) -> aqiro_core::SearchConfig {
+        let mut cfg = self.config.search.clone();
+        for p in &self.config.intelli.indexed_directories {
+            if !cfg.indexed_directories.contains(p) {
+                cfg.indexed_directories.push(p.clone());
+            }
+        }
+        cfg
     }
 
     fn effective_appearance_config(&self) -> AppearanceConfig {
@@ -747,19 +913,7 @@ impl LauncherApp {
                 self.refresh_wallpaper_palette(ctx, false);
             }
             ThemeStudioCommand::BrowseManualWallpaper => {
-                if !self.theme_studio_ui.adaptive_browsing {
-                    self.theme_studio_ui.adaptive_browsing = true;
-                    let tx = self.image_pick_tx.clone();
-                    let ctx_clone = ctx.clone();
-                    std::thread::Builder::new()
-                        .name("aqiro-image-picker".to_string())
-                        .spawn(move || {
-                            let picked = pick_wallpaper_image_file();
-                            let _ = tx.send(picked);
-                            ctx_clone.request_repaint();
-                        })
-                        .ok();
-                }
+                self.begin_picker_launch(ctx, PendingPicker::Image);
             }
             ThemeStudioCommand::LoadManualWallpaper(raw_path) => {
                 let p = normalize_manual_image_path(&raw_path);
@@ -1534,19 +1688,22 @@ impl LauncherApp {
         }
         if self.config.search.enable_file_provider {
             self.file_index.spawn_rebuild(self.config.search.clone());
+            let watch_cfg = self.watch_search_config();
             if let Some(w) = &self.file_watcher {
-                w.reconfigure(&self.config.search.indexed_directories);
+                w.reconfigure(&watch_cfg.indexed_directories);
             } else {
                 self.file_watcher = LiveFileWatcher::start_with_intelli(
                     self.file_index.clone(),
-                    self.config.search.clone(),
+                    watch_cfg,
                     Some(self.intelli_worker.clone()),
                 );
             }
         }
         self.intelli_worker
             .update_config(self.config.search.clone(), self.config.intelli.clone());
-        if self.config.intelli.background_indexing_enabled {
+        if self.config.intelli.background_indexing_enabled
+            && !self.config.intelli.indexed_directories.is_empty()
+        {
             self.intelli_worker.request_scan();
         }
 
@@ -1788,18 +1945,64 @@ impl LauncherApp {
         }
 
         let mut pending_manual_pick: Option<PathBuf> = None;
+        let mut image_picker_closed = false;
         while let Ok(picked) = self.image_pick_rx.try_recv() {
             self.theme_studio_ui.adaptive_browsing = false;
+            image_picker_closed = true;
             theme_updated = true;
             if let Some(p) = picked {
                 pending_manual_pick = Some(p);
             }
+        }
+        if image_picker_closed {
+            self.restore_window_level_if_idle(ctx);
         }
         if let Some(p) = pending_manual_pick {
             self.handle_theme_studio_command(
                 ctx,
                 ThemeStudioCommand::LoadManualWallpaper(p.display().to_string()),
             );
+        }
+
+        let mut picked_folders = Vec::new();
+        let mut folder_picker_closed = false;
+        while let Ok((_from_onboarding, opt_path)) = self.folder_pick_rx.try_recv() {
+            self.folder_browsing = false;
+            folder_picker_closed = true;
+            if let Some(path) = opt_path {
+                picked_folders.push(path);
+            }
+            ctx.request_repaint();
+        }
+        if folder_picker_closed {
+            self.restore_window_level_if_idle(ctx);
+        }
+        if !picked_folders.is_empty() {
+            let mut added = false;
+            let mut already_present = false;
+            let mut invalid = false;
+            for path in picked_folders {
+                if !path.is_dir() {
+                    invalid = true;
+                    continue;
+                }
+                if !self.config.intelli.indexed_directories.contains(&path) {
+                    self.config.intelli.indexed_directories.push(path);
+                    self.config.intelli.enabled = true;
+                    added = true;
+                } else {
+                    already_present = true;
+                }
+            }
+            if added {
+                let _ = self.config.save();
+                self.sync_after_settings_edit(ctx);
+                self.set_status("Added folder to Intelli Search");
+            } else if already_present {
+                self.set_status("Folder already indexed for Intelli Search");
+            } else if invalid {
+                self.set_status("Selected path is not an accessible folder");
+            }
         }
 
         if ai_updated || theme_updated {
@@ -1945,12 +2148,13 @@ impl LauncherApp {
             self.applied_index_snapshot = cur_snapshot;
             if self.config.search.enable_file_provider {
                 self.file_index.spawn_rebuild(self.config.search.clone());
+                let watch_cfg = self.watch_search_config();
                 if let Some(w) = &self.file_watcher {
-                    w.reconfigure(&self.config.search.indexed_directories);
+                    w.reconfigure(&watch_cfg.indexed_directories);
                 } else {
                     self.file_watcher = LiveFileWatcher::start_with_intelli(
                         self.file_index.clone(),
-                        self.config.search.clone(),
+                        watch_cfg,
                         Some(self.intelli_worker.clone()),
                     );
                 }
@@ -1962,6 +2166,12 @@ impl LauncherApp {
         }
         if self.config.intelli != self.applied_intelli_config {
             self.applied_intelli_config = self.config.intelli.clone();
+            if self.config.search.enable_file_provider {
+                let watch_cfg = self.watch_search_config();
+                if let Some(w) = &self.file_watcher {
+                    w.reconfigure(&watch_cfg.indexed_directories);
+                }
+            }
             self.intelli_worker
                 .update_config(self.config.search.clone(), self.config.intelli.clone());
         }
@@ -2062,6 +2272,7 @@ impl eframe::App for LauncherApp {
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_background_events(ctx);
+        self.flush_pending_picker(ctx);
 
         // Support dragging a wallpaper image onto Settings -> Appearance
         if self.screen == ActiveScreen::Settings && self.settings_tab == SettingsTab::Appearance {
@@ -2090,14 +2301,15 @@ impl eframe::App for LauncherApp {
 
         // Wake up periodically for hotkey/tray/IPC events even while window is hidden;
         // stream AI responses or animate theme transitions smoothly at ~60Hz while active.
-        if self.ai_state.is_streaming()
-            || self.ai_state.models_loading
-            || self.theme_anim_active
-            || self.ocr_busy_id.is_some()
+        if self.is_visible
+            && (self.ai_state.is_streaming()
+                || self.ai_state.models_loading
+                || self.theme_anim_active
+                || self.ocr_busy_id.is_some())
         {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else {
-            ctx.request_repaint_after(Duration::from_millis(100));
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
 
         if let Some(deadline) = self.debounce_deadline
@@ -2139,6 +2351,12 @@ impl eframe::App for LauncherApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if !self.is_visible {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |_| {});
+            return;
+        }
         let ctx = ui.ctx().clone();
         let system_is_dark = ctx.system_theme() == Some(egui::Theme::Dark);
         let palette = self.build_current_palette(&ctx);
@@ -2309,6 +2527,9 @@ impl eframe::App for LauncherApp {
                                 OnboardingCommand::OpenUrl(url) => {
                                     self.open_external_url(&ctx, url);
                                 }
+                                OnboardingCommand::BrowseIntelliFolder => {
+                                    self.spawn_folder_picker(&ctx, true);
+                                }
                                 OnboardingCommand::SelectTheme(id) => {
                                     self.handle_theme_studio_command(
                                         &ctx,
@@ -2477,10 +2698,17 @@ impl eframe::App for LauncherApp {
                                     let _ = self.config.save();
                                     self.selected_index = 0;
                                     self.request_focus_input = true;
-                                    if enabled && self.config.intelli.background_indexing_enabled {
-                                        let snap = self.intelli_worker.stats_snapshot();
-                                        if snap.total_indexed_documents == 0 && !snap.is_paused {
-                                            self.intelli_worker.request_scan();
+                                    if enabled {
+                                        if self.config.intelli.indexed_directories.is_empty() {
+                                            self.set_status(
+                                                "Select Intelli folders in Settings -> Search",
+                                            );
+                                        } else if self.config.intelli.background_indexing_enabled {
+                                            let snap = self.intelli_worker.stats_snapshot();
+                                            if snap.total_indexed_documents == 0 && !snap.is_paused
+                                            {
+                                                self.intelli_worker.request_scan();
+                                            }
                                         }
                                     }
                                     self.dispatch_search();
@@ -2628,6 +2856,7 @@ impl eframe::App for LauncherApp {
                             tab: &mut self.settings_tab,
                             new_dir_input: &mut self.new_dir_input,
                             new_excl_input: &mut self.new_excl_input,
+                            new_intelli_dir_input: &mut self.new_intelli_dir_input,
                             new_intelli_ext_input: &mut self.new_intelli_ext_input,
                             confirm_rebuild_intelli: &mut self.confirm_rebuild_intelli,
                             index_stats: &stats,
@@ -2693,12 +2922,13 @@ impl eframe::App for LauncherApp {
                                 SettingsCommand::RebuildIndex => {
                                     self.app_provider.spawn_refresh();
                                     self.file_index.spawn_rebuild(self.config.search.clone());
+                                    let watch_cfg = self.watch_search_config();
                                     if let Some(w) = &self.file_watcher {
-                                        w.reconfigure(&self.config.search.indexed_directories);
+                                        w.reconfigure(&watch_cfg.indexed_directories);
                                     } else {
                                         self.file_watcher = LiveFileWatcher::start_with_intelli(
                                             self.file_index.clone(),
-                                            self.config.search.clone(),
+                                            watch_cfg,
                                             Some(self.intelli_worker.clone()),
                                         );
                                     }
@@ -2829,7 +3059,11 @@ impl eframe::App for LauncherApp {
                                 }
                                 SettingsCommand::IntelliUnloadModels => {
                                     self.intelli_worker.unload_models_now();
+                                    trim_process_memory();
                                     self.set_status("Unloaded local OCR & semantic models");
+                                }
+                                SettingsCommand::BrowseIntelliFolder => {
+                                    self.spawn_folder_picker(&ctx, false);
                                 }
                             }
                         }
