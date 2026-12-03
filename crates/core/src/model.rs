@@ -119,6 +119,15 @@ pub struct FilePreviewInfo {
     pub is_dir: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntelliMatchInfo {
+    pub badges: Vec<String>,
+    pub snippet: String,
+    pub page_number: Option<u32>,
+    pub line_number: Option<u32>,
+    pub extracted_preview: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResult {
     pub provider_id: String,
@@ -133,6 +142,8 @@ pub struct SearchResult {
     pub title_match_indices: Vec<usize>,
     pub actions: Vec<ResultAction>,
     pub preview: Option<FilePreviewInfo>,
+    #[serde(default)]
+    pub intelli_info: Option<IntelliMatchInfo>,
 }
 
 impl SearchResult {

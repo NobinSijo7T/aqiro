@@ -4,12 +4,12 @@ use aqiro_core::{
     AppConfig, CategoryFilter, DEFAULT_MAX_LOG_BYTES, DEFAULT_MAX_LOG_FILES, LogSinkWriter,
     RotatingLogFile, UsageStore, install_panic_hook,
 };
-use aqiro_indexer::FileIndex;
+use aqiro_indexer::{FileIndex, IntelliStore, IntelliWorkerHandle};
 use aqiro_platform::{
     IpcCommand, acquire_single_instance_lock, send_ipc_command, set_app_user_model_id,
     show_fatal_error_dialog, sync_launch_at_login_if_enabled,
 };
-use aqiro_providers::{AppProvider, FileProvider, SearchProvider};
+use aqiro_providers::{AppProvider, FileProvider, IntelliSearchProvider, SearchProvider};
 use aqiro_search::SearchEngine;
 use aqiro_ui::{LauncherApp, LauncherLaunchArgs};
 use std::sync::Arc;
@@ -119,10 +119,21 @@ fn main() -> eframe::Result<()> {
 
     let index_dir = AppConfig::index_dir();
     let file_index = FileIndex::with_index_dir(Some(&index_dir));
+    let paths = AppConfig::paths();
+    let intelli_store = IntelliStore::open(&paths.intelli_db_path(), &paths.intelli_tantivy_dir())
+        .unwrap_or_else(|err| {
+            tracing::warn!(
+                ?err,
+                "failed to open intelli index db; using in-memory store"
+            );
+            IntelliStore::open_in_memory().expect("in-memory intelli store")
+        });
     let app_provider = Arc::new(AppProvider::new());
     let file_provider = Arc::new(FileProvider::new(file_index.clone()));
+    let intelli_provider = Arc::new(IntelliSearchProvider::new(intelli_store.clone()));
 
-    let providers: Vec<Arc<dyn SearchProvider>> = vec![app_provider.clone(), file_provider];
+    let providers: Vec<Arc<dyn SearchProvider>> =
+        vec![app_provider.clone(), file_provider, intelli_provider];
     let search_engine = SearchEngine::new(providers, usage_store.clone());
 
     let runtime = Arc::new(
@@ -160,6 +171,13 @@ fn main() -> eframe::Result<()> {
             && !force_launcher
             && !start_hidden);
 
+    let intelli_worker = IntelliWorkerHandle::start(
+        intelli_store,
+        file_index.clone(),
+        config.search.clone(),
+        config.intelli.clone(),
+    );
+
     // Defer background indexing until first-run onboarding finishes so users choose scope first
     if !start_in_onboarding {
         if config.search.enable_app_provider {
@@ -167,6 +185,11 @@ fn main() -> eframe::Result<()> {
         }
         if config.search.enable_file_provider {
             file_index.spawn_rebuild(config.search.clone());
+        }
+        if config.intelli.background_indexing_enabled
+            && !config.intelli.indexed_directories.is_empty()
+        {
+            intelli_worker.request_scan();
         }
     }
 
@@ -222,6 +245,7 @@ fn main() -> eframe::Result<()> {
                 config,
                 usage_store,
                 file_index,
+                intelli_worker,
                 app_provider,
                 search_engine,
                 runtime,

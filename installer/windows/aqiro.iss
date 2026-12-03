@@ -60,7 +60,7 @@ WizardImageFile={#WizardImage}
 #ifdef WizardSmallImage
 WizardSmallImageFile={#WizardSmallImage}
 #endif
-InfoBeforeFile=..\..\README.md
+InfoBeforeFile=INSTALLER_INFO.txt
 CloseApplications=yes
 CloseApplicationsFilter=*.exe,*.dll
 RestartApplications=no

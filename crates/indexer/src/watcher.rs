@@ -1,4 +1,4 @@
-use crate::{FileIndex, build_entry_from_path};
+use crate::{FileIndex, IntelliWorkerHandle, build_entry_from_path};
 use aqiro_core::SearchConfig;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashSet;
@@ -14,6 +14,14 @@ pub struct LiveFileWatcher {
 
 impl LiveFileWatcher {
     pub fn start(index: FileIndex, config: SearchConfig) -> Option<Arc<Self>> {
+        Self::start_with_intelli(index, config, None)
+    }
+
+    pub fn start_with_intelli(
+        index: FileIndex,
+        config: SearchConfig,
+        intelli_worker: Option<IntelliWorkerHandle>,
+    ) -> Option<Arc<Self>> {
         let (ev_tx, ev_rx) = channel::<notify::Result<Event>>();
         let (stop_tx, stop_rx) = channel::<()>();
 
@@ -98,6 +106,10 @@ impl LiveFileWatcher {
                         let removals: Vec<_> = pending_removals.drain().collect();
                         batch_start = None;
                         if !upserts.is_empty() || !removals.is_empty() {
+                            if let Some(worker) = &intelli_worker {
+                                let upsert_paths = upserts.iter().map(|e| e.path.clone()).collect();
+                                worker.notify_paths_changed(upsert_paths, removals.clone());
+                            }
                             index.apply_incremental_batch(&upserts, &removals);
                         }
                     }

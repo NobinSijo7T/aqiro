@@ -237,10 +237,25 @@ name = "aqiro-indexer"
 version = "0.1.0"
 dependencies = [
  "aqiro-core",
+ "aqiro-ocr",
+ "aqiro-platform",
+ "aqiro-semantic",
+ "flate2",
+ "image",
  "notify",
+ "rusqlite",
  "tantivy",
  "tracing",
  "walkdir",
+]
+
+[[package]]
+name = "aqiro-ocr"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -248,7 +263,9 @@ name = "aqiro-platform"
 version = "0.1.0"
 dependencies = [
  "aqiro-core",
+ "arboard",
  "global-hotkey",
+ "image",
  "keyring",
  "raw-window-handle",
  "serde",
@@ -267,6 +284,7 @@ dependencies = [
  "aqiro-core",
  "aqiro-indexer",
  "aqiro-platform",
+ "aqiro-semantic",
  "nucleo-matcher",
  "tracing",
 ]
@@ -280,6 +298,13 @@ dependencies = [
  "aqiro-providers",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "aqiro-semantic"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -302,10 +327,12 @@ dependencies = [
  "aqiro-ai",
  "aqiro-core",
  "aqiro-indexer",
+ "aqiro-ocr",
  "aqiro-platform",
  "aqiro-providers",
  "aqiro-search",
  "aqiro-theme",
+ "aqiro-updater",
  "chrono",
  "eframe",
  "egui",
@@ -316,6 +343,24 @@ dependencies = [
  "tokio",
  "tracing",
  "tray-icon",
+]
+
+[[package]]
+name = "aqiro-updater"
+version = "0.1.0"
+dependencies = [
+ "aqiro-core",
+ "chrono",
+ "futures-util",
+ "reqwest",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]

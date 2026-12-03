@@ -6,7 +6,13 @@ license.workspace = true
 
 [dependencies]
 aqiro-core.workspace = true
+aqiro-ocr.workspace = true
+aqiro-platform.workspace = true
+aqiro-semantic.workspace = true
+flate2.workspace = true
+image.workspace = true
 notify.workspace = true
+rusqlite.workspace = true
 tantivy.workspace = true
 tracing.workspace = true
 walkdir.workspace = true

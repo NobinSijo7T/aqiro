@@ -8,24 +8,27 @@ pub enum SearchMode {
     Default,
     SearchEngine,
     Ai,
+    Clipboard,
 }
 
 impl SearchMode {
-    pub const ALL: [Self; 3] = [Self::Default, Self::SearchEngine, Self::Ai];
+    pub const ALL: [Self; 4] = [Self::Default, Self::SearchEngine, Self::Ai, Self::Clipboard];
 
     pub fn next(self) -> Self {
         match self {
             Self::Default => Self::SearchEngine,
             Self::SearchEngine => Self::Ai,
-            Self::Ai => Self::Default,
+            Self::Ai => Self::Clipboard,
+            Self::Clipboard => Self::Default,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            Self::Default => Self::Ai,
+            Self::Default => Self::Clipboard,
             Self::SearchEngine => Self::Default,
             Self::Ai => Self::SearchEngine,
+            Self::Clipboard => Self::Ai,
         }
     }
 
@@ -34,6 +37,7 @@ impl SearchMode {
             Self::Default => 0,
             Self::SearchEngine => 1,
             Self::Ai => 2,
+            Self::Clipboard => 3,
         }
     }
 
@@ -42,6 +46,7 @@ impl SearchMode {
             Self::Default => "Default Search",
             Self::SearchEngine => "Search Engine",
             Self::Ai => "AI Mode",
+            Self::Clipboard => "Clipboard",
         }
     }
 
@@ -50,6 +55,7 @@ impl SearchMode {
             Self::Default => "DEFAULT",
             Self::SearchEngine => "WEB",
             Self::Ai => "AI",
+            Self::Clipboard => "CLIPBOARD",
         }
     }
 }
@@ -199,10 +205,20 @@ impl WebSearchModeConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub const DEFAULT_GROQ_MODEL: &str = "llama-3.3-70b-versatile";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GroqConfig {
     pub preferred_model: Option<String>,
+}
+
+impl Default for GroqConfig {
+    fn default() -> Self {
+        Self {
+            preferred_model: Some(DEFAULT_GROQ_MODEL.to_string()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -291,9 +307,11 @@ mod tests {
     fn search_mode_cycles_forward_and_backward() {
         assert_eq!(SearchMode::Default.next(), SearchMode::SearchEngine);
         assert_eq!(SearchMode::SearchEngine.next(), SearchMode::Ai);
-        assert_eq!(SearchMode::Ai.next(), SearchMode::Default);
+        assert_eq!(SearchMode::Ai.next(), SearchMode::Clipboard);
+        assert_eq!(SearchMode::Clipboard.next(), SearchMode::Default);
 
-        assert_eq!(SearchMode::Default.prev(), SearchMode::Ai);
+        assert_eq!(SearchMode::Default.prev(), SearchMode::Clipboard);
+        assert_eq!(SearchMode::Clipboard.prev(), SearchMode::Ai);
         assert_eq!(SearchMode::Ai.prev(), SearchMode::SearchEngine);
         assert_eq!(SearchMode::SearchEngine.prev(), SearchMode::Default);
     }

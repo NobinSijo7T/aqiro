@@ -1,9 +1,19 @@
+pub mod extractor;
+pub mod intelli_store;
+pub mod intelli_worker;
+pub mod pdf;
 pub mod tantivy_index;
 pub mod watcher;
 
 use aqiro_core::config::SearchConfig;
 use aqiro_core::storage::now_epoch_secs;
 use aqiro_core::{IndexedEntry, SearchQuery};
+pub use extractor::{
+    ContentSourceKind, ExtractedSegment, ExtractionOutcome, SupportedFileKind,
+    classify_supported_extension, extract_file_content,
+};
+pub use intelli_store::{ChunkToPersist, IntelliChunkHit, IntelliStore, QueuedJob};
+pub use intelli_worker::{IntelliWorkerHandle, process_job_sync};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -364,5 +374,194 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extracts_text_pdf_image_and_handles_incremental_updates_and_recovery() {
+        let base = std::env::temp_dir().join(format!("aqiro-intelli-idx-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("create test root");
+
+        // 1. Text / Markdown / CSV / HTML / UTF-16LE / Corrupted binary
+        let txt_path = base.join("rust_ownership.md");
+        fs::write(
+            &txt_path,
+            "# Memory Safety\nRust supports ownership and borrowing to manage memory without a garbage collector.\nLine 3 details.\n",
+        )
+        .expect("write md");
+
+        let csv_path = base.join("metrics.csv");
+        fs::write(&csv_path, "metric,value\nlatency_ms,14\nram_mb,42\n").expect("write csv");
+
+        let html_path = base.join("guide.html");
+        fs::write(
+            &html_path,
+            "<html><head><script>ignored()</script></head><body><h1>Workplace Hazard Identification</h1><p>Inspect risk controls.</p></body></html>",
+        )
+        .expect("write html");
+
+        let mut utf16 = vec![0xFF, 0xFE];
+        for cu in "UTF16 encoded configuration manual".encode_utf16() {
+            utf16.extend_from_slice(&cu.to_le_bytes());
+        }
+        let u16_path = base.join("manual_u16.txt");
+        fs::write(&u16_path, utf16).expect("write u16");
+
+        let corrupt_bin = base.join("broken.log");
+        fs::write(&corrupt_bin, vec![0u8; 512]).expect("write corrupt log");
+
+        // 2. Multi-page selectable PDF (no OCR expected!)
+        let pdf_path = base.join("safety_handbook.pdf");
+        let pdf_bytes = crate::pdf::build_minimal_text_pdf_for_test(&[
+            "Page one introduces general company handbook overview and onboarding steps.",
+            "Page two covers Workplace Hazard Identification and risk mitigation procedures.",
+        ]);
+        fs::write(&pdf_path, pdf_bytes).expect("write pdf");
+
+        let pdf_outcome =
+            extract_file_content(&pdf_path, 10, 2048, 20, 0, |_| {}).expect("extract pdf");
+        assert_eq!(pdf_outcome.ocr_jobs_completed, 0);
+        assert_eq!(pdf_outcome.segments.len(), 2);
+        assert_eq!(pdf_outcome.segments[1].page_number, Some(2));
+        assert!(pdf_outcome.segments[1].text.contains("Hazard"));
+
+        // 3. Screenshot PNG with crisp text -> PP-OCRv5 extraction
+        let png_path = base.join("screenshot_note.png");
+        let mut rgba = image::RgbaImage::from_pixel(360, 120, image::Rgba([255, 255, 255, 255]));
+        draw_block_word_aqi(&mut rgba, 30, 30, 6);
+        rgba.save(&png_path).expect("save png");
+
+        // 4. Incremental DB + Semantic indexing + recovery verification
+        let store = IntelliStore::open_in_memory().expect("open in-memory intelli store");
+        let s_cfg = SearchConfig {
+            indexed_directories: vec![base.clone()],
+            ..SearchConfig::default()
+        };
+        let i_cfg = aqiro_core::IntelliSearchConfig {
+            indexed_directories: vec![base.clone()],
+            ..aqiro_core::IntelliSearchConfig::default()
+        };
+        let tok = aqiro_semantic::SemanticService::load_tokenizer_only().expect("tokenizer");
+
+        for p in [
+            &txt_path, &csv_path, &html_path, &u16_path, &pdf_path, &png_path,
+        ] {
+            let m = fs::metadata(p).unwrap();
+            let job = QueuedJob {
+                path: p.clone(),
+                size_bytes: m.len(),
+                modified_epoch: 1000,
+            };
+            process_job_sync(&store, &job, &s_cfg, &i_cfg, Some(&tok));
+        }
+
+        // Corrupted binary log should record a clean failure without crashing
+        let cm = fs::metadata(&corrupt_bin).unwrap();
+        process_job_sync(
+            &store,
+            &QueuedJob {
+                path: corrupt_bin.clone(),
+                size_bytes: cm.len(),
+                modified_epoch: 1000,
+            },
+            &s_cfg,
+            &i_cfg,
+            Some(&tok),
+        );
+
+        let st = store.stats();
+        assert_eq!(st.total_indexed_documents, 6);
+        assert_eq!(st.images_processed, 1);
+        assert_eq!(st.pdfs_processed, 1);
+        assert_eq!(st.text_files_processed, 4);
+        assert_eq!(st.ocr_jobs_completed, 1);
+        assert_eq!(st.failures.len(), 1);
+        assert!(st.failures[0].path.contains("broken.log"));
+
+        // Lexical Tantivy content match (HTML stripped script tag)
+        let lex_hits = store.search_content_tantivy("Hazard", 10);
+        assert!(
+            lex_hits
+                .iter()
+                .any(|h| h.path == pdf_path && h.page_number == Some(2))
+        );
+        assert!(store.search_content_tantivy("ignored", 10).is_empty());
+
+        // Semantic similarity retrieval with paraphrased query
+        let q_vec = aqiro_semantic::SemanticService::embed_query(
+            "how Rust manages memory without garbage collection",
+        )
+        .expect("query vec");
+        let sem_hits = store.search_semantic(&q_vec, 10, 0.18, &i_cfg);
+        assert!(
+            sem_hits.iter().any(|h| h.path == txt_path),
+            "semantic query should retrieve rust_ownership.md, hits: {:?}",
+            sem_hits.iter().map(|h| &h.file_name).collect::<Vec<_>>()
+        );
+
+        // Incremental update: modify txt_path (different size & mtime) and delete csv_path
+        fs::write(
+            &txt_path,
+            "Updated document content describing quantum databases.",
+        )
+        .expect("rewrite txt");
+        process_job_sync(
+            &store,
+            &QueuedJob {
+                path: txt_path.clone(),
+                size_bytes: fs::metadata(&txt_path).unwrap().len(),
+                modified_epoch: 2000,
+            },
+            &s_cfg,
+            &i_cfg,
+            Some(&tok),
+        );
+        assert!(!store.search_content_tantivy("quantum", 5).is_empty());
+        assert!(store.search_content_tantivy("borrowing", 5).is_empty());
+
+        store
+            .remove_paths(std::slice::from_ref(&csv_path))
+            .expect("remove csv");
+        assert!(store.search_content_tantivy("latency_ms", 5).is_empty());
+
+        // Interrupted multi-page PDF recovery test
+        store
+            .mark_in_progress(&pdf_path, "pdf", 500, 1000, "fp1", 1, 1)
+            .expect("mark partial");
+        assert_eq!(store.get_resume_page(&pdf_path, "fp1"), 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn draw_block_word_aqi(img: &mut image::RgbaImage, ox: u32, oy: u32, scale: u32) {
+        let glyphs = [
+            [
+                0b01110u8, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+            ], // A
+            [
+                0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101,
+            ], // Q
+            [
+                0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b11111,
+            ], // I
+        ];
+        for (gi, rows) in glyphs.iter().enumerate() {
+            let gx = ox + (gi as u32) * 7 * scale;
+            for (r, &mask) in rows.iter().enumerate() {
+                for c in 0..5u32 {
+                    if (mask >> (4 - c)) & 1 == 1 {
+                        for sy in 0..scale {
+                            for sx in 0..scale {
+                                img.put_pixel(
+                                    gx + c * scale + sx,
+                                    oy + (r as u32) * scale + sy,
+                                    image::Rgba([15, 15, 15, 255]),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

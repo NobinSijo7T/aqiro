@@ -44,6 +44,9 @@ EOF
 cp "$OUT_BIN" "$RPM_TOP/SOURCES/aqiro"
 cp "$ROOT_DIR/assets/logo/logo.png" "$RPM_TOP/SOURCES/aqiro.png"
 cp "$ROOT_DIR/README.md" "$RPM_TOP/SOURCES/README.md"
+if [ -f "$ROOT_DIR/THIRD_PARTY_NOTICES.md" ]; then
+  cp "$ROOT_DIR/THIRD_PARTY_NOTICES.md" "$RPM_TOP/SOURCES/THIRD_PARTY_NOTICES.md"
+fi
 
 cat > "$RPM_TOP/SPECS/aqiro.spec" <<EOF
 Name:           aqiro
@@ -65,16 +68,27 @@ mkdir -p %{buildroot}/usr/bin
 mkdir -p %{buildroot}/usr/share/applications
 mkdir -p %{buildroot}/usr/share/pixmaps
 mkdir -p %{buildroot}/usr/share/doc/aqiro
+mkdir -p %{buildroot}/usr/share/aqiro/assets/models
 install -m 0755 %{_sourcedir}/aqiro %{buildroot}/usr/bin/aqiro
 install -m 0644 %{_sourcedir}/aqiro.desktop %{buildroot}/usr/share/applications/aqiro.desktop
 install -m 0644 %{_sourcedir}/aqiro.png %{buildroot}/usr/share/pixmaps/aqiro.png
 install -m 0644 %{_sourcedir}/README.md %{buildroot}/usr/share/doc/aqiro/README.md
+if [ -f "%{_sourcedir}/THIRD_PARTY_NOTICES.md" ]; then
+  install -m 0644 %{_sourcedir}/THIRD_PARTY_NOTICES.md %{buildroot}/usr/share/doc/aqiro/THIRD_PARTY_NOTICES.md
+fi
+if [ -d "${ROOT_DIR}/assets/models/ocr" ]; then
+  cp -a "${ROOT_DIR}/assets/models/ocr" %{buildroot}/usr/share/aqiro/assets/models/
+fi
+if [ -d "${ROOT_DIR}/assets/models/semantic" ]; then
+  cp -a "${ROOT_DIR}/assets/models/semantic" %{buildroot}/usr/share/aqiro/assets/models/
+fi
 
 %files
 /usr/bin/aqiro
 /usr/share/applications/aqiro.desktop
 /usr/share/pixmaps/aqiro.png
-/usr/share/doc/aqiro/README.md
+/usr/share/doc/aqiro/
+/usr/share/aqiro/assets/models/
 
 %changelog
 * Tue Dec 01 2026 AQIRO Contributors <maintainers@aqiro.local> - 0.1.0-1

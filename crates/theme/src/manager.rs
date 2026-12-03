@@ -72,12 +72,19 @@ impl ThemeManager {
             tokens.border.focus = custom_acc;
         }
 
-        let alpha = (config.opacity.clamp(0.60, 1.0) * 255.0).round() as u8;
-        tokens.effect.opacity = config.opacity.clamp(0.60, 1.0);
-        tokens.effect.blur = config.blur_intensity.clamp(0.0, 1.0) * 16.0;
-        if config.border_radius > 0.0 || def.id == "aqiro_classic" {
-            tokens.effect.corner_radius = config.border_radius.clamp(0.0, 24.0);
+        let mut effective_opacity = config.opacity.clamp(0.50, 1.0);
+        if config.enable_windows_backdrop && effective_opacity > 0.84 {
+            // Let Windows 11 Mica / Acrylic DWM material composite through the canvas.
+            effective_opacity = if config.blur_intensity >= 0.45 {
+                0.68
+            } else {
+                0.78
+            };
         }
+        let alpha = (effective_opacity * 255.0).round() as u8;
+        tokens.effect.opacity = effective_opacity;
+        tokens.effect.blur = config.blur_intensity.clamp(0.0, 1.0) * 16.0;
+        tokens.effect.corner_radius = config.border_radius.clamp(0.0, 24.0);
         tokens.background.primary = tokens.background.primary.with_alpha(alpha);
         tokens
     }

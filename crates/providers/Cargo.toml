@@ -8,5 +8,6 @@ license.workspace = true
 aqiro-core.workspace = true
 aqiro-indexer.workspace = true
 aqiro-platform.workspace = true
+aqiro-semantic.workspace = true
 nucleo-matcher.workspace = true
 tracing.workspace = true

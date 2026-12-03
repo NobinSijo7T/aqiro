@@ -1,5 +1,6 @@
 use crate::error::Result;
-use crate::modes::{AiConfig, SearchMode, WebSearchModeConfig};
+use crate::intelli::IntelliSearchConfig;
+use crate::modes::{AiConfig, DEFAULT_GROQ_MODEL, SearchMode, WebSearchModeConfig};
 use crate::theme_config::{AdaptiveThemeConfig, PatternConfig, THEME_STUDIO_SCHEMA_VERSION};
 #[cfg(windows)]
 use directories::BaseDirs;
@@ -221,6 +222,111 @@ impl Default for OnboardingConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct ClipboardConfig {
+    pub enabled: bool,
+    pub capture_images: bool,
+    pub max_history_items: usize,
+    pub auto_paste_on_select: bool,
+}
+
+impl Default for ClipboardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            capture_images: true,
+            max_history_items: 100,
+            auto_paste_on_select: true,
+        }
+    }
+}
+
+pub const UPDATE_CONFIG_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Beta,
+}
+
+impl UpdateChannel {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Beta => "Beta",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateCheckInterval {
+    #[default]
+    Daily,
+    Weekly,
+}
+
+impl UpdateCheckInterval {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Daily => "Daily",
+            Self::Weekly => "Weekly",
+        }
+    }
+
+    pub fn interval_seconds(self) -> i64 {
+        match self {
+            Self::Daily => 86_400,
+            Self::Weekly => 604_800,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateConfig {
+    pub schema_version: u32,
+    pub automatic_update_checks: bool,
+    pub automatic_downloads: bool,
+    pub automatic_installation: bool,
+    pub update_channel: UpdateChannel,
+    pub update_check_interval: UpdateCheckInterval,
+    pub last_update_check: Option<i64>,
+    pub last_successful_update_check: Option<i64>,
+    pub dismissed_update_version: Option<String>,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: UPDATE_CONFIG_SCHEMA_VERSION,
+            automatic_update_checks: true,
+            automatic_downloads: false,
+            automatic_installation: false,
+            update_channel: UpdateChannel::Stable,
+            update_check_interval: UpdateCheckInterval::Daily,
+            last_update_check: None,
+            last_successful_update_check: None,
+            dismissed_update_version: None,
+        }
+    }
+}
+
+impl UpdateConfig {
+    /// Automatic installer downloads apply only on Windows; Linux always updates manually.
+    pub fn effective_automatic_downloads(&self) -> bool {
+        cfg!(windows) && self.automatic_downloads
+    }
+
+    /// Automatic silent installation is never enabled on Linux and defaults off on Windows.
+    pub fn effective_automatic_installation(&self) -> bool {
+        cfg!(windows) && self.automatic_installation
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 #[derive(Default)]
 pub struct AppConfig {
     pub profile_name: String,
@@ -232,7 +338,10 @@ pub struct AppConfig {
     pub search: SearchConfig,
     pub web_search: WebSearchModeConfig,
     pub ai: AiConfig,
+    pub clipboard: ClipboardConfig,
+    pub intelli: IntelliSearchConfig,
     pub onboarding: OnboardingConfig,
+    pub updates: UpdateConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -300,6 +409,26 @@ impl AppPaths {
 
     pub fn db_path(&self) -> PathBuf {
         self.database_dir.join("state.db")
+    }
+
+    pub fn clipboard_db_path(&self) -> PathBuf {
+        self.database_dir.join("clipboard.db")
+    }
+
+    pub fn clipboard_images_dir(&self) -> PathBuf {
+        self.root_dir.join("clipboard_images")
+    }
+
+    pub fn intelli_db_path(&self) -> PathBuf {
+        self.database_dir.join("intelli.db")
+    }
+
+    pub fn intelli_tantivy_dir(&self) -> PathBuf {
+        self.root_dir.join("intelli_tantivy")
+    }
+
+    pub fn update_cache_path(&self) -> PathBuf {
+        self.cache_dir.join("update_cache.json")
     }
 
     pub fn ensure_all(&self) -> Result<()> {
@@ -442,6 +571,16 @@ impl AppConfig {
                 Ok(mut cfg) => {
                     if cfg.profile_name.is_empty() {
                         cfg.profile_name = "Default".to_string();
+                    }
+                    if cfg
+                        .ai
+                        .groq
+                        .preferred_model
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case("allam-2-7b"))
+                    {
+                        cfg.ai.groq.preferred_model = Some(DEFAULT_GROQ_MODEL.to_string());
+                        let _ = cfg.save_to(&path);
                     }
                     cfg
                 }
@@ -589,6 +728,40 @@ mod tests {
         assert_eq!(loaded.onboarding.last_completed_step, 2);
         assert!(!loaded.onboarding.onboarding_completed);
         assert_eq!(loaded.onboarding.onboarding_version, 1);
+        assert_eq!(loaded.updates.schema_version, UPDATE_CONFIG_SCHEMA_VERSION);
+        assert!(loaded.updates.automatic_update_checks);
+        assert!(!loaded.updates.automatic_downloads);
+        assert!(!loaded.updates.automatic_installation);
+        assert_eq!(loaded.updates.update_channel, UpdateChannel::Stable);
+        assert_eq!(
+            loaded.updates.update_check_interval,
+            UpdateCheckInterval::Daily
+        );
+
+        cfg.updates.automatic_update_checks = false;
+        cfg.updates.update_channel = UpdateChannel::Beta;
+        cfg.updates.update_check_interval = UpdateCheckInterval::Weekly;
+        cfg.updates.dismissed_update_version = Some("1.2.3".to_string());
+        cfg.updates.last_update_check = Some(1_700_000_000);
+        cfg.updates.last_successful_update_check = Some(1_700_000_005);
+        cfg.save_to(&tmp).expect("save updated config");
+        let reloaded: AppConfig =
+            toml::from_str(&std::fs::read_to_string(&tmp).expect("re-read")).expect("parse");
+        assert!(!reloaded.updates.automatic_update_checks);
+        assert_eq!(reloaded.updates.update_channel, UpdateChannel::Beta);
+        assert_eq!(
+            reloaded.updates.update_check_interval,
+            UpdateCheckInterval::Weekly
+        );
+        assert_eq!(
+            reloaded.updates.dismissed_update_version.as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(reloaded.updates.last_update_check, Some(1_700_000_000));
+        assert_eq!(
+            reloaded.updates.last_successful_update_check,
+            Some(1_700_000_005)
+        );
 
         let _ = std::fs::remove_file(&tmp);
     }

@@ -717,6 +717,98 @@ pub fn start_wallpaper_watcher(
     })
 }
 
+fn default_picker_start_dir() -> String {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| ".".to_string())
+}
+
+enum DialogCommandResult {
+    Selected(PathBuf),
+    Cancelled,
+    Unavailable,
+}
+
+fn run_picker_command(program: &str, args: &[&str]) -> DialogCommandResult {
+    let Ok(out) = Command::new(program)
+        .args(args)
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return DialogCommandResult::Unavailable;
+    };
+    if out.status.success() {
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !p.is_empty() {
+            return DialogCommandResult::Selected(PathBuf::from(p));
+        }
+        return DialogCommandResult::Cancelled;
+    }
+    if out.status.code() == Some(1) {
+        return DialogCommandResult::Cancelled;
+    }
+    DialogCommandResult::Unavailable
+}
+
+fn pick_via_linux_backends(title: &str, directory: bool) -> Option<PathBuf> {
+    let start_dir = default_picker_start_dir();
+    let title_arg = format!("--title={title}");
+    let zenity_filename = format!("--filename={}/", start_dir.trim_end_matches('/'));
+    let mut zenity_args = vec!["--file-selection", &title_arg, &zenity_filename];
+    if directory {
+        zenity_args.push("--directory");
+    } else {
+        zenity_args.push(
+            "--file-filter=Images | *.png *.jpg *.jpeg *.webp *.bmp *.PNG *.JPG *.JPEG *.WEBP *.BMP",
+        );
+    }
+
+    match run_picker_command("zenity", &zenity_args) {
+        DialogCommandResult::Selected(path) => return Some(path),
+        DialogCommandResult::Cancelled => return None,
+        DialogCommandResult::Unavailable => {}
+    }
+
+    let kdialog_res = if directory {
+        run_picker_command(
+            "kdialog",
+            &["--title", title, "--getexistingdirectory", &start_dir],
+        )
+    } else {
+        run_picker_command(
+            "kdialog",
+            &[
+                "--title",
+                title,
+                "--getopenfilename",
+                &start_dir,
+                "*.png *.jpg *.jpeg *.webp *.bmp|Image Files",
+            ],
+        )
+    };
+    match kdialog_res {
+        DialogCommandResult::Selected(path) => return Some(path),
+        DialogCommandResult::Cancelled => return None,
+        DialogCommandResult::Unavailable => {}
+    }
+
+    match crate::wayland_portal::pick_path_via_portal(title, directory) {
+        crate::wayland_portal::PortalFilePick::Selected(path) => Some(path),
+        crate::wayland_portal::PortalFilePick::Cancelled
+        | crate::wayland_portal::PortalFilePick::Unavailable => None,
+    }
+}
+
+pub fn pick_image_file() -> Option<PathBuf> {
+    pick_via_linux_backends("Select Wallpaper Image", false)
+}
+
+pub fn pick_folder(title: &str) -> Option<PathBuf> {
+    pick_via_linux_backends(title, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

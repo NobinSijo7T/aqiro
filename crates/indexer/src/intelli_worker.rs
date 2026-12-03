@@ -1,0 +1,888 @@
+use crate::FileIndex;
+use crate::extractor::{
+    ContentSourceKind, SupportedFileKind, classify_supported_extension, extract_file_content,
+    fast_file_fingerprint,
+};
+use crate::intelli_store::{ChunkToPersist, IntelliStore, QueuedJob};
+use aqiro_core::{
+    INTELLI_EXTRACTION_VERSION, IntelliIndexingStage, IntelliSearchConfig, IntelliStatsSnapshot,
+    PerformanceProfile, SearchConfig,
+};
+use aqiro_ocr::OcrService;
+use aqiro_platform::SystemResourceState;
+use aqiro_semantic::{SEMANTIC_MODEL_VERSION, SemanticService, TextSegmentInput, chunk_segments};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use walkdir::WalkDir;
+
+#[derive(Debug, Clone)]
+pub enum WorkerCmd {
+    ScanFileIndex,
+    NotifyPathsChanged {
+        upserts: Vec<PathBuf>,
+        removals: Vec<PathBuf>,
+    },
+    Pause,
+    Resume,
+    RebuildAll,
+    ClearIndex,
+    UpdateConfig {
+        search: Box<SearchConfig>,
+        intelli: Box<IntelliSearchConfig>,
+    },
+    Shutdown,
+}
+
+#[derive(Clone)]
+pub struct IntelliWorkerHandle {
+    store: IntelliStore,
+    cmd_tx: Sender<WorkerCmd>,
+    paused: Arc<AtomicBool>,
+    live_state: Arc<RwLock<WorkerLiveState>>,
+}
+
+struct WorkerLiveState {
+    stage: IntelliIndexingStage,
+    status_detail: String,
+    total_discovered_files: usize,
+    on_battery: bool,
+}
+
+impl Default for WorkerLiveState {
+    fn default() -> Self {
+        Self {
+            stage: IntelliIndexingStage::Idle,
+            status_detail: "Ready".to_string(),
+            total_discovered_files: 0,
+            on_battery: false,
+        }
+    }
+}
+
+impl IntelliWorkerHandle {
+    pub fn start(
+        store: IntelliStore,
+        file_index: FileIndex,
+        search_cfg: SearchConfig,
+        intelli_cfg: IntelliSearchConfig,
+    ) -> Self {
+        let (cmd_tx, cmd_rx) = channel::<WorkerCmd>();
+        let paused = Arc::new(AtomicBool::new(!intelli_cfg.background_indexing_enabled));
+        let live_state = Arc::new(RwLock::new(WorkerLiveState::default()));
+
+        let store_bg = store.clone();
+        let paused_bg = paused.clone();
+        let live_bg = live_state.clone();
+
+        std::thread::Builder::new()
+            .name("aqiro-intelli-worker".to_string())
+            .spawn(move || {
+                run_worker_loop(
+                    store_bg,
+                    file_index,
+                    search_cfg,
+                    intelli_cfg,
+                    cmd_rx,
+                    paused_bg,
+                    live_bg,
+                );
+            })
+            .ok();
+
+        Self {
+            store,
+            cmd_tx,
+            paused,
+            live_state,
+        }
+    }
+
+    pub fn store(&self) -> &IntelliStore {
+        &self.store
+    }
+
+    pub fn request_scan(&self) {
+        let _ = self.cmd_tx.send(WorkerCmd::ScanFileIndex);
+    }
+
+    pub fn notify_paths_changed(&self, upserts: Vec<PathBuf>, removals: Vec<PathBuf>) {
+        if upserts.is_empty() && removals.is_empty() {
+            return;
+        }
+        let _ = self
+            .cmd_tx
+            .send(WorkerCmd::NotifyPathsChanged { upserts, removals });
+    }
+
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+        let _ = self.cmd_tx.send(WorkerCmd::Pause);
+    }
+
+    pub fn resume(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+        let _ = self.cmd_tx.send(WorkerCmd::Resume);
+    }
+
+    pub fn rebuild(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+        let _ = self.cmd_tx.send(WorkerCmd::RebuildAll);
+    }
+
+    pub fn clear_index(&self) {
+        let _ = self.cmd_tx.send(WorkerCmd::ClearIndex);
+    }
+
+    pub fn update_config(&self, search: SearchConfig, intelli: IntelliSearchConfig) {
+        if !intelli.background_indexing_enabled {
+            self.paused.store(true, Ordering::SeqCst);
+        }
+        let _ = self.cmd_tx.send(WorkerCmd::UpdateConfig {
+            search: Box::new(search),
+            intelli: Box::new(intelli),
+        });
+    }
+
+    pub fn unload_models_now(&self) {
+        OcrService::unload_now();
+        SemanticService::unload_now();
+    }
+
+    pub fn models_available(&self) -> (bool, bool) {
+        (OcrService::is_available(), SemanticService::is_available())
+    }
+
+    pub fn stats_snapshot(&self) -> IntelliStatsSnapshot {
+        let db = self.store.stats();
+        let live = self.live_state.read().expect("intelli live state lock");
+        let is_paused = self.paused.load(Ordering::Relaxed);
+        let stage = if is_paused {
+            IntelliIndexingStage::Paused
+        } else {
+            live.stage
+        };
+        IntelliStatsSnapshot {
+            stage,
+            is_paused,
+            total_discovered_files: live.total_discovered_files,
+            total_indexed_documents: db.total_indexed_documents,
+            images_processed: db.images_processed,
+            pdfs_processed: db.pdfs_processed,
+            text_files_processed: db.text_files_processed,
+            ocr_jobs_completed: db.ocr_jobs_completed,
+            semantic_chunks_created: db.semantic_chunks_created,
+            queued_jobs: db.queued_jobs,
+            storage_bytes: self.store.storage_bytes(),
+            last_indexed_epoch: db.last_indexed_epoch,
+            failures: db.failures,
+            ocr_model_loaded: OcrService::is_loaded(),
+            semantic_model_loaded: SemanticService::is_loaded(),
+            on_battery: live.on_battery,
+            status_detail: live.status_detail.clone(),
+        }
+    }
+}
+
+impl Drop for IntelliWorkerHandle {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(WorkerCmd::Shutdown);
+    }
+}
+
+fn run_worker_loop(
+    store: IntelliStore,
+    file_index: FileIndex,
+    mut search_cfg: SearchConfig,
+    mut intelli_cfg: IntelliSearchConfig,
+    cmd_rx: Receiver<WorkerCmd>,
+    paused: Arc<AtomicBool>,
+    live: Arc<RwLock<WorkerLiveState>>,
+) {
+    let mut last_scan = Instant::now();
+    let mut did_initial_sync = false;
+    let mut last_file_epoch: Option<i64> = None;
+    let mut tokenizer_cache = None;
+    let mut last_resource_check = Instant::now() - Duration::from_secs(60);
+    let mut sys_res = SystemResourceState::default();
+
+    loop {
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                WorkerCmd::Shutdown => return,
+                WorkerCmd::Pause => {
+                    set_live(&live, IntelliIndexingStage::Paused, "Paused by user", None);
+                }
+                WorkerCmd::Resume => {
+                    set_live(&live, IntelliIndexingStage::Idle, "Resuming...", None);
+                }
+                WorkerCmd::UpdateConfig { search, intelli } => {
+                    search_cfg = *search;
+                    intelli_cfg = *intelli;
+                    did_initial_sync = false;
+                }
+                WorkerCmd::ClearIndex => {
+                    let _ = store.clear_all();
+                    OcrService::unload_now();
+                    SemanticService::unload_now();
+                    set_live(&live, IntelliIndexingStage::Idle, "Index cleared", None);
+                }
+                WorkerCmd::RebuildAll => {
+                    let _ = store.clear_all();
+                    sync_file_index_into_queue(
+                        &store,
+                        &file_index,
+                        &search_cfg,
+                        &intelli_cfg,
+                        &live,
+                    );
+                    did_initial_sync = true;
+                    last_file_epoch = file_index.stats().last_indexed_epoch;
+                    last_scan = Instant::now();
+                }
+                WorkerCmd::ScanFileIndex => {
+                    sync_file_index_into_queue(
+                        &store,
+                        &file_index,
+                        &search_cfg,
+                        &intelli_cfg,
+                        &live,
+                    );
+                    did_initial_sync = true;
+                    last_file_epoch = file_index.stats().last_indexed_epoch;
+                    last_scan = Instant::now();
+                }
+                WorkerCmd::NotifyPathsChanged { upserts, removals } => {
+                    let _ = store.remove_paths(&removals);
+                    let jobs = collect_eligible_jobs(upserts, &search_cfg, &intelli_cfg);
+                    if !jobs.is_empty() {
+                        let _ = store.enqueue_jobs(&jobs, intelli_cfg.max_queued_jobs);
+                    }
+                }
+            }
+        }
+
+        if last_resource_check.elapsed() >= Duration::from_secs(3) {
+            sys_res = SystemResourceState::sample();
+            last_resource_check = Instant::now();
+            if let Ok(mut g) = live.write() {
+                g.on_battery = sys_res.on_battery;
+            }
+        }
+
+        // Unload heavy ML sessions after configured idle period and trim memory.
+        let idle_dur = Duration::from_secs(intelli_cfg.model_idle_unload_secs.max(10));
+        let ocr_unloaded = OcrService::unload_if_idle(idle_dur);
+        let sem_unloaded = SemanticService::unload_if_idle(idle_dur);
+        if sem_unloaded {
+            tokenizer_cache = None;
+        }
+        if ocr_unloaded || sem_unloaded {
+            aqiro_platform::trim_process_memory();
+        }
+
+        if paused.load(Ordering::Relaxed)
+            || !intelli_cfg.background_indexing_enabled
+            || intelli_cfg.indexed_directories.is_empty()
+        {
+            if intelli_cfg.indexed_directories.is_empty() {
+                set_live(
+                    &live,
+                    IntelliIndexingStage::Idle,
+                    "No Intelli Search folders selected",
+                    Some(0),
+                );
+                if !store.list_all_indexed_paths().is_empty() {
+                    let _ = store.clear_all();
+                }
+            }
+            match cmd_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(WorkerCmd::Shutdown) => return,
+                Ok(other) => match other {
+                    WorkerCmd::Pause => {
+                        set_live(&live, IntelliIndexingStage::Paused, "Paused by user", None);
+                    }
+                    WorkerCmd::Resume => {
+                        set_live(&live, IntelliIndexingStage::Idle, "Resuming...", None);
+                    }
+                    WorkerCmd::UpdateConfig { search, intelli } => {
+                        search_cfg = *search;
+                        intelli_cfg = *intelli;
+                        did_initial_sync = false;
+                    }
+                    WorkerCmd::ClearIndex => {
+                        let _ = store.clear_all();
+                        OcrService::unload_now();
+                        SemanticService::unload_now();
+                        tokenizer_cache = None;
+                        aqiro_platform::trim_process_memory();
+                        set_live(&live, IntelliIndexingStage::Idle, "Index cleared", None);
+                    }
+                    WorkerCmd::RebuildAll => {
+                        let _ = store.clear_all();
+                        sync_file_index_into_queue(
+                            &store,
+                            &file_index,
+                            &search_cfg,
+                            &intelli_cfg,
+                            &live,
+                        );
+                        did_initial_sync = true;
+                        last_file_epoch = file_index.stats().last_indexed_epoch;
+                        last_scan = Instant::now();
+                    }
+                    WorkerCmd::ScanFileIndex => {
+                        sync_file_index_into_queue(
+                            &store,
+                            &file_index,
+                            &search_cfg,
+                            &intelli_cfg,
+                            &live,
+                        );
+                        did_initial_sync = true;
+                        last_file_epoch = file_index.stats().last_indexed_epoch;
+                        last_scan = Instant::now();
+                    }
+                    WorkerCmd::NotifyPathsChanged { upserts, removals } => {
+                        let _ = store.remove_paths(&removals);
+                        let jobs = collect_eligible_jobs(upserts, &search_cfg, &intelli_cfg);
+                        if !jobs.is_empty() {
+                            let _ = store.enqueue_jobs(&jobs, intelli_cfg.max_queued_jobs);
+                        }
+                    }
+                    WorkerCmd::Shutdown => return,
+                },
+                Err(_) => {}
+            }
+            continue;
+        }
+
+        // Resource policy throttling (Battery Saver / Balanced / Performance)
+        if should_yield_for_resources(&intelli_cfg, &sys_res) {
+            set_live(
+                &live,
+                IntelliIndexingStage::Paused,
+                if sys_res.on_battery {
+                    "Throttled / Paused on battery"
+                } else {
+                    "Yielding during high system load"
+                },
+                None,
+            );
+            std::thread::sleep(Duration::from_millis(800));
+            continue;
+        }
+
+        // Sync directly from user-chosen Intelli Search folders on startup or 30m fallback.
+        let fi_stats = file_index.stats();
+        let should_sync = !did_initial_sync
+            || (fi_stats.last_indexed_epoch.is_some()
+                && fi_stats.last_indexed_epoch != last_file_epoch)
+            || last_scan.elapsed() >= Duration::from_secs(1800);
+        if should_sync {
+            sync_file_index_into_queue(&store, &file_index, &search_cfg, &intelli_cfg, &live);
+            did_initial_sync = true;
+            last_file_epoch = fi_stats.last_indexed_epoch;
+            last_scan = Instant::now();
+        }
+
+        if let Some(job) = store.pop_next_queued_job() {
+            if tokenizer_cache.is_none() {
+                tokenizer_cache = SemanticService::load_tokenizer_only().ok();
+            }
+            process_single_job(
+                &store,
+                &job,
+                &search_cfg,
+                &intelli_cfg,
+                tokenizer_cache.as_ref(),
+                &live,
+            );
+
+            // Inter-job pacing keeps CPU spikes smooth across files
+            let sleep_ms = match intelli_cfg.performance_profile {
+                PerformanceProfile::BatterySaver => 180,
+                PerformanceProfile::Balanced => 30,
+                PerformanceProfile::Performance => 5,
+            };
+            std::thread::sleep(Duration::from_millis(sleep_ms));
+        } else {
+            set_live(
+                &live,
+                IntelliIndexingStage::Completed,
+                "Index up to date",
+                None,
+            );
+            match cmd_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(WorkerCmd::Shutdown) => return,
+                Ok(other) => {
+                    // Push back cleanly by executing inline on next wakeup
+                    match other {
+                        WorkerCmd::Pause => {
+                            set_live(&live, IntelliIndexingStage::Paused, "Paused by user", None);
+                        }
+                        WorkerCmd::RebuildAll => {
+                            let _ = store.clear_all();
+                            sync_file_index_into_queue(
+                                &store,
+                                &file_index,
+                                &search_cfg,
+                                &intelli_cfg,
+                                &live,
+                            );
+                            last_scan = Instant::now();
+                        }
+                        WorkerCmd::ScanFileIndex => {
+                            sync_file_index_into_queue(
+                                &store,
+                                &file_index,
+                                &search_cfg,
+                                &intelli_cfg,
+                                &live,
+                            );
+                            last_scan = Instant::now();
+                        }
+                        WorkerCmd::ClearIndex => {
+                            let _ = store.clear_all();
+                            OcrService::unload_now();
+                            SemanticService::unload_now();
+                            set_live(&live, IntelliIndexingStage::Idle, "Index cleared", None);
+                        }
+                        WorkerCmd::UpdateConfig { search, intelli } => {
+                            search_cfg = *search;
+                            intelli_cfg = *intelli;
+                        }
+                        _ => {}
+                    };
+                }
+                Err(_) => {}
+            }
+        }
+    }
+}
+
+fn should_yield_for_resources(cfg: &IntelliSearchConfig, sys: &SystemResourceState) -> bool {
+    match cfg.performance_profile {
+        PerformanceProfile::BatterySaver => {
+            (cfg.pause_on_battery && sys.on_battery)
+                || sys.cpu_load_ratio > 0.70
+                || (cfg.prefer_idle_periods && sys.user_idle_secs < 4)
+        }
+        PerformanceProfile::Balanced => {
+            (cfg.pause_on_battery && sys.on_battery && sys.cpu_load_ratio > 0.50)
+                || sys.cpu_load_ratio > 0.90
+        }
+        PerformanceProfile::Performance => sys.cpu_load_ratio > 1.25,
+    }
+}
+
+fn collect_eligible_jobs(
+    paths: Vec<PathBuf>,
+    search_cfg: &SearchConfig,
+    intelli_cfg: &IntelliSearchConfig,
+) -> Vec<QueuedJob> {
+    paths
+        .into_iter()
+        .filter(|p| is_path_eligible(p, search_cfg, intelli_cfg))
+        .filter_map(|p| {
+            let m = std::fs::metadata(&p).ok()?;
+            if !m.is_file() {
+                return None;
+            }
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            Some(QueuedJob {
+                path: p,
+                size_bytes: m.len(),
+                modified_epoch: mtime,
+            })
+        })
+        .collect()
+}
+
+fn sync_file_index_into_queue(
+    store: &IntelliStore,
+    _file_index: &FileIndex,
+    search_cfg: &SearchConfig,
+    intelli_cfg: &IntelliSearchConfig,
+    live: &Arc<RwLock<WorkerLiveState>>,
+) {
+    if intelli_cfg.indexed_directories.is_empty() {
+        if !store.list_all_indexed_paths().is_empty() {
+            let _ = store.clear_all();
+        }
+        set_live(
+            live,
+            IntelliIndexingStage::Idle,
+            "No Intelli Search folders selected",
+            Some(0),
+        );
+        return;
+    }
+
+    set_live(
+        live,
+        IntelliIndexingStage::Discovering,
+        "Scanning selected Intelli Search folders...",
+        None,
+    );
+
+    let max_depth = search_cfg.max_index_depth.max(1);
+    let max_discover = intelli_cfg.max_queued_jobs.max(64) * 16;
+    let mut eligible: Vec<QueuedJob> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    for root in &intelli_cfg.indexed_directories {
+        if !root.exists() {
+            continue;
+        }
+        let walker = WalkDir::new(root)
+            .follow_links(false)
+            .max_depth(max_depth)
+            .into_iter();
+        for entry in walker.flatten() {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if !is_path_eligible(path, search_cfg, intelli_cfg) || !seen.insert(path.to_path_buf())
+            {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                eligible.push(QueuedJob {
+                    path: path.to_path_buf(),
+                    size_bytes: meta.len(),
+                    modified_epoch: mtime,
+                });
+                if eligible.len() >= max_discover {
+                    break;
+                }
+            }
+        }
+        if eligible.len() >= max_discover {
+            break;
+        }
+    }
+
+    if let Ok(mut g) = live.write() {
+        g.total_discovered_files = eligible.len();
+    }
+
+    // Prune deleted or newly-excluded files cleanly from IntelliStore
+    let live_set: HashSet<&Path> = eligible.iter().map(|e| e.path.as_path()).collect();
+    let stale_paths: Vec<PathBuf> = store
+        .list_all_indexed_paths()
+        .into_iter()
+        .filter(|p| !live_set.contains(p.as_path()) || !p.exists())
+        .collect();
+    if !stale_paths.is_empty() {
+        let _ = store.remove_paths(&stale_paths);
+    }
+
+    // Enqueue only new/changed/incomplete files cleanly
+    let mut to_enqueue = Vec::new();
+    for entry in eligible {
+        if !store.is_up_to_date(
+            &entry.path,
+            entry.size_bytes,
+            entry.modified_epoch,
+            INTELLI_EXTRACTION_VERSION,
+            SEMANTIC_MODEL_VERSION,
+        ) {
+            to_enqueue.push(entry);
+        }
+    }
+    if !to_enqueue.is_empty() {
+        let _ = store.enqueue_jobs(&to_enqueue, intelli_cfg.max_queued_jobs);
+    }
+}
+
+pub fn process_job_sync(
+    store: &IntelliStore,
+    job: &QueuedJob,
+    search_cfg: &SearchConfig,
+    intelli_cfg: &IntelliSearchConfig,
+    tokenizer: Option<&aqiro_semantic::BertWordPieceTokenizer>,
+) {
+    let live = Arc::new(RwLock::new(WorkerLiveState::default()));
+    process_single_job(store, job, search_cfg, intelli_cfg, tokenizer, &live);
+}
+
+fn process_single_job(
+    store: &IntelliStore,
+    job: &QueuedJob,
+    search_cfg: &SearchConfig,
+    intelli_cfg: &IntelliSearchConfig,
+    tokenizer: Option<&aqiro_semantic::BertWordPieceTokenizer>,
+    live: &Arc<RwLock<WorkerLiveState>>,
+) {
+    if !job.path.exists() {
+        let _ = store.remove_paths(std::slice::from_ref(&job.path));
+        return;
+    }
+    if !is_path_eligible(&job.path, search_cfg, intelli_cfg) {
+        return;
+    }
+    if store.is_up_to_date(
+        &job.path,
+        job.size_bytes,
+        job.modified_epoch,
+        INTELLI_EXTRACTION_VERSION,
+        SEMANTIC_MODEL_VERSION,
+    ) {
+        return;
+    }
+
+    let kind = classify_supported_extension(&job.path);
+    let kind_str = match kind {
+        SupportedFileKind::Image => "image",
+        SupportedFileKind::Pdf => "pdf",
+        SupportedFileKind::Text => "text",
+        SupportedFileKind::Unsupported => return,
+    };
+
+    let fp = match fast_file_fingerprint(&job.path, job.size_bytes, job.modified_epoch) {
+        Ok(fp) => fp,
+        Err(err) => {
+            let _ = store.mark_failed(
+                &job.path,
+                kind_str,
+                job.size_bytes,
+                job.modified_epoch,
+                &err,
+                INTELLI_EXTRACTION_VERSION,
+            );
+            return;
+        }
+    };
+
+    let resume_page = store.get_resume_page(&job.path, &fp);
+    let _ = store.mark_in_progress(
+        &job.path,
+        kind_str,
+        job.size_bytes,
+        job.modified_epoch,
+        &fp,
+        INTELLI_EXTRACTION_VERSION,
+        resume_page,
+    );
+
+    let file_label = job
+        .path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .to_string();
+    let stage = if kind == SupportedFileKind::Image {
+        IntelliIndexingStage::ProcessingOcr
+    } else {
+        IntelliIndexingStage::Extracting
+    };
+    set_live(live, stage, &format!("Indexing {file_label}"), None);
+
+    let outcome = match extract_file_content(
+        &job.path,
+        intelli_cfg.max_file_size_mb,
+        intelli_cfg.max_image_dimension,
+        intelli_cfg.max_pdf_pages,
+        resume_page,
+        |done_page| {
+            let _ = store.mark_in_progress(
+                &job.path,
+                kind_str,
+                job.size_bytes,
+                job.modified_epoch,
+                &fp,
+                INTELLI_EXTRACTION_VERSION,
+                done_page,
+            );
+        },
+    ) {
+        Ok(out) => out,
+        Err(err) => {
+            let _ = store.mark_failed(
+                &job.path,
+                kind_str,
+                job.size_bytes,
+                job.modified_epoch,
+                &err,
+                INTELLI_EXTRACTION_VERSION,
+            );
+            return;
+        }
+    };
+
+    set_live(
+        live,
+        IntelliIndexingStage::GeneratingEmbeddings,
+        &format!("Embedding {file_label}"),
+        None,
+    );
+
+    // Build chunks and compute All-MiniLM-L6-v2 embeddings sequentially inside bounded memory.
+    let mut chunks_to_persist = Vec::new();
+    if !outcome.segments.is_empty() {
+        let seg_inputs: Vec<TextSegmentInput> = outcome
+            .segments
+            .iter()
+            .map(|s| TextSegmentInput {
+                text: s.text.clone(),
+                page_number: s.page_number,
+                line_start: s.line_start,
+                source_kind: s.source_kind.as_str().to_string(),
+            })
+            .collect();
+
+        let fallback_tok = if tokenizer.is_none() {
+            SemanticService::load_tokenizer_only().ok()
+        } else {
+            None
+        };
+        let active_tok = tokenizer.or(fallback_tok.as_ref());
+
+        if let Some(tok) = active_tok {
+            let doc_chunks = chunk_segments(
+                &seg_inputs,
+                tok,
+                intelli_cfg.chunk_target_tokens,
+                intelli_cfg.chunk_overlap_tokens,
+                96,
+            );
+            for ch in doc_chunks {
+                let embedding = SemanticService::embed_chunk_tokens(&ch.token_ids)
+                    .unwrap_or_else(|_| Vec::new());
+                chunks_to_persist.push(ChunkToPersist {
+                    chunk_index: ch.chunk_index,
+                    source_kind: ContentSourceKind::from_db(&ch.source_kind),
+                    page_number: ch.page_number,
+                    line_start: ch.line_start,
+                    content_text: ch.text,
+                    embedding,
+                });
+            }
+        } else {
+            // Graceful fallback when semantic tokenizer is absent: still index full lexical & OCR text.
+            for (idx, seg) in outcome.segments.iter().enumerate() {
+                chunks_to_persist.push(ChunkToPersist {
+                    chunk_index: idx,
+                    source_kind: seg.source_kind,
+                    page_number: seg.page_number,
+                    line_start: seg.line_start,
+                    content_text: seg.text.clone(),
+                    embedding: Vec::new(),
+                });
+            }
+        }
+    }
+
+    set_live(
+        live,
+        IntelliIndexingStage::UpdatingIndex,
+        &format!("Committing {file_label}"),
+        None,
+    );
+
+    if let Err(err) = store.commit_indexed_document(
+        &job.path,
+        kind_str,
+        job.size_bytes,
+        job.modified_epoch,
+        &fp,
+        INTELLI_EXTRACTION_VERSION,
+        outcome.page_count,
+        outcome.ocr_jobs_completed,
+        &chunks_to_persist,
+    ) {
+        let _ = store.mark_failed(
+            &job.path,
+            kind_str,
+            job.size_bytes,
+            job.modified_epoch,
+            &err,
+            INTELLI_EXTRACTION_VERSION,
+        );
+    }
+}
+
+pub fn is_path_eligible(
+    path: &Path,
+    search_cfg: &SearchConfig,
+    intelli_cfg: &IntelliSearchConfig,
+) -> bool {
+    if intelli_cfg.indexed_directories.is_empty()
+        || !intelli_cfg
+            .indexed_directories
+            .iter()
+            .any(|root| path.starts_with(root))
+    {
+        return false;
+    }
+
+    // Reject symlinks cleanly for security & cycle prevention
+    if std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+
+    let kind = classify_supported_extension(path);
+    if kind == SupportedFileKind::Unsupported {
+        return false;
+    }
+
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let ext_l = ext.to_ascii_lowercase();
+        if intelli_cfg
+            .excluded_extensions
+            .iter()
+            .any(|ex| ex.trim_start_matches('.').eq_ignore_ascii_case(&ext_l))
+        {
+            return false;
+        }
+    }
+
+    for comp in path.components() {
+        let s = comp.as_os_str().to_string_lossy().to_ascii_lowercase();
+        if s.starts_with('.') && s != ".env" {
+            return false;
+        }
+        if search_cfg
+            .excluded_directories
+            .iter()
+            .any(|ex| ex.eq_ignore_ascii_case(&s))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn set_live(
+    live: &Arc<RwLock<WorkerLiveState>>,
+    stage: IntelliIndexingStage,
+    detail: &str,
+    discovered: Option<usize>,
+) {
+    if let Ok(mut g) = live.write() {
+        g.stage = stage;
+        g.status_detail = detail.to_string();
+        if let Some(d) = discovered {
+            g.total_discovered_files = d;
+        }
+    }
+}
