@@ -133,6 +133,7 @@ impl ThemePalette {
         visuals.window_corner_radius = self.panel_radius;
         visuals.extreme_bg_color = to_color32_opaque(self.tokens.search.background);
         visuals.faint_bg_color = to_color32_opaque(self.tokens.surface.default);
+        visuals.slider_trailing_fill = true;
         visuals.selection.bg_fill = self.capsule_bg;
         visuals.selection.stroke = Stroke::new(1.0, self.capsule_ink);
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.ink);

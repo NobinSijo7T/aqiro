@@ -5,6 +5,7 @@ use crate::onboarding::{
     OnboardingCommand, OnboardingState, OnboardingStep, render_onboarding_view,
 };
 use crate::theme::ThemePalette;
+use crate::views::clipboard::{ClipboardFilter, ClipboardUiState};
 use crate::views::launcher::{LauncherUiCommand, LauncherViewState, render_launcher_view};
 use crate::views::settings::{
     SettingsCommand, SettingsTab, SettingsViewState, ShortcutTarget, render_settings_view,
@@ -17,17 +18,19 @@ use aqiro_ai::{
 };
 use aqiro_core::{
     ActionKind, AdaptiveMode, AdaptiveSource, AdaptiveUpdateBehavior, AiProviderKind, AppConfig,
-    AppearanceConfig, CategoryFilter, IconHint, ResultAction, SearchMode, SearchResult, UsageStore,
-    WebSearchEngine,
+    AppearanceConfig, CategoryFilter, ClipboardEntry, ClipboardEntryKind, ClipboardStore, IconHint,
+    ResultAction, SearchMode, SearchResult, UsageStore, WebSearchEngine,
 };
 use aqiro_indexer::{FileIndex, LiveFileWatcher};
+use aqiro_ocr::OcrService;
 use aqiro_platform::{
-    HotkeyHandle, HotkeyStatus, IpcCommand, IpcListener, OsSecretStore, SecretId, SecretStore,
-    StartupRegistrationState, WallpaperDescriptor, WallpaperWatcherHandle,
-    apply_native_window_effects, available_wallpaper_monitors, build_wallpaper_source_key,
-    execute_action, install_desktop_shortcut_binding, mask_secret_preview, normalize_shortcut_spec,
-    parse_hotkey_string, prefers_reduced_motion, query_current_wallpaper, query_launch_at_login,
-    register_global_hotkey, set_launch_at_login, shortcuts_conflict, start_wallpaper_watcher,
+    ClipboardEvent, ClipboardServiceHandle, HotkeyHandle, HotkeyStatus, IpcCommand, IpcListener,
+    OsSecretStore, SecretId, SecretStore, StartupRegistrationState, WallpaperDescriptor,
+    WallpaperWatcherHandle, apply_native_window_effects, available_wallpaper_monitors,
+    build_wallpaper_source_key, execute_action, install_desktop_shortcut_binding,
+    mask_secret_preview, normalize_shortcut_spec, parse_hotkey_string, pick_wallpaper_image_file,
+    prefers_reduced_motion, query_current_wallpaper, query_launch_at_login, register_global_hotkey,
+    set_launch_at_login, shortcuts_conflict, start_wallpaper_watcher,
 };
 use aqiro_providers::{AppProvider, provider_for_engine};
 use aqiro_search::{SearchEngine, SearchResponse};
@@ -90,6 +93,8 @@ type PaletteExtractMsg = (
     bool,
 );
 
+type OcrResultMsg = (i64, u64, Result<String, String>);
+
 struct PendingConfirmation {
     result: SearchResult,
     action: ResultAction,
@@ -136,6 +141,8 @@ pub struct LauncherApp {
     wallpaper_watch_rx: Option<Receiver<WallpaperDescriptor>>,
     palette_extract_tx: Sender<PaletteExtractMsg>,
     palette_extract_rx: Receiver<PaletteExtractMsg>,
+    image_pick_tx: Sender<Option<PathBuf>>,
+    image_pick_rx: Receiver<Option<PathBuf>>,
     active_extracted_palette: Option<(String, String, ExtractedWallpaperPalette)>,
     theme_anim_active: bool,
     last_resolved_theme_key: Option<String>,
@@ -156,6 +163,10 @@ pub struct LauncherApp {
     debounce_deadline: Option<Instant>,
     last_theme_dark: Option<bool>,
     effects_applied: bool,
+    applied_index_snapshot: (Vec<PathBuf>, Vec<String>, usize, bool),
+    applied_default_mode: SearchMode,
+    applied_web_grounding_default: bool,
+    ai_tab_autoloaded: bool,
     preview_cache_path: Option<String>,
     preview_cache_text: Option<String>,
     new_dir_input: String,
@@ -166,6 +177,17 @@ pub struct LauncherApp {
     icon_requested: HashSet<String>,
     icon_req_tx: Sender<(String, PathBuf)>,
     icon_res_rx: Receiver<IconLoadResult>,
+    clipboard_store: ClipboardStore,
+    clipboard_service: ClipboardServiceHandle,
+    clipboard_rx: Receiver<ClipboardEvent>,
+    clipboard_entries: Vec<ClipboardEntry>,
+    clipboard_filter: ClipboardFilter,
+    clipboard_selected_index: usize,
+    clipboard_thumbnails: HashMap<i64, TextureHandle>,
+    ocr_busy_id: Option<i64>,
+    ocr_last_elapsed_ms: Option<(i64, u64)>,
+    ocr_tx: Sender<OcrResultMsg>,
+    ocr_rx: Receiver<OcrResultMsg>,
     onboarding_state: OnboardingState,
     startup_status_msg: Option<String>,
     reduced_motion_os: bool,
@@ -235,6 +257,30 @@ impl LauncherApp {
         let theme_registry = ThemeRegistry::new(Some(AppConfig::custom_themes_dir()));
         let theme_manager = ThemeManager::new(theme_registry);
         let (palette_extract_tx, palette_extract_rx) = channel();
+        let (image_pick_tx, image_pick_rx) = channel();
+        let (clipboard_tx, clipboard_rx) = channel();
+        let (ocr_tx, ocr_rx) = channel();
+        let paths = AppConfig::paths();
+        let clipboard_store =
+            ClipboardStore::open(&paths.clipboard_db_path(), &paths.clipboard_images_dir())
+                .unwrap_or_else(|err| {
+                    tracing::error!(
+                        ?err,
+                        "failed opening clipboard.db; using in-memory fallback"
+                    );
+                    ClipboardStore::open_in_memory(&paths.clipboard_images_dir())
+                        .expect("in-memory clipboard store")
+                });
+        let clipboard_entries = clipboard_store
+            .list_recent(config.clipboard.max_history_items)
+            .unwrap_or_default();
+        let clipboard_service = ClipboardServiceHandle::start(
+            clipboard_store.clone(),
+            clipboard_tx,
+            config.clipboard.enabled,
+            config.clipboard.capture_images,
+            config.clipboard.max_history_items,
+        );
         let system_is_dark = cc.egui_ctx.system_theme() == Some(egui::Theme::Dark);
         let init_wp = query_current_wallpaper(
             ThemeManager::resolve_is_dark(&config.appearance, system_is_dark),
@@ -255,6 +301,7 @@ impl LauncherApp {
                 init_wp.status_detail.clone()
             },
             adaptive_extracting: false,
+            adaptive_browsing: false,
             adaptive_source_label: init_wp.monitor_label.clone(),
             adaptive_auto_supported: init_wp.auto_detection_available,
             available_monitors: available_wallpaper_monitors(),
@@ -268,6 +315,14 @@ impl LauncherApp {
         let init_tokens = theme_manager.resolve_base_tokens(&config.appearance, system_is_dark);
         let palette = ThemePalette::from_tokens(init_tokens, config.appearance.font_size);
         palette.apply_to_ctx(&cc.egui_ctx);
+        let init_index_snapshot = (
+            config.search.indexed_directories.clone(),
+            config.search.excluded_directories.clone(),
+            config.search.max_index_depth,
+            config.search.enable_file_provider,
+        );
+        let init_default_mode = config.default_search_mode;
+        let init_web_grounding_default = config.ai.web_grounding.enabled_by_default;
 
         let mut app = Self {
             config,
@@ -310,6 +365,8 @@ impl LauncherApp {
             wallpaper_watch_rx: None,
             palette_extract_tx,
             palette_extract_rx,
+            image_pick_tx,
+            image_pick_rx,
             active_extracted_palette: None,
             theme_anim_active: false,
             last_resolved_theme_key: None,
@@ -330,6 +387,10 @@ impl LauncherApp {
             debounce_deadline: None,
             last_theme_dark: Some(palette.is_dark),
             effects_applied: false,
+            applied_index_snapshot: init_index_snapshot,
+            applied_default_mode: init_default_mode,
+            applied_web_grounding_default: init_web_grounding_default,
+            ai_tab_autoloaded: false,
             preview_cache_path: None,
             preview_cache_text: None,
             new_dir_input: String::new(),
@@ -339,6 +400,17 @@ impl LauncherApp {
             icon_requested: HashSet::new(),
             icon_req_tx,
             icon_res_rx,
+            clipboard_store,
+            clipboard_service,
+            clipboard_rx,
+            clipboard_entries,
+            clipboard_filter: ClipboardFilter::All,
+            clipboard_selected_index: 0,
+            clipboard_thumbnails: HashMap::new(),
+            ocr_busy_id: None,
+            ocr_last_elapsed_ms: None,
+            ocr_tx,
+            ocr_rx,
             onboarding_state,
             startup_status_msg,
             reduced_motion_os,
@@ -402,6 +474,8 @@ impl LauncherApp {
         ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
         if visible {
             ctx.send_viewport_cmd(ViewportCommand::Focus);
+            self.clipboard_service.poll_now();
+            self.reload_clipboard_entries();
             if self.screen == ActiveScreen::Launcher {
                 self.request_focus_input = true;
                 if self.active_mode == SearchMode::Default {
@@ -565,8 +639,15 @@ impl LauncherApp {
                 if self.config.appearance.active_theme_id != id {
                     self.config.appearance.previous_theme_id =
                         Some(self.config.appearance.active_theme_id.clone());
-                    self.config.appearance.active_theme_id = id;
+                    self.config.appearance.active_theme_id = id.clone();
                 }
+                self.config.appearance.border_radius = self
+                    .theme_manager
+                    .registry
+                    .get(&id)
+                    .signature_tokens()
+                    .effect
+                    .corner_radius;
                 self.theme_studio_ui.preview_theme_id = None;
                 self.onboarding_state.preview_theme_id = None;
                 self.theme_manager.invalidate_derived_cache();
@@ -582,8 +663,15 @@ impl LauncherApp {
             ThemeStudioCommand::RestorePreviousTheme => {
                 if let Some(prev) = self.config.appearance.previous_theme_id.take() {
                     let cur = self.config.appearance.active_theme_id.clone();
-                    self.config.appearance.active_theme_id = prev;
+                    self.config.appearance.active_theme_id = prev.clone();
                     self.config.appearance.previous_theme_id = Some(cur);
+                    self.config.appearance.border_radius = self
+                        .theme_manager
+                        .registry
+                        .get(&prev)
+                        .signature_tokens()
+                        .effect
+                        .corner_radius;
                     self.theme_studio_ui.preview_theme_id = None;
                     self.theme_manager.invalidate_derived_cache();
                     self.effects_applied = false;
@@ -642,14 +730,32 @@ impl LauncherApp {
                 self.theme_manager.invalidate_derived_cache();
                 self.refresh_wallpaper_palette(ctx, false);
             }
+            ThemeStudioCommand::BrowseManualWallpaper => {
+                if !self.theme_studio_ui.adaptive_browsing {
+                    self.theme_studio_ui.adaptive_browsing = true;
+                    let tx = self.image_pick_tx.clone();
+                    let ctx_clone = ctx.clone();
+                    std::thread::Builder::new()
+                        .name("aqiro-image-picker".to_string())
+                        .spawn(move || {
+                            let picked = pick_wallpaper_image_file();
+                            let _ = tx.send(picked);
+                            ctx_clone.request_repaint();
+                        })
+                        .ok();
+                }
+            }
             ThemeStudioCommand::LoadManualWallpaper(raw_path) => {
-                let p = PathBuf::from(raw_path.trim());
+                let p = normalize_manual_image_path(&raw_path);
                 if !p.is_file() {
-                    self.theme_studio_ui.adaptive_status =
-                        format!("Wallpaper file not found: {}", p.display());
-                    self.theme_studio_ui.feedback =
-                        Some((false, "Manual wallpaper file does not exist.".to_string()));
+                    let msg = format!(
+                        "Image file not found: {} (check path or use Browse).",
+                        p.display()
+                    );
+                    self.theme_studio_ui.adaptive_status = msg.clone();
+                    self.theme_studio_ui.feedback = Some((false, msg));
                 } else {
+                    self.theme_studio_ui.manual_image_input = p.display().to_string();
                     self.config.appearance.adaptive.source = AdaptiveSource::ManualImage;
                     self.config.appearance.adaptive.mode = AdaptiveMode::ManualWallpaper;
                     self.config.appearance.adaptive.manual_wallpaper_path = Some(p);
@@ -838,15 +944,33 @@ impl LauncherApp {
         if models.is_empty() {
             return;
         }
+        let has_llama = provider == AiProviderKind::Groq
+            && models
+                .iter()
+                .any(|m| m.id.to_ascii_lowercase().contains("llama"));
         let selected = match provider {
             AiProviderKind::Groq => &mut self.config.ai.groq.preferred_model,
             AiProviderKind::Ollama => &mut self.config.ai.ollama.preferred_model,
         };
-        let still_exists = selected
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty() && models.iter().any(|m| m.id == s));
+        let is_legacy_allam = provider == AiProviderKind::Groq
+            && has_llama
+            && selected
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("allam-2-7b"));
+        let still_exists = !is_legacy_allam
+            && selected
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty() && models.iter().any(|m| m.id == s));
         if !still_exists {
-            *selected = Some(models[0].id.clone());
+            let preferred = if provider == AiProviderKind::Groq {
+                models
+                    .iter()
+                    .find(|m| m.id.to_ascii_lowercase().contains("llama"))
+                    .unwrap_or(&models[0])
+            } else {
+                &models[0]
+            };
+            *selected = Some(preferred.id.clone());
             let _ = self.config.save();
         }
     }
@@ -1639,7 +1763,62 @@ impl LauncherApp {
             theme_updated = true;
         }
 
+        let mut pending_manual_pick: Option<PathBuf> = None;
+        while let Ok(picked) = self.image_pick_rx.try_recv() {
+            self.theme_studio_ui.adaptive_browsing = false;
+            theme_updated = true;
+            if let Some(p) = picked {
+                pending_manual_pick = Some(p);
+            }
+        }
+        if let Some(p) = pending_manual_pick {
+            self.handle_theme_studio_command(
+                ctx,
+                ThemeStudioCommand::LoadManualWallpaper(p.display().to_string()),
+            );
+        }
+
         if ai_updated || theme_updated {
+            ctx.request_repaint();
+        }
+
+        let mut clip_updated = false;
+        while let Ok(ev) = self.clipboard_rx.try_recv() {
+            clip_updated = true;
+            match ev {
+                ClipboardEvent::Captured(_) | ClipboardEvent::HistoryChanged => {
+                    self.reload_clipboard_entries();
+                }
+                ClipboardEvent::PasteCompleted { detail, .. } => {
+                    self.set_status(detail);
+                }
+                ClipboardEvent::Error(err) => {
+                    self.set_status(format!("Clipboard error: {err}"));
+                }
+            }
+        }
+        while let Ok((entry_id, elapsed_ms, res)) = self.ocr_rx.try_recv() {
+            clip_updated = true;
+            if self.ocr_busy_id == Some(entry_id) {
+                self.ocr_busy_id = None;
+            }
+            match res {
+                Ok(text) => {
+                    let _ = self.clipboard_store.set_extracted_text(entry_id, &text);
+                    self.reload_clipboard_entries();
+                    self.ocr_last_elapsed_ms = Some((entry_id, elapsed_ms));
+                    if text.trim().is_empty() {
+                        self.set_status(format!("OCR complete ({elapsed_ms} ms) — no text found"));
+                    } else {
+                        self.set_status(format!("Extracted text ({elapsed_ms} ms)"));
+                    }
+                }
+                Err(err) => {
+                    self.set_status(format!("OCR failed: {err}"));
+                }
+            }
+        }
+        if clip_updated {
             ctx.request_repaint();
         }
 
@@ -1730,6 +1909,116 @@ impl LauncherApp {
             }
         }
     }
+
+    fn sync_after_settings_edit(&mut self, _ctx: &egui::Context) {
+        let cur_snapshot = (
+            self.config.search.indexed_directories.clone(),
+            self.config.search.excluded_directories.clone(),
+            self.config.search.max_index_depth,
+            self.config.search.enable_file_provider,
+        );
+        if cur_snapshot != self.applied_index_snapshot {
+            self.applied_index_snapshot = cur_snapshot;
+            if self.config.search.enable_file_provider {
+                self.file_index.spawn_rebuild(self.config.search.clone());
+                if let Some(w) = &self.file_watcher {
+                    w.reconfigure(&self.config.search.indexed_directories);
+                } else {
+                    self.file_watcher =
+                        LiveFileWatcher::start(self.file_index.clone(), self.config.search.clone());
+                }
+            } else {
+                self.file_watcher = None;
+            }
+        }
+        if self.config.search.enable_app_provider && self.app_provider.count() == 0 {
+            self.app_provider.spawn_refresh();
+        }
+        if self.config.default_search_mode != self.applied_default_mode {
+            self.applied_default_mode = self.config.default_search_mode;
+            self.active_mode = self.config.default_search_mode;
+        }
+        if self.config.ai.web_grounding.enabled_by_default != self.applied_web_grounding_default {
+            self.applied_web_grounding_default = self.config.ai.web_grounding.enabled_by_default;
+            self.ai_web_search = self.config.ai.web_grounding.enabled_by_default;
+        }
+        self.clipboard_service.update_config(
+            self.config.clipboard.enabled,
+            self.config.clipboard.capture_images,
+            self.config.clipboard.max_history_items,
+        );
+        self.active_engine = self.config.web_search.default_engine;
+        if self.active_mode == SearchMode::Default {
+            self.dispatch_search();
+        }
+    }
+
+    fn reload_clipboard_entries(&mut self) {
+        if let Ok(entries) = self
+            .clipboard_store
+            .list_recent(self.config.clipboard.max_history_items)
+        {
+            self.clipboard_entries = entries;
+        }
+    }
+
+    fn paste_clipboard_entry(&mut self, ctx: &egui::Context, id: i64) {
+        let Some(entry) = self.clipboard_entries.iter().find(|e| e.id == id).cloned() else {
+            return;
+        };
+        let _ = self.clipboard_store.mark_used(id);
+        self.reload_clipboard_entries();
+        let auto_paste = self.config.clipboard.auto_paste_on_select;
+        if auto_paste {
+            self.set_visible(ctx, false);
+        }
+        match entry.kind {
+            ClipboardEntryKind::Text => {
+                if let Some(txt) = entry.text_content {
+                    self.clipboard_service
+                        .paste_text_to_active_input(txt, auto_paste);
+                }
+            }
+            ClipboardEntryKind::Image => {
+                if let Some(path) = entry.image_path {
+                    self.clipboard_service
+                        .paste_image_to_active_input(path, auto_paste);
+                }
+            }
+        }
+    }
+
+    fn paste_text_to_active(&mut self, ctx: &egui::Context, text: String) {
+        let auto_paste = self.config.clipboard.auto_paste_on_select;
+        if auto_paste {
+            self.set_visible(ctx, false);
+        }
+        self.clipboard_service
+            .paste_text_to_active_input(text, auto_paste);
+    }
+
+    fn start_ocr_extraction(&mut self, id: i64) {
+        let Some(entry) = self.clipboard_entries.iter().find(|e| e.id == id).cloned() else {
+            return;
+        };
+        if entry.kind != ClipboardEntryKind::Image {
+            return;
+        }
+        let Some(path) = entry.image_path else {
+            self.set_status("Screenshot file missing on disk");
+            return;
+        };
+        self.ocr_busy_id = Some(id);
+        let tx = self.ocr_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("aqiro-ocr-extract".to_string())
+            .spawn(move || {
+                let res = OcrService::extract_text_from_path(&path);
+                let elapsed = res.as_ref().map(|o| o.elapsed_ms).unwrap_or(0);
+                let payload = res.map(|o| o.text);
+                let _ = tx.send((id, elapsed, payload));
+            });
+    }
 }
 
 impl eframe::App for LauncherApp {
@@ -1740,9 +2029,38 @@ impl eframe::App for LauncherApp {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_background_events(ctx);
 
+        // Support dragging a wallpaper image onto Settings -> Appearance
+        if self.screen == ActiveScreen::Settings && self.settings_tab == SettingsTab::Appearance {
+            let dropped_img = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path())
+                    .find(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.to_ascii_lowercase())
+                            .is_some_and(|e| {
+                                matches!(e.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp")
+                            })
+                    })
+                    .map(|p| p.to_path_buf())
+            });
+            if let Some(img_path) = dropped_img {
+                self.handle_theme_studio_command(
+                    ctx,
+                    ThemeStudioCommand::LoadManualWallpaper(img_path.display().to_string()),
+                );
+            }
+        }
+
         // Wake up periodically for hotkey/tray/IPC events even while window is hidden;
         // stream AI responses or animate theme transitions smoothly at ~60Hz while active.
-        if self.ai_state.is_streaming() || self.ai_state.models_loading || self.theme_anim_active {
+        if self.ai_state.is_streaming()
+            || self.ai_state.models_loading
+            || self.theme_anim_active
+            || self.ocr_busy_id.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else {
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -1810,6 +2128,9 @@ impl eframe::App for LauncherApp {
                 if self.capturing_settings_shortcut.is_some() {
                     self.capturing_settings_shortcut = None;
                 } else {
+                    self.sync_after_settings_edit(&ctx);
+                    let _ = self.config.save();
+                    self.effects_applied = false;
                     self.screen = ActiveScreen::Launcher;
                     self.request_focus_input = true;
                 }
@@ -2038,6 +2359,14 @@ impl eframe::App for LauncherApp {
                             preview_cache_text: &mut self.preview_cache_text,
                             app_icons: &self.app_icons,
                             brand_assets: &mut self.brand_assets,
+                            clipboard: ClipboardUiState {
+                                entries: &self.clipboard_entries,
+                                filter: &mut self.clipboard_filter,
+                                selected_index: &mut self.clipboard_selected_index,
+                                ocr_busy_id: self.ocr_busy_id,
+                                ocr_last_elapsed_ms: self.ocr_last_elapsed_ms,
+                                thumbnails: &mut self.clipboard_thumbnails,
+                            },
                         };
 
                         let cmds = render_launcher_view(ui, &palette, &mut view_state);
@@ -2069,6 +2398,10 @@ impl eframe::App for LauncherApp {
                                         SearchMode::Ai => {
                                             let p = self.config.ai.provider;
                                             self.ensure_models_loaded(p, false);
+                                        }
+                                        SearchMode::Clipboard => {
+                                            self.clipboard_service.poll_now();
+                                            self.reload_clipboard_entries();
                                         }
                                     }
                                 }
@@ -2123,8 +2456,57 @@ impl eframe::App for LauncherApp {
                                     self.request_focus_input = true;
                                     self.set_status("Cleared AI session");
                                 }
+                                LauncherUiCommand::ClipboardFilterSelected(filter) => {
+                                    self.clipboard_filter = filter;
+                                    self.clipboard_selected_index = 0;
+                                    self.request_focus_input = true;
+                                }
+                                LauncherUiCommand::ClipboardPasteItem(id) => {
+                                    self.paste_clipboard_entry(&ctx, id);
+                                }
+                                LauncherUiCommand::ClipboardPasteText(text) => {
+                                    self.paste_text_to_active(&ctx, text);
+                                }
+                                LauncherUiCommand::ClipboardExtractText(id) => {
+                                    self.start_ocr_extraction(id);
+                                }
+                                LauncherUiCommand::ClipboardTogglePin(id) => {
+                                    if let Some(cur) =
+                                        self.clipboard_entries.iter().find(|e| e.id == id)
+                                    {
+                                        let next_pin = !cur.pinned;
+                                        let _ = self.clipboard_store.set_pinned(id, next_pin);
+                                        self.reload_clipboard_entries();
+                                        self.set_status(if next_pin {
+                                            "Pinned clipboard item"
+                                        } else {
+                                            "Unpinned clipboard item"
+                                        });
+                                    }
+                                }
+                                LauncherUiCommand::ClipboardDeleteItem(id) => {
+                                    let _ = self.clipboard_store.delete(id);
+                                    self.clipboard_thumbnails.remove(&id);
+                                    self.reload_clipboard_entries();
+                                    self.set_status("Removed clipboard item");
+                                }
+                                LauncherUiCommand::ClipboardClearUnpinned => {
+                                    let _ = self.clipboard_store.clear_unpinned();
+                                    self.clipboard_thumbnails.clear();
+                                    self.clipboard_selected_index = 0;
+                                    self.reload_clipboard_entries();
+                                    self.set_status("Cleared unpinned clipboard history");
+                                }
+                                LauncherUiCommand::ClipboardAskAi(text) => {
+                                    self.active_mode = SearchMode::Ai;
+                                    self.query = text;
+                                    self.request_focus_input = true;
+                                    let p = self.config.ai.provider;
+                                    self.ensure_models_loaded(p, false);
+                                }
                                 LauncherUiCommand::CopyText(text) => {
-                                    ctx.copy_text(text);
+                                    ctx.copy_text(text.clone());
+                                    self.clipboard_service.set_text_only(text);
                                     self.set_status("Copied to clipboard");
                                 }
                                 LauncherUiCommand::OpenUrl(url) => {
@@ -2168,6 +2550,19 @@ impl eframe::App for LauncherApp {
                         }
                     }
                     ActiveScreen::Settings => {
+                        if self.settings_tab == SettingsTab::Ai && !self.ai_tab_autoloaded {
+                            self.ai_tab_autoloaded = true;
+                            if self.secrets_ui.groq_key_present
+                                && self.ai_state.groq_models.is_empty()
+                            {
+                                self.ensure_models_loaded(AiProviderKind::Groq, false);
+                            }
+                            if self.config.ai.provider == AiProviderKind::Ollama
+                                && self.ai_state.ollama_models.is_empty()
+                            {
+                                self.ensure_models_loaded(AiProviderKind::Ollama, false);
+                            }
+                        }
                         let stats = self.file_index.stats();
                         let detail = self.hotkey_detail();
                         let mut settings_state = SettingsViewState {
@@ -2193,11 +2588,12 @@ impl eframe::App for LauncherApp {
                             match cmd {
                                 SettingsCommand::Close => {
                                     self.capturing_settings_shortcut = None;
+                                    self.sync_after_settings_edit(&ctx);
                                     self.screen = ActiveScreen::Launcher;
                                     self.request_focus_input = true;
                                 }
                                 SettingsCommand::SaveConfig => {
-                                    self.active_engine = self.config.web_search.default_engine;
+                                    self.sync_after_settings_edit(&ctx);
                                     if let Err(err) = self.config.save() {
                                         self.set_status(format!("Failed to save config: {err}"));
                                     } else {
@@ -2207,10 +2603,27 @@ impl eframe::App for LauncherApp {
                                 }
                                 SettingsCommand::ResetDefaults => {
                                     self.config = AppConfig::default();
+                                    self.config.onboarding.onboarding_completed = true;
                                     self.active_mode = self.config.default_search_mode;
                                     self.active_engine = self.config.web_search.default_engine;
                                     self.ai_web_search =
                                         self.config.ai.web_grounding.enabled_by_default;
+                                    self.applied_default_mode = self.config.default_search_mode;
+                                    self.applied_web_grounding_default =
+                                        self.config.ai.web_grounding.enabled_by_default;
+                                    self.active_extracted_palette = None;
+                                    self.theme_studio_ui.pending_snapshot = None;
+                                    self.theme_studio_ui.preview_theme_id = None;
+                                    self.theme_studio_ui.manual_image_input.clear();
+                                    self.theme_studio_ui.adaptive_status.clear();
+                                    self.theme_manager.invalidate_derived_cache();
+                                    self.sync_wallpaper_watcher(&ctx);
+                                    let _ = self.apply_hotkey_setting("Alt+Space");
+                                    let _ = self.apply_mode_shortcuts("Alt+Right", "Alt+Left");
+                                    let _ = set_launch_at_login(false);
+                                    self.startup_status_msg = None;
+                                    self.mode_shortcut_status = None;
+                                    self.sync_after_settings_edit(&ctx);
                                     let _ = self.config.save();
                                     self.effects_applied = false;
                                     self.set_status("Restored default settings");
@@ -2227,12 +2640,10 @@ impl eframe::App for LauncherApp {
                                         );
                                     }
                                 }
-                                SettingsCommand::ReapplyHotkey => {
-                                    let spec = self.config.hotkeys.toggle_launcher.clone();
-                                    let (ok, msg) = self.apply_hotkey_setting(&spec);
-                                    if !ok {
-                                        self.set_status(msg);
-                                    }
+                                SettingsCommand::ApplyHotkey(spec) => {
+                                    let res = self.apply_hotkey_setting(&spec);
+                                    self.mode_shortcut_status = Some(res.clone());
+                                    self.set_status(res.1);
                                 }
                                 SettingsCommand::ApplyModeShortcuts {
                                     next_mode,
@@ -2243,9 +2654,21 @@ impl eframe::App for LauncherApp {
                                     self.set_status(res.1);
                                 }
                                 SettingsCommand::RestoreDefaultShortcuts => {
-                                    let res = self.apply_mode_shortcuts("Alt+Right", "Alt+Left");
-                                    self.mode_shortcut_status = Some(res.clone());
-                                    self.set_status(res.1);
+                                    let hk_res = self.apply_hotkey_setting("Alt+Space");
+                                    let mode_res = self.apply_mode_shortcuts("Alt+Right", "Alt+Left");
+                                    let combined = if hk_res.0 && mode_res.0 {
+                                        (
+                                            true,
+                                            "Restored default shortcuts (Alt+Space, Alt+Left, Alt+Right)."
+                                                .to_string(),
+                                        )
+                                    } else if !hk_res.0 {
+                                        hk_res
+                                    } else {
+                                        mode_res
+                                    };
+                                    self.mode_shortcut_status = Some(combined.clone());
+                                    self.set_status(combined.1);
                                 }
                                 SettingsCommand::InstallDesktopShortcut => {
                                     match install_desktop_shortcut_binding(
@@ -2407,4 +2830,29 @@ impl eframe::App for LauncherApp {
             }
         }
     }
+}
+
+fn normalize_manual_image_path(raw: &str) -> PathBuf {
+    let mut s = raw.trim();
+    if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
+        || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
+    {
+        s = s[1..s.len() - 1].trim();
+    }
+    if let Some(rest) = s.strip_prefix("file:///") {
+        // On Windows `file:///C:/...` -> `C:/...`; on Unix keep leading `/`
+        if rest.as_bytes().get(1) == Some(&b':') {
+            return PathBuf::from(rest);
+        }
+        return PathBuf::from(format!("/{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix("file://") {
+        return PathBuf::from(rest);
+    }
+    if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\"))
+        && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(s)
 }

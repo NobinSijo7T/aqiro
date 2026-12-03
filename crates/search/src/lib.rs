@@ -187,4 +187,57 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[tokio::test]
+    async fn search_settings_max_results_excluded_dirs_and_provider_toggles_work() {
+        let base =
+            std::env::temp_dir().join(format!("aqiro-search-settings-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("docs")).expect("create docs");
+        fs::create_dir_all(base.join("skip_me")).expect("create excluded dir");
+        fs::write(base.join("docs/report_a.txt"), b"a").expect("write a");
+        fs::write(base.join("docs/report_b.txt"), b"b").expect("write b");
+        fs::write(base.join("docs/report_c.txt"), b"c").expect("write c");
+        fs::write(base.join("skip_me/report_excluded.txt"), b"x").expect("write excluded");
+
+        let mut cfg = AppConfig::default();
+        cfg.search.indexed_directories = vec![base.clone()];
+        cfg.search.excluded_directories = vec!["skip_me".to_string()];
+        cfg.search.enable_app_provider = false;
+        cfg.search.enable_file_provider = true;
+        cfg.behavior.max_results = 2;
+
+        let index = FileIndex::new();
+        index.rebuild_sync(&cfg.search);
+
+        let store = UsageStore::open_in_memory().expect("db");
+        let provider: Arc<dyn SearchProvider> = Arc::new(FileProvider::new(index));
+        let engine = SearchEngine::new(vec![provider], store);
+
+        let limited = engine
+            .search_once("report", CategoryFilter::All, &cfg)
+            .await;
+        assert_eq!(limited.results.len(), 2);
+        assert!(
+            limited
+                .results
+                .iter()
+                .all(|r| !r.uri_or_payload.contains("skip_me")),
+            "excluded directory should not be indexed"
+        );
+
+        cfg.behavior.max_results = 10;
+        let all_allowed = engine
+            .search_once("report", CategoryFilter::All, &cfg)
+            .await;
+        assert_eq!(all_allowed.results.len(), 3);
+
+        cfg.search.enable_file_provider = false;
+        let disabled = engine
+            .search_once("report", CategoryFilter::All, &cfg)
+            .await;
+        assert!(disabled.results.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

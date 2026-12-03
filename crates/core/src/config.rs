@@ -1,5 +1,5 @@
 use crate::error::Result;
-use crate::modes::{AiConfig, SearchMode, WebSearchModeConfig};
+use crate::modes::{AiConfig, DEFAULT_GROQ_MODEL, SearchMode, WebSearchModeConfig};
 use crate::theme_config::{AdaptiveThemeConfig, PatternConfig, THEME_STUDIO_SCHEMA_VERSION};
 #[cfg(windows)]
 use directories::BaseDirs;
@@ -221,6 +221,26 @@ impl Default for OnboardingConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct ClipboardConfig {
+    pub enabled: bool,
+    pub capture_images: bool,
+    pub max_history_items: usize,
+    pub auto_paste_on_select: bool,
+}
+
+impl Default for ClipboardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            capture_images: true,
+            max_history_items: 100,
+            auto_paste_on_select: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 #[derive(Default)]
 pub struct AppConfig {
     pub profile_name: String,
@@ -232,6 +252,7 @@ pub struct AppConfig {
     pub search: SearchConfig,
     pub web_search: WebSearchModeConfig,
     pub ai: AiConfig,
+    pub clipboard: ClipboardConfig,
     pub onboarding: OnboardingConfig,
 }
 
@@ -300,6 +321,14 @@ impl AppPaths {
 
     pub fn db_path(&self) -> PathBuf {
         self.database_dir.join("state.db")
+    }
+
+    pub fn clipboard_db_path(&self) -> PathBuf {
+        self.database_dir.join("clipboard.db")
+    }
+
+    pub fn clipboard_images_dir(&self) -> PathBuf {
+        self.root_dir.join("clipboard_images")
     }
 
     pub fn ensure_all(&self) -> Result<()> {
@@ -442,6 +471,16 @@ impl AppConfig {
                 Ok(mut cfg) => {
                     if cfg.profile_name.is_empty() {
                         cfg.profile_name = "Default".to_string();
+                    }
+                    if cfg
+                        .ai
+                        .groq
+                        .preferred_model
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case("allam-2-7b"))
+                    {
+                        cfg.ai.groq.preferred_model = Some(DEFAULT_GROQ_MODEL.to_string());
+                        let _ = cfg.save_to(&path);
                     }
                     cfg
                 }

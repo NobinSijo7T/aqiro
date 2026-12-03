@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod app_discovery;
+pub mod clipboard;
 pub mod error;
 pub mod hotkey;
 pub mod ipc;
@@ -17,6 +18,7 @@ mod windows_impl;
 
 pub use actions::{ActionOutcome, execute_action};
 pub use app_discovery::{DiscoveredApp, discover_applications};
+pub use clipboard::{ClipboardEvent, ClipboardServiceHandle};
 pub use error::{PlatformError, Result};
 pub use hotkey::{
     HotkeyHandle, HotkeyStatus, normalize_shortcut_spec, parse_hotkey_string,
@@ -32,7 +34,8 @@ pub use startup::{
 };
 pub use wallpaper::{
     WallpaperDescriptor, WallpaperWatcherHandle, available_wallpaper_monitors,
-    build_wallpaper_source_key, query_current_wallpaper, start_wallpaper_watcher,
+    build_wallpaper_source_key, pick_wallpaper_image_file, query_current_wallpaper,
+    start_wallpaper_watcher,
 };
 pub use window::apply_native_window_effects;
 

@@ -3,6 +3,7 @@ use crate::fonts::{
 };
 use crate::patterns::render_pattern_overlay;
 use crate::theme::{ThemePalette, to_color32, to_color32_opaque};
+use crate::views::settings::editorial_slider;
 use aqiro_core::{
     AdaptiveIntensity, AdaptiveMode, AdaptiveScope, AdaptiveSource, AdaptiveUpdateBehavior,
     AppConfig, CachedAdaptiveSnapshot, PatternConfig, PatternPlacement, PatternStyle, ThemeMode,
@@ -17,6 +18,7 @@ pub struct ThemeStudioUiState {
     pub preview_theme_id: Option<String>,
     pub adaptive_status: String,
     pub adaptive_extracting: bool,
+    pub adaptive_browsing: bool,
     pub adaptive_source_label: String,
     pub adaptive_auto_supported: bool,
     pub available_monitors: Vec<String>,
@@ -35,6 +37,7 @@ pub enum ThemeStudioCommand {
     PatternChanged,
     AdaptiveConfigChanged,
     RefreshWallpaperPalette,
+    BrowseManualWallpaper,
     LoadManualWallpaper(String),
     ApplyAdaptivePreview,
     CancelAdaptivePreview,
@@ -84,50 +87,57 @@ pub fn render_appearance_studio(
     });
 
     ui.add_space(10.0);
-    if ui
-        .add(
-            egui::Slider::new(&mut ctx.config.appearance.opacity, 0.60..=1.0)
-                .text("Window Opacity"),
-        )
-        .changed()
-    {
+    if editorial_slider(
+        ui,
+        palette,
+        "Window Opacity",
+        &mut ctx.config.appearance.opacity,
+        0.60..=1.0,
+        "",
+    ) {
         cmds.push(ThemeStudioCommand::PatternChanged);
     }
-    if ui
-        .add(
-            egui::Slider::new(&mut ctx.config.appearance.blur_intensity, 0.0..=1.0)
-                .text("Blur Intensity (Windows)"),
-        )
-        .changed()
-    {
+    if editorial_slider(
+        ui,
+        palette,
+        "Blur Intensity (Windows)",
+        &mut ctx.config.appearance.blur_intensity,
+        0.0..=1.0,
+        "",
+    ) {
         cmds.push(ThemeStudioCommand::PatternChanged);
     }
-    if ui
-        .add(
-            egui::Slider::new(&mut ctx.config.appearance.border_radius, 0.0..=24.0)
-                .text("Corner Radius Override (px)"),
-        )
-        .changed()
-    {
+    if editorial_slider(
+        ui,
+        palette,
+        "Corner Radius Override",
+        &mut ctx.config.appearance.border_radius,
+        0.0..=24.0,
+        "px",
+    ) {
         cmds.push(ThemeStudioCommand::PatternChanged);
     }
-    if ui
-        .add(
-            egui::Slider::new(&mut ctx.config.appearance.font_size, 12.0..=18.0)
-                .text("Base Font Size"),
-        )
-        .changed()
-    {
+    if editorial_slider(
+        ui,
+        palette,
+        "Base Font Size",
+        &mut ctx.config.appearance.font_size,
+        12.0..=18.0,
+        "px",
+    ) {
         cmds.push(ThemeStudioCommand::PatternChanged);
     }
-    if ui
-        .add(
-            egui::Slider::new(&mut ctx.config.appearance.icon_size, 20.0..=32.0).text("Icon Scale"),
-        )
-        .changed()
-    {
+    if editorial_slider(
+        ui,
+        palette,
+        "Icon Scale",
+        &mut ctx.config.appearance.icon_size,
+        20.0..=32.0,
+        "px",
+    ) {
         cmds.push(ThemeStudioCommand::PatternChanged);
     }
+    ui.add_space(4.0);
     if ui
         .checkbox(
             &mut ctx.config.appearance.enable_windows_backdrop,
@@ -135,7 +145,26 @@ pub fn render_appearance_studio(
         )
         .changed()
     {
+        if ctx.config.appearance.enable_windows_backdrop && ctx.config.appearance.opacity > 0.88 {
+            ctx.config.appearance.opacity = if ctx.config.appearance.blur_intensity >= 0.45 {
+                0.72
+            } else {
+                0.80
+            };
+        }
         cmds.push(ThemeStudioCommand::PatternChanged);
+    }
+    if ctx.config.appearance.enable_windows_backdrop {
+        let hint = if cfg!(windows) {
+            "Active: Mica below 0.45 blur, Acrylic at 0.45+ blur (requires translucent opacity)."
+        } else {
+            "Saved to config — native DWM Mica / Acrylic backdrop applies on Windows 11."
+        };
+        ui.label(
+            RichText::new(hint)
+                .font(FontId::new(10.5, mono_family()))
+                .color(palette.ink_muted),
+        );
     }
     if ui
         .checkbox(
@@ -148,8 +177,8 @@ pub fn render_appearance_studio(
     }
 
     ui.add_space(18.0);
-    // 2. Japanese Theme Gallery
-    studio_section_header(ui, palette, "Themes — Japanese Collection");
+    // 2. Theme Collection Gallery
+    studio_section_header(ui, palette, "Themes Collection");
     ui.horizontal_wrapped(|ui| {
         if let Some(prev) = &ctx.config.appearance.previous_theme_id
             && studio_capsule(ui, palette, &format!("RESTORE ({prev})"), false).clicked()
@@ -208,7 +237,7 @@ pub fn render_appearance_studio(
 
     ui.add_space(14.0);
     // 3. Pattern & Texture Studio
-    studio_section_header(ui, palette, "Japanese Patterns & Textures");
+    studio_section_header(ui, palette, "Patterns and Textures");
     if ui
         .checkbox(
             &mut ctx.config.appearance.pattern.enabled,
@@ -247,45 +276,47 @@ pub fn render_appearance_studio(
         }
     });
     ui.add_space(8.0);
-    if ui
-        .add(
-            egui::Slider::new(&mut ctx.config.appearance.pattern.opacity, 0.0..=0.45)
-                .text("Pattern Opacity"),
-        )
-        .changed()
-    {
+    if editorial_slider(
+        ui,
+        palette,
+        "Pattern Opacity",
+        &mut ctx.config.appearance.pattern.opacity,
+        0.0..=0.45,
+        "",
+    ) {
         cmds.push(ThemeStudioCommand::PatternChanged);
     }
-    if ui
-        .add(
-            egui::Slider::new(&mut ctx.config.appearance.pattern.scale, 0.5..=2.2)
-                .text("Pattern Scale"),
-        )
-        .changed()
-    {
+    if editorial_slider(
+        ui,
+        palette,
+        "Pattern Scale",
+        &mut ctx.config.appearance.pattern.scale,
+        0.5..=2.2,
+        "",
+    ) {
         cmds.push(ThemeStudioCommand::PatternChanged);
     }
-    if ui
-        .add(
-            egui::Slider::new(&mut ctx.config.appearance.pattern.intensity, 0.0..=1.5)
-                .text("Pattern Intensity"),
-        )
-        .changed()
-    {
+    if editorial_slider(
+        ui,
+        palette,
+        "Pattern Intensity",
+        &mut ctx.config.appearance.pattern.intensity,
+        0.0..=1.5,
+        "",
+    ) {
         cmds.push(ThemeStudioCommand::PatternChanged);
     }
-    if ui
-        .add(
-            egui::Slider::new(
-                &mut ctx.config.appearance.wallpaper_tint_strength,
-                0.0..=0.45,
-            )
-            .text("Wallpaper Tint Strength"),
-        )
-        .changed()
-    {
+    if editorial_slider(
+        ui,
+        palette,
+        "Wallpaper Tint Strength",
+        &mut ctx.config.appearance.wallpaper_tint_strength,
+        0.0..=0.45,
+        "",
+    ) {
         cmds.push(ThemeStudioCommand::AdaptiveConfigChanged);
     }
+    ui.add_space(4.0);
     if ui
         .checkbox(
             &mut ctx.config.appearance.pattern.animate,
@@ -412,20 +443,48 @@ pub fn render_appearance_studio(
         });
     }
 
-    // Manual wallpaper image input
+    // Manual wallpaper image input (supports Browse dialog, Enter key, quoted paths, and drag-and-drop)
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
         studio_label(ui, palette, "Manual Image");
         ui.add_space(8.0);
-        ui.add(
+        let input_w = (max_w - 300.0).clamp(180.0, 340.0);
+        let edit_resp = ui.add(
             egui::TextEdit::singleline(&mut ctx.studio.manual_image_input)
-                .hint_text("Path to PNG / JPG / BMP / WebP image...")
-                .desired_width(300.0)
+                .hint_text("PNG, JPG, BMP, or WebP path (or Browse / Drop file)...")
+                .desired_width(input_w)
                 .font(FontId::new(11.5, mono_family())),
         );
-        if studio_capsule(ui, palette, "USE IMAGE", false).clicked() {
+        let enter_submitted =
+            edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let browse_label = if ctx.studio.adaptive_browsing {
+            "BROWSING..."
+        } else {
+            "BROWSE..."
+        };
+        if ui
+            .add_enabled(
+                !ctx.studio.adaptive_browsing,
+                egui::Button::new(
+                    RichText::new(browse_label)
+                        .font(FontId::new(10.0, mono_medium_family()))
+                        .color(palette.capsule_alt_ink),
+                )
+                .fill(palette.capsule_alt_bg)
+                .stroke(palette.hairline_stroke())
+                .corner_radius(palette.capsule_radius)
+                .min_size(Vec2::new(72.0, 24.0)),
+            )
+            .clicked()
+        {
+            cmds.push(ThemeStudioCommand::BrowseManualWallpaper);
+        }
+        if enter_submitted || studio_capsule(ui, palette, "USE IMAGE", false).clicked() {
             let p = ctx.studio.manual_image_input.trim().to_string();
-            if !p.is_empty() {
+            if p.is_empty() {
+                ctx.studio.adaptive_status =
+                    "Choose Browse, drop an image here, or paste a file path first.".to_string();
+            } else {
                 cmds.push(ThemeStudioCommand::LoadManualWallpaper(p));
             }
         }

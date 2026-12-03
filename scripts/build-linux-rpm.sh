@@ -65,16 +65,21 @@ mkdir -p %{buildroot}/usr/bin
 mkdir -p %{buildroot}/usr/share/applications
 mkdir -p %{buildroot}/usr/share/pixmaps
 mkdir -p %{buildroot}/usr/share/doc/aqiro
+mkdir -p %{buildroot}/usr/share/aqiro/assets/models
 install -m 0755 %{_sourcedir}/aqiro %{buildroot}/usr/bin/aqiro
 install -m 0644 %{_sourcedir}/aqiro.desktop %{buildroot}/usr/share/applications/aqiro.desktop
 install -m 0644 %{_sourcedir}/aqiro.png %{buildroot}/usr/share/pixmaps/aqiro.png
 install -m 0644 %{_sourcedir}/README.md %{buildroot}/usr/share/doc/aqiro/README.md
+if [ -d "${ROOT_DIR}/assets/models/ocr" ]; then
+  cp -a "${ROOT_DIR}/assets/models/ocr" %{buildroot}/usr/share/aqiro/assets/models/
+fi
 
 %files
 /usr/bin/aqiro
 /usr/share/applications/aqiro.desktop
 /usr/share/pixmaps/aqiro.png
 /usr/share/doc/aqiro/README.md
+/usr/share/aqiro/assets/models/ocr
 
 %changelog
 * Tue Dec 01 2026 AQIRO Contributors <maintainers@aqiro.local> - 0.1.0-1

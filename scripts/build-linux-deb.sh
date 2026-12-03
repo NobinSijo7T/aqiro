@@ -30,10 +30,14 @@ mkdir -p \
   "$DATA_DIR/usr/share/applications" \
   "$DATA_DIR/usr/share/pixmaps" \
   "$DATA_DIR/usr/share/doc/aqiro" \
+  "$DATA_DIR/usr/share/aqiro/assets/models" \
   "$CTRL_DIR"
 
 install -m 0755 "$OUT_BIN" "$DATA_DIR/usr/bin/aqiro"
 install -m 0644 "$ROOT_DIR/assets/logo/logo.png" "$DATA_DIR/usr/share/pixmaps/aqiro.png"
+if [ -d "$ROOT_DIR/assets/models/ocr" ]; then
+  cp -a "$ROOT_DIR/assets/models/ocr" "$DATA_DIR/usr/share/aqiro/assets/models/"
+fi
 cat > "$DATA_DIR/usr/share/applications/aqiro.desktop" <<'EOF'
 [Desktop Entry]
 Name=AQIRO

@@ -10,6 +10,7 @@ eframe.workspace = true
 egui.workspace = true
 image.workspace = true
 aqiro-core.workspace = true
+aqiro-ocr.workspace = true
 aqiro-theme.workspace = true
 aqiro-ai.workspace = true
 aqiro-indexer.workspace = true

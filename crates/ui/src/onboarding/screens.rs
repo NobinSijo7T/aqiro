@@ -5,6 +5,7 @@ use crate::fonts::{
 };
 use crate::onboarding::motion::{ScreenTransition, WelcomeTimeline};
 use crate::theme::ThemePalette;
+use crate::views::settings::capture_shortcut_from_input;
 use crate::views::theme_studio::{ThemeCardAction, render_theme_card_preview};
 use aqiro_core::{AiProviderKind, AppConfig, SearchMode, ThemeMode, WebSearchEngine};
 use aqiro_theme::{ThemeManager, ThemeRegistry};
@@ -202,7 +203,7 @@ pub fn render_onboarding_view(
 
     // Keyboard navigation (disabled while capturing shortcut or typing in text field)
     if let Some(target) = state.capturing_target {
-        if let Some(captured) = capture_hotkey_from_input(&ctx) {
+        if let Some(captured) = capture_shortcut_from_input(&ctx) {
             state.capturing_target = None;
             if let Some(spec) = captured {
                 match target {
@@ -1738,19 +1739,23 @@ fn render_search_modes_screen(
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(if capturing {
-                                    "Press shortcut (Esc to cancel)...".to_string()
+                                    "Press new shortcut keys (Esc to cancel)...".to_string()
                                 } else {
                                     current.to_ascii_uppercase()
                                 })
                                 .font(FontId::new(12.0, mono_medium_family()))
-                                .color(palette.ink),
+                                .color(if capturing {
+                                    palette.terracotta
+                                } else {
+                                    palette.ink
+                                }),
                             );
                         });
                     ui.add_space(8.0);
                     if render_small_capsule(
                         ui,
                         palette,
-                        if capturing { "CANCEL" } else { "CHANGE" },
+                        if capturing { "CANCEL" } else { "SET SHORTCUT" },
                     )
                     .clicked()
                     {
@@ -1959,14 +1964,18 @@ fn render_personalize_screen(
                     .inner_margin(Margin::symmetric(16, 10))
                     .show(ui, |ui| {
                         let txt = if capturing_launcher {
-                            "Press modifier + key (Esc to cancel)...".to_string()
+                            "Press new shortcut keys (Esc to cancel)...".to_string()
                         } else {
                             config.hotkeys.toggle_launcher.to_ascii_uppercase()
                         };
                         ui.label(
                             RichText::new(txt)
                                 .font(FontId::new(13.0, mono_medium_family()))
-                                .color(palette.ink),
+                                .color(if capturing_launcher {
+                                    palette.terracotta
+                                } else {
+                                    palette.ink
+                                }),
                         );
                     });
 
@@ -1977,7 +1986,7 @@ fn render_personalize_screen(
                     if capturing_launcher {
                         "CANCEL"
                     } else {
-                        "CHANGE SHORTCUT"
+                        "SET SHORTCUT"
                     },
                 )
                 .clicked()
@@ -2221,95 +2230,6 @@ fn render_ready_screen(
             },
         );
     });
-}
-
-fn capture_hotkey_from_input(ctx: &egui::Context) -> Option<Option<String>> {
-    ctx.input(|i| {
-        if i.key_pressed(Key::Escape) {
-            return Some(None);
-        }
-        let mut mods = Vec::new();
-        if i.modifiers.ctrl {
-            mods.push("Ctrl");
-        }
-        if i.modifiers.alt {
-            mods.push("Alt");
-        }
-        if i.modifiers.shift {
-            mods.push("Shift");
-        }
-        if i.modifiers.mac_cmd || i.modifiers.command && !i.modifiers.ctrl {
-            mods.push("Super");
-        }
-        for ev in &i.events {
-            if let egui::Event::Key {
-                key,
-                pressed: true,
-                repeat: false,
-                ..
-            } = ev
-                && let Some(kname) = key_to_hotkey_token(*key)
-            {
-                if mods.is_empty() {
-                    return Some(Some(kname.to_string()));
-                }
-                mods.push(kname);
-                return Some(Some(mods.join("+")));
-            }
-        }
-        None
-    })
-}
-
-fn key_to_hotkey_token(key: Key) -> Option<&'static str> {
-    Some(match key {
-        Key::Space => "Space",
-        Key::Enter => "Enter",
-        Key::Tab => "Tab",
-        Key::ArrowLeft => "Left",
-        Key::ArrowRight => "Right",
-        Key::ArrowUp => "Up",
-        Key::ArrowDown => "Down",
-        Key::A => "A",
-        Key::B => "B",
-        Key::C => "C",
-        Key::D => "D",
-        Key::E => "E",
-        Key::F => "F",
-        Key::G => "G",
-        Key::H => "H",
-        Key::I => "I",
-        Key::J => "J",
-        Key::K => "K",
-        Key::L => "L",
-        Key::M => "M",
-        Key::N => "N",
-        Key::O => "O",
-        Key::P => "P",
-        Key::Q => "Q",
-        Key::R => "R",
-        Key::S => "S",
-        Key::T => "T",
-        Key::U => "U",
-        Key::V => "V",
-        Key::W => "W",
-        Key::X => "X",
-        Key::Y => "Y",
-        Key::Z => "Z",
-        Key::F1 => "F1",
-        Key::F2 => "F2",
-        Key::F3 => "F3",
-        Key::F4 => "F4",
-        Key::F5 => "F5",
-        Key::F6 => "F6",
-        Key::F7 => "F7",
-        Key::F8 => "F8",
-        Key::F9 => "F9",
-        Key::F10 => "F10",
-        Key::F11 => "F11",
-        Key::F12 => "F12",
-        _ => return None,
-    })
 }
 
 fn compute_cover_uv(image_size: Vec2, container_size: Vec2, scale: f32, parallax_px: Vec2) -> Rect {

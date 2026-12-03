@@ -6,6 +6,10 @@ use crate::fonts::{
 use crate::markdown::{MarkdownAction, render_markdown};
 use crate::patterns::render_pattern_overlay;
 use crate::theme::{ThemePalette, to_color32, to_color32_opaque};
+use crate::views::clipboard::{
+    ClipboardFilter, ClipboardUiState, filter_clipboard_indices, render_clipboard_bar_controls,
+    render_clipboard_mode_body,
+};
 use crate::views::settings::SettingsTab;
 use aqiro_core::{
     AiProviderKind, CategoryFilter, IconHint, LayoutDensity, PatternConfig, PatternStyle,
@@ -41,6 +45,14 @@ pub enum LauncherUiCommand {
     StopAiGeneration,
     RegenerateAi,
     ClearAiConversation,
+    ClipboardFilterSelected(ClipboardFilter),
+    ClipboardPasteItem(i64),
+    ClipboardPasteText(String),
+    ClipboardExtractText(i64),
+    ClipboardTogglePin(i64),
+    ClipboardDeleteItem(i64),
+    ClipboardClearUnpinned,
+    ClipboardAskAi(String),
     CopyText(String),
     OpenUrl(String),
     TriggerAction {
@@ -93,6 +105,7 @@ pub struct LauncherViewState<'a> {
     pub preview_cache_text: &'a mut Option<String>,
     pub app_icons: &'a HashMap<String, TextureHandle>,
     pub brand_assets: &'a mut BrandAssets,
+    pub clipboard: ClipboardUiState<'a>,
 }
 
 const TABS: &[(CategoryFilter, &str)] = &[
@@ -216,6 +229,9 @@ pub fn render_launcher_view(
             SearchMode::Ai => {
                 paint_ai_spark_mark(ui, palette.terracotta, 18.0);
             }
+            SearchMode::Clipboard => {
+                paint_clipboard_mark(ui, palette.terracotta, 18.0);
+            }
         }
         ui.add_space(12.0);
 
@@ -223,8 +239,9 @@ pub fn render_launcher_view(
         let reserved_right = match state.active_mode {
             SearchMode::Default | SearchMode::SearchEngine => 32.0,
             SearchMode::Ai => (310.0 * web_vis.max(0.85)).max(280.0),
+            SearchMode::Clipboard => 256.0,
         };
-        let input_w = (ui.available_width() - reserved_right).max(180.0);
+        let input_w = (ui.available_width() - reserved_right).max(160.0);
         let hint = match state.active_mode {
             SearchMode::Default => "Search apps, files, ext:pdf, (report OR summary)...",
             SearchMode::SearchEngine => match state.active_engine {
@@ -240,6 +257,7 @@ pub fn render_launcher_view(
                     "Ask AI anything (Enter to send)..."
                 }
             }
+            SearchMode::Clipboard => "Filter clipboard text, screenshots, or extracted OCR text...",
         };
 
         let edit = egui::TextEdit::singleline(state.query)
@@ -254,9 +272,13 @@ pub fn render_launcher_view(
             resp.request_focus();
             *state.request_focus_input = false;
         }
-        if resp.changed() && state.active_mode == SearchMode::Default {
-            *state.selected_index = 0;
-            cmds.push(LauncherUiCommand::QueryChanged);
+        if resp.changed() {
+            if state.active_mode == SearchMode::Default {
+                *state.selected_index = 0;
+                cmds.push(LauncherUiCommand::QueryChanged);
+            } else if state.active_mode == SearchMode::Clipboard {
+                *state.clipboard.selected_index = 0;
+            }
         }
 
         // Right-side mode controls
@@ -264,6 +286,8 @@ pub fn render_launcher_view(
             ui.add_space(24.0);
             if state.active_mode == SearchMode::Ai {
                 render_ai_bar_controls(ui, palette, state, &mut cmds);
+            } else if state.active_mode == SearchMode::Clipboard {
+                render_clipboard_bar_controls(ui, palette, &mut state.clipboard, &mut cmds);
             }
         });
     });
@@ -289,6 +313,16 @@ pub fn render_launcher_view(
         }
         SearchMode::Ai => {
             render_ai_mode_body(ui, palette, state, body_height, &mut cmds);
+        }
+        SearchMode::Clipboard => {
+            render_clipboard_mode_body(
+                ui,
+                palette,
+                state.query,
+                &mut state.clipboard,
+                body_height,
+                &mut cmds,
+            );
         }
     }
 
@@ -325,6 +359,11 @@ pub fn render_launcher_view(
                             state.prev_mode_shortcut.to_ascii_uppercase(),
                             state.next_mode_shortcut.to_ascii_uppercase()
                         ),
+                        SearchMode::Clipboard => format!(
+                            "UP/DOWN NAV   ENTER PASTE   {} / {} MODE   ESC HIDE",
+                            state.prev_mode_shortcut.to_ascii_uppercase(),
+                            state.next_mode_shortcut.to_ascii_uppercase()
+                        ),
                     };
                     ui.label(
                         RichText::new(footer_hint)
@@ -357,12 +396,31 @@ pub fn render_launcher_view(
                                 .font(FontId::new(10.5, mono_family()))
                                 .color(palette.closing_muted),
                         );
+                    } else if state.active_mode == SearchMode::Clipboard {
+                        ui.add_space(14.0);
+                        ui.label(
+                            RichText::new(format!("{} CLIPS", state.clipboard.entries.len()))
+                                .font(FontId::new(10.5, mono_family()))
+                                .color(palette.closing_muted),
+                        );
                     }
                 });
             });
         });
 
     cmds
+}
+
+fn format_mode_shortcut_hint(prev: &str, next: &str) -> String {
+    if prev.eq_ignore_ascii_case("Alt+Left") && next.eq_ignore_ascii_case("Alt+Right") {
+        "ALT + ← / →".to_string()
+    } else {
+        format!(
+            "{} / {}",
+            prev.to_ascii_uppercase(),
+            next.to_ascii_uppercase()
+        )
+    }
 }
 
 fn render_mode_switcher(
@@ -378,32 +436,40 @@ fn render_mode_switcher(
         dur,
     );
 
-    egui::Frame::new()
-        .fill(palette.capsule_alt_bg)
-        .stroke(palette.hairline_stroke())
-        .corner_radius(palette.capsule_radius)
-        .inner_margin(Margin::symmetric(3, 3))
-        .show(ui, |ui| {
-            let item_w = 88.0;
-            let item_h = 24.0;
-            let gap = 2.0;
-            let total_w = item_w * 3.0 + gap * 2.0;
+    let item_w = 82.0;
+    let item_h = 27.0;
+    let total_w = item_w * SearchMode::ALL.len() as f32;
+
+    ui.allocate_ui_with_layout(
+        Vec2::new(total_w, item_h + 15.0),
+        Layout::top_down(Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+
             let (track_rect, _) =
                 ui.allocate_exact_size(Vec2::new(total_w, item_h), egui::Sense::hover());
+            let painter = ui.painter_at(track_rect.expand(1.0));
 
-            // Smoothly sliding active mode pill indicator
-            let indicator_x = track_rect.left() + anim_pos * (item_w + gap);
+            painter.rect_filled(track_rect, palette.capsule_radius, palette.capsule_alt_bg);
+
+            // Smoothly sliding active mode pill fills the selected segment cleanly
+            let indicator_x = track_rect.left() + anim_pos * item_w;
             let indicator_rect = egui::Rect::from_min_size(
                 egui::pos2(indicator_x, track_rect.top()),
                 Vec2::new(item_w, item_h),
             );
-            ui.painter()
-                .rect_filled(indicator_rect, palette.capsule_radius, palette.capsule_bg);
+            painter.rect_filled(indicator_rect, palette.capsule_radius, palette.capsule_bg);
+            painter.rect_stroke(
+                track_rect,
+                palette.capsule_radius,
+                palette.hairline_stroke(),
+                egui::StrokeKind::Inside,
+            );
 
             for mode in SearchMode::ALL {
                 let idx = mode.index() as f32;
                 let rect = egui::Rect::from_min_size(
-                    egui::pos2(track_rect.left() + idx * (item_w + gap), track_rect.top()),
+                    egui::pos2(track_rect.left() + idx * item_w, track_rect.top()),
                     Vec2::new(item_w, item_h),
                 );
                 let resp = ui.interact(
@@ -419,7 +485,7 @@ fn render_mode_switcher(
                 } else {
                     palette.capsule_alt_ink
                 };
-                ui.painter().text(
+                painter.text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
                     mode.short_label(),
@@ -436,7 +502,16 @@ fn render_mode_switcher(
                     state.next_mode_shortcut
                 ));
             }
-        });
+
+            let shortcut_hint =
+                format_mode_shortcut_hint(state.prev_mode_shortcut, state.next_mode_shortcut);
+            ui.label(
+                RichText::new(shortcut_hint)
+                    .font(FontId::new(9.0, mono_family()))
+                    .color(palette.ink_muted),
+            );
+        },
+    );
 }
 
 fn render_ai_bar_controls(
@@ -573,9 +648,9 @@ fn render_default_mode_body(
                 .fill(palette.capsule_alt_bg)
                 .stroke(palette.hairline_stroke())
                 .corner_radius(palette.capsule_radius)
-                .inner_margin(Margin::symmetric(3, 3))
+                .inner_margin(Margin::ZERO)
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.spacing_mut().item_spacing.x = 0.0;
                     for &(tab, label) in TABS {
                         let active = state.active_tab == tab;
                         let fill = if active {
@@ -596,7 +671,7 @@ fn render_default_mode_body(
                         .fill(fill)
                         .stroke(Stroke::NONE)
                         .corner_radius(palette.capsule_radius)
-                        .min_size(Vec2::new(56.0, 26.0));
+                        .min_size(Vec2::new(58.0, 27.0));
                         if ui.add(btn).clicked() {
                             cmds.push(LauncherUiCommand::CategorySelected(tab));
                         }
@@ -848,16 +923,18 @@ fn render_search_engine_mode_body(
                     );
                     ui.add_space(8.0);
 
-                    // Equal-width provider cards aligned flush with hero card margins
+                    // Equal-width provider cards aligned flush and level on top baseline
                     let count = enabled_engines.len().max(1);
                     let cols = count.min(4);
                     let gap = 10.0;
-                    let card_outer_w =
-                        ((content_w - gap * (cols as f32 - 1.0)) / cols as f32).max(110.0);
+                    let card_outer_w = ((content_w - gap * (cols as f32 - 1.0)) / cols as f32)
+                        .floor()
+                        .max(110.0);
                     let card_inner_w = (card_outer_w - 26.0).max(84.0);
+                    let card_inner_h = 36.0;
 
                     for row_engines in enabled_engines.chunks(cols) {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
                             for &engine in row_engines {
                                 let is_sel = engine == active_engine;
@@ -875,53 +952,74 @@ fn render_search_engine_mode_body(
                                     .fill(fill)
                                     .stroke(stroke)
                                     .corner_radius(CornerRadius::ZERO)
-                                    .inner_margin(Margin::symmetric(12, 12))
+                                    .inner_margin(Margin::symmetric(12, 10))
                                     .show(ui, |ui| {
-                                        ui.set_width(card_inner_w);
-                                        ui.set_max_width(card_inner_w);
-                                        ui.horizontal(|ui| {
-                                            if let Some(tex) =
-                                                state.brand_assets.search_engine_texture(&ctx, engine)
-                                            {
-                                                let (r, _) = ui.allocate_exact_size(
-                                                    Vec2::splat(22.0),
-                                                    egui::Sense::hover(),
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(card_inner_w, card_inner_h),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                if let Some(tex) = state
+                                                    .brand_assets
+                                                    .search_engine_texture(&ctx, engine)
+                                                {
+                                                    let (r, _) = ui.allocate_exact_size(
+                                                        Vec2::splat(22.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    ui.painter().image(
+                                                        tex.id(),
+                                                        r,
+                                                        egui::Rect::from_min_max(
+                                                            egui::Pos2::ZERO,
+                                                            egui::pos2(1.0, 1.0),
+                                                        ),
+                                                        Color32::WHITE,
+                                                    );
+                                                    ui.add_space(8.0);
+                                                }
+                                                let label_w = (card_inner_w - 30.0).max(48.0);
+                                                ui.allocate_ui_with_layout(
+                                                    Vec2::new(label_w, card_inner_h),
+                                                    Layout::top_down(Align::LEFT),
+                                                    |ui| {
+                                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                                        ui.add_space(2.0);
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(
+                                                                    engine.display_name(),
+                                                                )
+                                                                .font(FontId::new(
+                                                                    12.0,
+                                                                    mono_medium_family(),
+                                                                ))
+                                                                .color(palette.ink),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(if is_sel {
+                                                                    "ACTIVE"
+                                                                } else {
+                                                                    "SELECT"
+                                                                })
+                                                                .font(FontId::new(
+                                                                    9.5,
+                                                                    broad_sans_family(),
+                                                                ))
+                                                                .color(if is_sel {
+                                                                    palette.terracotta
+                                                                } else {
+                                                                    palette.ink_muted
+                                                                }),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    },
                                                 );
-                                                ui.painter().image(
-                                                    tex.id(),
-                                                    r,
-                                                    egui::Rect::from_min_max(
-                                                        egui::Pos2::ZERO,
-                                                        egui::pos2(1.0, 1.0),
-                                                    ),
-                                                    Color32::WHITE,
-                                                );
-                                                ui.add_space(8.0);
-                                            }
-                                            ui.vertical(|ui| {
-                                                ui.label(
-                                                    RichText::new(engine.display_name())
-                                                        .font(FontId::new(
-                                                            12.0,
-                                                            mono_medium_family(),
-                                                        ))
-                                                        .color(palette.ink),
-                                                );
-                                                ui.label(
-                                                    RichText::new(if is_sel {
-                                                        "ACTIVE"
-                                                    } else {
-                                                        "SELECT"
-                                                    })
-                                                    .font(FontId::new(9.5, broad_sans_family()))
-                                                    .color(if is_sel {
-                                                        palette.terracotta
-                                                    } else {
-                                                        palette.ink_muted
-                                                    }),
-                                                );
-                                            });
-                                        });
+                                            },
+                                        );
                                     })
                                     .response
                                     .interact(egui::Sense::click());
@@ -1451,6 +1549,34 @@ fn handle_keyboard_navigation(
             }
             return false;
         }
+        SearchMode::Clipboard => {
+            let visible = filter_clipboard_indices(
+                state.clipboard.entries,
+                *state.clipboard.filter,
+                state.query,
+            );
+            if !visible.is_empty() {
+                if down {
+                    *state.clipboard.selected_index =
+                        (*state.clipboard.selected_index + 1) % visible.len();
+                }
+                if up {
+                    *state.clipboard.selected_index =
+                        (*state.clipboard.selected_index + visible.len() - 1) % visible.len();
+                }
+                let clamped = (*state.clipboard.selected_index).min(visible.len() - 1);
+                if let Some(&entry_idx) = visible.get(clamped)
+                    && let Some(entry) = state.clipboard.entries.get(entry_idx)
+                {
+                    if activate {
+                        cmds.push(LauncherUiCommand::ClipboardPasteItem(entry.id));
+                    } else if delete_selected {
+                        cmds.push(LauncherUiCommand::ClipboardDeleteItem(entry.id));
+                    }
+                }
+            }
+            return false;
+        }
         SearchMode::Default => {}
     }
 
@@ -1648,9 +1774,9 @@ fn render_result_row(
     scroll_to_me: bool,
 ) -> RowClick {
     let h = if density == LayoutDensity::Compact {
-        (row_height - 12.0).max(36.0)
+        (row_height - 12.0).clamp(32.0, 56.0)
     } else {
-        row_height.max(48.0)
+        row_height.clamp(38.0, 68.0)
     };
     let w = ui.available_width().max(200.0);
 
@@ -1688,8 +1814,10 @@ fn render_result_row(
         )
     };
 
+    let row_rounding =
+        CornerRadius::same((palette.tokens.effect.corner_radius * 0.5).clamp(0.0, 8.0) as u8);
     if bg != Color32::TRANSPARENT {
-        ui.painter().rect_filled(row_rect, CornerRadius::ZERO, bg);
+        ui.painter().rect_filled(row_rect, row_rounding, bg);
     }
     if selected_bar {
         ui.painter().rect_filled(
@@ -1708,7 +1836,7 @@ fn render_result_row(
         num_col,
     );
 
-    let icon_side = icon_size.clamp(18.0, 28.0);
+    let icon_side = icon_size.clamp(18.0, 32.0);
     let icon_rect = egui::Rect::from_center_size(
         egui::pos2(
             row_rect.left() + 50.0 + icon_side * 0.5,
@@ -1732,7 +1860,7 @@ fn render_result_row(
         egui::pos2(right_limit, row_rect.bottom()),
     );
 
-    let title_size = (palette.font_size + 6.0).clamp(17.0, 24.0);
+    let title_size = (palette.font_size + 4.0).clamp(14.5, 22.0);
     let title_job = build_highlighted_job(
         &item.title,
         &item.title_match_indices,
@@ -1753,9 +1881,10 @@ fn render_result_row(
     );
 
     if density == LayoutDensity::Expanded {
+        let sub_size = (palette.font_size - 3.0).clamp(9.5, 14.5);
         let sub_galley = ui.painter().layout_no_wrap(
             truncate_middle(&item.description, 64),
-            FontId::new(11.0, mono_family()),
+            FontId::new(sub_size, mono_family()),
             sub_col,
         );
         ui.painter().with_clip_rect(clip_rect).galley(
@@ -2153,6 +2282,23 @@ fn paint_ai_spark_mark(ui: &mut egui::Ui, color: Color32, size: f32) {
         [egui::pos2(c.x + d, c.y - d), egui::pos2(c.x - d, c.y + d)],
         stroke,
     );
+}
+
+fn paint_clipboard_mark(ui: &mut egui::Ui, color: Color32, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+    let stroke = Stroke::new(1.4, color);
+    let board = rect.shrink2(Vec2::new(2.5, 1.5));
+    ui.painter().rect_stroke(
+        board,
+        CornerRadius::same(2),
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let clip = egui::Rect::from_center_size(
+        egui::pos2(rect.center().x, board.top()),
+        Vec2::new(size * 0.42, 3.5),
+    );
+    ui.painter().rect_filled(clip, CornerRadius::same(1), color);
 }
 
 fn paint_result_icon(

@@ -1,3 +1,4 @@
+pub mod clipboard;
 pub mod config;
 pub mod error;
 pub mod logging;
@@ -7,9 +8,11 @@ pub mod query;
 pub mod storage;
 pub mod theme_config;
 
+pub use clipboard::{ClipboardEntry, ClipboardEntryKind, ClipboardStore, clipboard_hash_bytes};
 pub use config::{
-    AppConfig, AppPaths, AppearanceConfig, BehaviorConfig, HotkeyConfig, LayoutConfig,
-    LayoutDensity, LegacyLocations, MigrationReport, OnboardingConfig, SearchConfig, ThemeMode,
+    AppConfig, AppPaths, AppearanceConfig, BehaviorConfig, ClipboardConfig, HotkeyConfig,
+    LayoutConfig, LayoutDensity, LegacyLocations, MigrationReport, OnboardingConfig, SearchConfig,
+    ThemeMode,
 };
 pub use error::{CoreError, Result};
 pub use logging::{

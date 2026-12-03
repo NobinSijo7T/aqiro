@@ -717,6 +717,41 @@ pub fn start_wallpaper_watcher(
     })
 }
 
+pub fn pick_image_file() -> Option<PathBuf> {
+    if let Ok(out) = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--title=Select Wallpaper Image",
+            "--file-filter=Images | *.png *.jpg *.jpeg *.webp *.bmp *.PNG *.JPG *.JPEG *.WEBP *.BMP",
+        ])
+        .output()
+        && out.status.success()
+    {
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+        return None;
+    }
+
+    if let Ok(out) = Command::new("kdialog")
+        .args([
+            "--getopenfilename",
+            ".",
+            "*.png *.jpg *.jpeg *.webp *.bmp|Image Files",
+        ])
+        .output()
+        && out.status.success()
+    {
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
