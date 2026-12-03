@@ -89,6 +89,8 @@ impl SearchEngine {
             app_priority: config.search.app_priority,
             file_priority: config.search.file_priority,
             app_aliases: config.search.app_aliases.clone(),
+            intelli_search: config.intelli.enabled,
+            intelli_config: config.intelli.clone(),
         });
 
         let mut join_set = JoinSet::new();
@@ -97,6 +99,7 @@ impl SearchEngine {
             let enabled = match id.as_str() {
                 "apps" => config.search.enable_app_provider,
                 "files" => config.search.enable_file_provider,
+                "intelli" => config.intelli.enabled,
                 _ => true,
             };
             if !enabled {
@@ -117,6 +120,8 @@ impl SearchEngine {
                 merged.append(&mut items);
             }
         }
+
+        let mut merged = deduplicate_file_and_intelli(merged);
 
         if config.behavior.track_usage_history
             && let Ok(usage) = self.usage_store.snapshot_usage()
@@ -148,6 +153,33 @@ impl SearchEngine {
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         }
     }
+}
+
+fn deduplicate_file_and_intelli(items: Vec<SearchResult>) -> Vec<SearchResult> {
+    use std::collections::HashMap;
+    let mut out: Vec<SearchResult> = Vec::with_capacity(items.len());
+    let mut path_idx: HashMap<String, usize> = HashMap::new();
+
+    for item in items {
+        if item.provider_id == "files" || item.provider_id == "intelli" {
+            if let Some(&existing_i) = path_idx.get(&item.uri_or_payload) {
+                let existing = &mut out[existing_i];
+                existing.relevance_score =
+                    existing.relevance_score.max(item.relevance_score) + 25.0;
+                if existing.title_match_indices.is_empty() && !item.title_match_indices.is_empty() {
+                    existing.title_match_indices = item.title_match_indices;
+                }
+                if existing.intelli_info.is_none() && item.intelli_info.is_some() {
+                    existing.intelli_info = item.intelli_info;
+                    existing.description = item.description;
+                }
+                continue;
+            }
+            path_idx.insert(item.uri_or_payload.clone(), out.len());
+        }
+        out.push(item);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -237,6 +269,110 @@ mod tests {
             .search_once("report", CategoryFilter::All, &cfg)
             .await;
         assert!(disabled.results.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn intelli_search_toggle_retrieves_semantic_and_content_and_respects_off_state() {
+        use aqiro_indexer::{IntelliStore, QueuedJob, process_job_sync};
+        use aqiro_providers::IntelliSearchProvider;
+
+        let base =
+            std::env::temp_dir().join(format!("aqiro-intelli-search-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("create temp");
+
+        let notes_path = base.join("project-notes.txt");
+        fs::write(
+            &notes_path,
+            "Rust supports ownership and borrowing to manage memory without a garbage collector.",
+        )
+        .expect("write notes");
+        let name_only_path = base.join("garbage_collector_notes.txt");
+        fs::write(
+            &name_only_path,
+            "Completely unrelated grocery shopping list.",
+        )
+        .expect("write unrelated");
+
+        let mut cfg = AppConfig::default();
+        cfg.search.indexed_directories = vec![base.clone()];
+        cfg.search.enable_app_provider = false;
+        cfg.search.enable_file_provider = true;
+
+        let file_index = FileIndex::new();
+        file_index.rebuild_sync(&cfg.search);
+
+        let intelli_store = IntelliStore::open_in_memory().expect("intelli store");
+        for p in [&notes_path, &name_only_path] {
+            let m = fs::metadata(p).unwrap();
+            process_job_sync(
+                &intelli_store,
+                &QueuedJob {
+                    path: p.clone(),
+                    size_bytes: m.len(),
+                    modified_epoch: 12345,
+                },
+                &cfg.search,
+                &cfg.intelli,
+                None,
+            );
+        }
+
+        let usage = UsageStore::open_in_memory().expect("db");
+        let providers: Vec<Arc<dyn SearchProvider>> = vec![
+            Arc::new(FileProvider::new(file_index)),
+            Arc::new(IntelliSearchProvider::new(intelli_store)),
+        ];
+        let engine = SearchEngine::new(providers, usage);
+
+        // 1. Toggle OFF: paraphrased query does NOT return project-notes.txt
+        cfg.intelli.enabled = false;
+        let off_resp = engine
+            .search_once(
+                "how Rust manages memory without garbage collection",
+                CategoryFilter::All,
+                &cfg,
+            )
+            .await;
+        assert!(
+            !off_resp
+                .results
+                .iter()
+                .any(|r| r.title == "project-notes.txt"),
+            "with Intelli Search OFF, paraphrased content query must not hit content"
+        );
+
+        // 2. Toggle ON: retrieves project-notes.txt with semantic badge & snippet cleanly
+        cfg.intelli.enabled = true;
+        let on_resp = engine
+            .search_once(
+                "how Rust manages memory without garbage collection",
+                CategoryFilter::All,
+                &cfg,
+            )
+            .await;
+        let hit = on_resp
+            .results
+            .iter()
+            .find(|r| r.title == "project-notes.txt")
+            .expect("with Intelli Search ON, paraphrased query should retrieve project-notes.txt");
+        let info = hit
+            .intelli_info
+            .as_ref()
+            .expect("intelli metadata attached");
+        assert!(!info.badges.is_empty());
+        assert!(info.snippet.contains("ownership"));
+
+        // 3. Exact filename search stays prioritized
+        let fname_resp = engine
+            .search_once("garbage_collector_notes", CategoryFilter::All, &cfg)
+            .await;
+        assert_eq!(
+            fname_resp.results.first().map(|r| r.title.as_str()),
+            Some("garbage_collector_notes.txt")
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

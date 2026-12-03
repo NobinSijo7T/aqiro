@@ -1,8 +1,9 @@
 use aqiro_ai::{AiModelInfo, WebCitation};
 use aqiro_core::{
     ActionKind, AiProviderKind, AppConfig, CategoryFilter, ClipboardEntry, ClipboardEntryKind,
-    FilePreviewInfo, IconHint, LayoutDensity, PatternStyle, ResultAction, ResultCategory,
-    SearchMode, SearchResult, WebSearchEngine,
+    FilePreviewInfo, IconHint, IntelliIndexingStage, IntelliMatchInfo, IntelliStatsSnapshot,
+    LayoutDensity, PatternStyle, ResultAction, ResultCategory, SearchMode, SearchResult,
+    WebSearchEngine,
 };
 use aqiro_indexer::IndexStats;
 use aqiro_theme::{BuiltinThemeId, ThemeRegistry};
@@ -55,6 +56,7 @@ fn renders_launcher_modes_and_settings_frames_cleanly() {
             extension: Some("pdf".to_string()),
             is_dir: false,
         }),
+        intelli_info: None,
     }];
 
     let mut query = "report".to_string();
@@ -63,6 +65,7 @@ fn renders_launcher_modes_and_settings_frames_cleanly() {
     let mut request_focus = true;
     let mut preview_path = None;
     let mut preview_text = None;
+    let mut preview_image = None;
     let app_icons = std::collections::HashMap::new();
     let mut assets = BrandAssets::default();
     let mut secrets_ui = SecretUiState::default();
@@ -163,8 +166,11 @@ fn renders_launcher_modes_and_settings_frames_cleanly() {
                 hotkey_badge: "Portal: Alt+Space",
                 status_banner: None,
                 request_focus_input: &mut request_focus,
+                intelli_search_enabled: false,
+                intelli_stats: None,
                 preview_cache_path: &mut preview_path,
                 preview_cache_text: &mut preview_text,
+                preview_cache_image: &mut preview_image,
                 app_icons: &app_icons,
                 brand_assets: &mut assets,
                 clipboard: ClipboardUiState {
@@ -230,8 +236,11 @@ fn renders_launcher_modes_and_settings_frames_cleanly() {
             hotkey_badge: "Portal: Alt+Space",
             status_banner: None,
             request_focus_input: &mut request_focus,
+            intelli_search_enabled: false,
+            intelli_stats: None,
             preview_cache_path: &mut preview_path,
             preview_cache_text: &mut preview_text,
+            preview_cache_image: &mut preview_image,
             app_icons: &app_icons,
             brand_assets: &mut assets,
             clipboard: ClipboardUiState {
@@ -262,13 +271,23 @@ fn renders_launcher_modes_and_settings_frames_cleanly() {
     };
     let mut new_dir = String::new();
     let mut new_excl = String::new();
+    let mut new_intelli_ext = String::new();
+    let mut confirm_rebuild_intelli = false;
     let mut capturing_shortcut = None;
     let theme_registry = ThemeRegistry::new(None);
     let mut theme_studio_ui = ThemeStudioUiState::default();
+    let intelli_stats = IntelliStatsSnapshot {
+        stage: IntelliIndexingStage::Completed,
+        total_indexed_documents: 42,
+        ocr_jobs_completed: 8,
+        semantic_chunks_created: 110,
+        ..Default::default()
+    };
     for mut tab in [
         SettingsTab::Appearance,
         SettingsTab::Layout,
         SettingsTab::Search,
+        SettingsTab::Performance,
         SettingsTab::Ai,
         SettingsTab::Behavior,
     ] {
@@ -278,7 +297,11 @@ fn renders_launcher_modes_and_settings_frames_cleanly() {
                 tab: &mut tab,
                 new_dir_input: &mut new_dir,
                 new_excl_input: &mut new_excl,
+                new_intelli_ext_input: &mut new_intelli_ext,
+                confirm_rebuild_intelli: &mut confirm_rebuild_intelli,
                 index_stats: &stats,
+                intelli_stats: Some(&intelli_stats),
+                intelli_models_available: (true, true),
                 apps_count: 35,
                 hotkey_status: "Active",
                 mode_shortcut_status: None,
@@ -337,8 +360,11 @@ fn renders_launcher_modes_and_settings_frames_cleanly() {
             hotkey_badge: "Portal: Alt+Space",
             status_banner: None,
             request_focus_input: &mut request_focus,
+            intelli_search_enabled: false,
+            intelli_stats: None,
             preview_cache_path: &mut preview_path,
             preview_cache_text: &mut preview_text,
+            preview_cache_image: &mut preview_image,
             app_icons: &app_icons,
             brand_assets: &mut assets,
             clipboard: ClipboardUiState {
@@ -442,8 +468,82 @@ fn renders_all_onboarding_screens_and_assets_cleanly() {
             assert!(cmds.is_empty());
         });
         assert!(!out.shapes.is_empty());
+
+        fn collect_text_bounds(shape: &egui::Shape, out_bounds: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let r = t.galley.rect.translate(t.pos.to_vec2());
+                    out_bounds.push((t.galley.text().to_string(), r));
+                }
+                egui::Shape::Vec(children) => {
+                    for c in children {
+                        collect_text_bounds(c, out_bounds);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut text_bounds = Vec::new();
+        for cs in &out.shapes {
+            collect_text_bounds(&cs.shape, &mut text_bounds);
+        }
+        if step == OnboardingStep::AiSetup {
+            let ollama = text_bounds
+                .iter()
+                .find(|(t, _)| t.contains("Ollama Local"))
+                .expect("Ollama card text rendered");
+            assert!(
+                ollama.1.max.x <= 900.0,
+                "Ollama Local card overflowed right edge: {:?}",
+                ollama.1
+            );
+            let get_key = text_bounds
+                .iter()
+                .find(|(t, _)| t.contains("GET FREE API KEY"))
+                .expect("GET FREE API KEY button rendered");
+            assert!(
+                get_key.1.max.x <= 900.0,
+                "GET FREE API KEY overflowed right edge: {:?}",
+                get_key.1
+            );
+        }
+        if step == OnboardingStep::Ready {
+            let shortcut_preview = text_bounds
+                .iter()
+                .rfind(|(t, _)| t.contains("ALT+SPACE"))
+                .expect("Ready launcher bar shortcut rendered");
+            assert!(
+                shortcut_preview.1.max.y <= 530.0,
+                "Ready shortcut bar overlapped bottom footer (>= 534): {:?}",
+                shortcut_preview.1
+            );
+        }
+
         out.textures_delta.clear();
     }
+
+    // Also verify Ollama selected state on AiSetup stays cleanly bounded
+    cfg.ai.provider = AiProviderKind::Ollama;
+    state.step = OnboardingStep::AiSetup;
+    let palette = ThemePalette::from_config(&cfg, &ctx);
+    let mut ollama_out = ctx.run_ui(raw(), |ui| {
+        let _ = render_onboarding_view(
+            ui,
+            &palette,
+            &mut cfg,
+            &mut state,
+            &mut assets,
+            true,
+            "Active global shortcut: Alt+Space",
+            &mut secrets_ui,
+            &ai_state,
+            &theme_registry,
+            false,
+        );
+    });
+    assert!(!ollama_out.shapes.is_empty());
+    ollama_out.textures_delta.clear();
 
     assets.release_onboarding_bg();
 }
@@ -467,6 +567,7 @@ fn renders_all_five_japanese_themes_light_and_dark_and_adaptive() {
     let mut request_focus = false;
     let mut preview_path = None;
     let mut preview_text = None;
+    let mut preview_image = None;
     let app_icons = std::collections::HashMap::new();
     let mut assets = BrandAssets::default();
     let mut clip_filter = ClipboardFilter::All;
@@ -543,8 +644,11 @@ fn renders_all_five_japanese_themes_light_and_dark_and_adaptive() {
                     hotkey_badge: "Alt+Space",
                     status_banner: None,
                     request_focus_input: &mut request_focus,
+                    intelli_search_enabled: false,
+                    intelli_stats: None,
                     preview_cache_path: &mut preview_path,
                     preview_cache_text: &mut preview_text,
+                    preview_cache_image: &mut preview_image,
                     app_icons: &app_icons,
                     brand_assets: &mut assets,
                     clipboard: ClipboardUiState {
@@ -601,8 +705,11 @@ fn renders_all_five_japanese_themes_light_and_dark_and_adaptive() {
                 hotkey_badge: "Alt+Space",
                 status_banner: None,
                 request_focus_input: &mut request_focus,
+                intelli_search_enabled: false,
+                intelli_stats: None,
                 preview_cache_path: &mut preview_path,
                 preview_cache_text: &mut preview_text,
+                preview_cache_image: &mut preview_image,
                 app_icons: &app_icons,
                 brand_assets: &mut assets,
                 clipboard: ClipboardUiState {
@@ -667,6 +774,7 @@ fn settings_layout_sliders_opacity_and_zero_radius_apply_end_to_end() {
             },
         }],
         preview: None,
+        intelli_info: None,
     }];
 
     let mut query = "sample".to_string();
@@ -675,6 +783,7 @@ fn settings_layout_sliders_opacity_and_zero_radius_apply_end_to_end() {
     let mut request_focus = false;
     let mut preview_path = None;
     let mut preview_text = None;
+    let mut preview_image = None;
     let app_icons = std::collections::HashMap::new();
     let mut assets = BrandAssets::default();
     let mut clip_filter = ClipboardFilter::All;
@@ -721,8 +830,11 @@ fn settings_layout_sliders_opacity_and_zero_radius_apply_end_to_end() {
                 hotkey_badge: "Alt+Space",
                 status_banner: None,
                 request_focus_input: &mut request_focus,
+                intelli_search_enabled: false,
+                intelli_stats: None,
                 preview_cache_path: &mut preview_path,
                 preview_cache_text: &mut preview_text,
+                preview_cache_image: &mut preview_image,
                 app_icons: &app_icons,
                 brand_assets: &mut assets,
                 clipboard: ClipboardUiState {
@@ -787,6 +899,7 @@ fn renders_clipboard_mode_with_screenshots_and_paste_key() {
     let mut request_focus = false;
     let mut preview_path = None;
     let mut preview_text = None;
+    let mut preview_image = None;
     let app_icons = std::collections::HashMap::new();
     let mut assets = BrandAssets::default();
     let ai_state = AiRuntimeUiState::default();
@@ -841,8 +954,11 @@ fn renders_clipboard_mode_with_screenshots_and_paste_key() {
             hotkey_badge: "Alt+Space",
             status_banner: None,
             request_focus_input: &mut request_focus,
+            intelli_search_enabled: false,
+            intelli_stats: None,
             preview_cache_path: &mut preview_path,
             preview_cache_text: &mut preview_text,
+            preview_cache_image: &mut preview_image,
             app_icons: &app_icons,
             brand_assets: &mut assets,
             clipboard: ClipboardUiState {
@@ -864,4 +980,123 @@ fn renders_clipboard_mode_with_screenshots_and_paste_key() {
     assert!(!out.shapes.is_empty());
     out.textures_delta.clear();
     let _ = std::fs::remove_file(&tmp_png);
+}
+
+#[test]
+fn renders_intelli_search_badges_snippets_and_performance_settings() {
+    let ctx = egui::Context::default();
+    install_editorial_fonts(&ctx);
+    let mut cfg = AppConfig::default();
+    cfg.intelli.enabled = true;
+    let palette = ThemePalette::from_config(&cfg, &ctx);
+
+    let results = vec![SearchResult {
+        provider_id: "intelli".to_string(),
+        result_id: "/tmp/scanned_invoice.pdf".to_string(),
+        title: "scanned_invoice.pdf".to_string(),
+        description: "Matched content · Page 2".to_string(),
+        icon: IconHint::File {
+            extension: Some("pdf".to_string()),
+        },
+        category: ResultCategory::Document,
+        relevance_score: 140.0,
+        usage_score: 10.0,
+        uri_or_payload: "/tmp/scanned_invoice.pdf".to_string(),
+        title_match_indices: vec![],
+        actions: vec![],
+        preview: Some(FilePreviewInfo {
+            path: PathBuf::from("/tmp/scanned_invoice.pdf"),
+            size_bytes: 84_000,
+            modified_epoch_secs: 1_796_000_000,
+            extension: Some("pdf".to_string()),
+            is_dir: false,
+        }),
+        intelli_info: Some(IntelliMatchInfo {
+            badges: vec!["OCR MATCH".to_string(), "PDF MATCH".to_string()],
+            snippet: "Invoice #88412 total due USD 490.00".to_string(),
+            page_number: Some(2),
+            line_number: None,
+            extracted_preview: Some("Invoice #88412 total due USD 490.00".to_string()),
+        }),
+    }];
+
+    let stats = IntelliStatsSnapshot {
+        stage: IntelliIndexingStage::ProcessingOcr,
+        total_indexed_documents: 12,
+        ocr_jobs_completed: 4,
+        semantic_chunks_created: 36,
+        ocr_model_loaded: true,
+        semantic_model_loaded: true,
+        ..Default::default()
+    };
+    let mut query = "invoice 88412".to_string();
+    let mut selected = 0usize;
+    let mut show_actions = false;
+    let mut request_focus = false;
+    let mut preview_path = None;
+    let mut preview_text = None;
+    let mut preview_image = None;
+    let app_icons = std::collections::HashMap::new();
+    let mut assets = BrandAssets::default();
+    let ai_state = AiRuntimeUiState::default();
+    let mut clip_filter = ClipboardFilter::All;
+    let mut clip_sel = 0usize;
+    let mut clip_thumbs = std::collections::HashMap::new();
+
+    let mut out = ctx.run_ui(RawInput::default(), |ui| {
+        let mut state = LauncherViewState {
+            active_mode: SearchMode::Default,
+            active_engine: WebSearchEngine::Google,
+            web_search_cfg: &cfg.web_search,
+            ai_provider: AiProviderKind::Groq,
+            active_ai_model: None,
+            ai_web_search: false,
+            show_ai_citations: true,
+            groq_key_configured: false,
+            serpapi_key_configured: false,
+            ai_state: &ai_state,
+            next_mode_shortcut: "Alt+Right",
+            prev_mode_shortcut: "Alt+Left",
+            reduced_motion: true,
+            pattern_cfg: &cfg.appearance.pattern,
+            theme_default_pattern: PatternStyle::PaperGrain,
+            query: &mut query,
+            active_tab: CategoryFilter::All,
+            results: &results,
+            selected_index: &mut selected,
+            show_actions_drawer: &mut show_actions,
+            show_preview_pane: true,
+            show_category_tabs: true,
+            density: LayoutDensity::Expanded,
+            row_height: 48.0,
+            icon_size: 24.0,
+            last_elapsed_ms: 2.1,
+            is_indexing: false,
+            is_watching: true,
+            indexed_files_count: 100,
+            discovered_apps_count: 20,
+            hotkey_badge: "Alt+Space",
+            status_banner: None,
+            request_focus_input: &mut request_focus,
+            intelli_search_enabled: true,
+            intelli_stats: Some(&stats),
+            preview_cache_path: &mut preview_path,
+            preview_cache_text: &mut preview_text,
+            preview_cache_image: &mut preview_image,
+            app_icons: &app_icons,
+            brand_assets: &mut assets,
+            clipboard: ClipboardUiState {
+                entries: &[],
+                filter: &mut clip_filter,
+                selected_index: &mut clip_sel,
+                ocr_busy_id: None,
+                ocr_last_elapsed_ms: None,
+                thumbnails: &mut clip_thumbs,
+            },
+        };
+        let cmds = render_launcher_view(ui, &palette, &mut state);
+        assert!(cmds.is_empty());
+    });
+    assert!(!out.shapes.is_empty());
+    out.textures_delta.clear();
 }

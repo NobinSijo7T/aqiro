@@ -237,7 +237,13 @@ name = "aqiro-indexer"
 version = "0.1.0"
 dependencies = [
  "aqiro-core",
+ "aqiro-ocr",
+ "aqiro-platform",
+ "aqiro-semantic",
+ "flate2",
+ "image",
  "notify",
+ "rusqlite",
  "tantivy",
  "tracing",
  "walkdir",
@@ -278,6 +284,7 @@ dependencies = [
  "aqiro-core",
  "aqiro-indexer",
  "aqiro-platform",
+ "aqiro-semantic",
  "nucleo-matcher",
  "tracing",
 ]
@@ -291,6 +298,13 @@ dependencies = [
  "aqiro-providers",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "aqiro-semantic"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]

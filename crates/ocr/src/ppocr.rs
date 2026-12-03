@@ -160,8 +160,8 @@ impl PpOcrEngine {
         let mut indexed_results: Vec<Option<OcrLine>> = vec![None; boxes.len()];
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
-            .unwrap_or(4)
-            .min(8)
+            .unwrap_or(2)
+            .min(2)
             .min(boxes.len().max(1));
 
         if threads <= 1 || boxes.len() <= 2 {

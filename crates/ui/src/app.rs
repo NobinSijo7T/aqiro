@@ -21,7 +21,7 @@ use aqiro_core::{
     AppearanceConfig, CategoryFilter, ClipboardEntry, ClipboardEntryKind, ClipboardStore, IconHint,
     ResultAction, SearchMode, SearchResult, UsageStore, WebSearchEngine,
 };
-use aqiro_indexer::{FileIndex, LiveFileWatcher};
+use aqiro_indexer::{FileIndex, IntelliWorkerHandle, LiveFileWatcher};
 use aqiro_ocr::OcrService;
 use aqiro_platform::{
     ClipboardEvent, ClipboardServiceHandle, HotkeyHandle, HotkeyStatus, IpcCommand, IpcListener,
@@ -104,6 +104,7 @@ pub struct LauncherApp {
     config: AppConfig,
     usage_store: UsageStore,
     file_index: FileIndex,
+    intelli_worker: IntelliWorkerHandle,
     file_watcher: Option<Arc<LiveFileWatcher>>,
     app_provider: Arc<AppProvider>,
     search_engine: SearchEngine,
@@ -166,11 +167,15 @@ pub struct LauncherApp {
     applied_index_snapshot: (Vec<PathBuf>, Vec<String>, usize, bool),
     applied_default_mode: SearchMode,
     applied_web_grounding_default: bool,
+    applied_intelli_config: aqiro_core::IntelliSearchConfig,
     ai_tab_autoloaded: bool,
     preview_cache_path: Option<String>,
     preview_cache_text: Option<String>,
+    preview_cache_image: Option<TextureHandle>,
     new_dir_input: String,
     new_excl_input: String,
+    new_intelli_ext_input: String,
+    confirm_rebuild_intelli: bool,
 
     brand_assets: BrandAssets,
     app_icons: HashMap<String, TextureHandle>,
@@ -200,6 +205,7 @@ impl LauncherApp {
         config: AppConfig,
         usage_store: UsageStore,
         file_index: FileIndex,
+        intelli_worker: IntelliWorkerHandle,
         app_provider: Arc<AppProvider>,
         search_engine: SearchEngine,
         runtime: Arc<Runtime>,
@@ -228,7 +234,11 @@ impl LauncherApp {
         let hotkey_handle = register_global_hotkey(&config.hotkeys.toggle_launcher);
         let reduced_motion_os = prefers_reduced_motion();
         let file_watcher = if !launch.start_in_onboarding && config.search.enable_file_provider {
-            LiveFileWatcher::start(file_index.clone(), config.search.clone())
+            LiveFileWatcher::start_with_intelli(
+                file_index.clone(),
+                config.search.clone(),
+                Some(intelli_worker.clone()),
+            )
         } else {
             None
         };
@@ -323,11 +333,13 @@ impl LauncherApp {
         );
         let init_default_mode = config.default_search_mode;
         let init_web_grounding_default = config.ai.web_grounding.enabled_by_default;
+        let init_intelli_config = config.intelli.clone();
 
         let mut app = Self {
             config,
             usage_store,
             file_index,
+            intelli_worker,
             file_watcher,
             app_provider,
             search_engine,
@@ -390,11 +402,15 @@ impl LauncherApp {
             applied_index_snapshot: init_index_snapshot,
             applied_default_mode: init_default_mode,
             applied_web_grounding_default: init_web_grounding_default,
+            applied_intelli_config: init_intelli_config,
             ai_tab_autoloaded: false,
             preview_cache_path: None,
             preview_cache_text: None,
+            preview_cache_image: None,
             new_dir_input: String::new(),
             new_excl_input: String::new(),
+            new_intelli_ext_input: String::new(),
+            confirm_rebuild_intelli: false,
             brand_assets: BrandAssets::default(),
             app_icons: HashMap::new(),
             icon_requested: HashSet::new(),
@@ -1521,9 +1537,17 @@ impl LauncherApp {
             if let Some(w) = &self.file_watcher {
                 w.reconfigure(&self.config.search.indexed_directories);
             } else {
-                self.file_watcher =
-                    LiveFileWatcher::start(self.file_index.clone(), self.config.search.clone());
+                self.file_watcher = LiveFileWatcher::start_with_intelli(
+                    self.file_index.clone(),
+                    self.config.search.clone(),
+                    Some(self.intelli_worker.clone()),
+                );
             }
+        }
+        self.intelli_worker
+            .update_config(self.config.search.clone(), self.config.intelli.clone());
+        if self.config.intelli.background_indexing_enabled {
+            self.intelli_worker.request_scan();
         }
 
         self.brand_assets.release_onboarding_bg();
@@ -1924,12 +1948,22 @@ impl LauncherApp {
                 if let Some(w) = &self.file_watcher {
                     w.reconfigure(&self.config.search.indexed_directories);
                 } else {
-                    self.file_watcher =
-                        LiveFileWatcher::start(self.file_index.clone(), self.config.search.clone());
+                    self.file_watcher = LiveFileWatcher::start_with_intelli(
+                        self.file_index.clone(),
+                        self.config.search.clone(),
+                        Some(self.intelli_worker.clone()),
+                    );
                 }
             } else {
                 self.file_watcher = None;
             }
+            self.intelli_worker
+                .update_config(self.config.search.clone(), self.config.intelli.clone());
+        }
+        if self.config.intelli != self.applied_intelli_config {
+            self.applied_intelli_config = self.config.intelli.clone();
+            self.intelli_worker
+                .update_config(self.config.search.clone(), self.config.intelli.clone());
         }
         if self.config.search.enable_app_provider && self.app_provider.count() == 0 {
             self.app_provider.spawn_refresh();
@@ -2320,6 +2354,11 @@ impl eframe::App for LauncherApp {
                             .theme_manager
                             .active_definition(&self.config.appearance)
                             .default_pattern;
+                        let intelli_stats = if self.config.intelli.enabled {
+                            Some(self.intelli_worker.stats_snapshot())
+                        } else {
+                            None
+                        };
                         let mut view_state = LauncherViewState {
                             active_mode: self.active_mode,
                             active_engine: self.active_engine,
@@ -2355,8 +2394,11 @@ impl eframe::App for LauncherApp {
                             hotkey_badge: &hotkey_badge,
                             status_banner: banner,
                             request_focus_input: &mut self.request_focus_input,
+                            intelli_search_enabled: self.config.intelli.enabled,
+                            intelli_stats: intelli_stats.as_ref(),
                             preview_cache_path: &mut self.preview_cache_path,
                             preview_cache_text: &mut self.preview_cache_text,
+                            preview_cache_image: &mut self.preview_cache_image,
                             app_icons: &self.app_icons,
                             brand_assets: &mut self.brand_assets,
                             clipboard: ClipboardUiState {
@@ -2428,6 +2470,20 @@ impl eframe::App for LauncherApp {
                                 LauncherUiCommand::ToggleAiWebSearch(enabled) => {
                                     self.ai_web_search = enabled;
                                     self.request_focus_input = true;
+                                }
+                                LauncherUiCommand::ToggleIntelliSearch(enabled) => {
+                                    self.config.intelli.enabled = enabled;
+                                    self.applied_intelli_config = self.config.intelli.clone();
+                                    let _ = self.config.save();
+                                    self.selected_index = 0;
+                                    self.request_focus_input = true;
+                                    if enabled && self.config.intelli.background_indexing_enabled {
+                                        let snap = self.intelli_worker.stats_snapshot();
+                                        if snap.total_indexed_documents == 0 && !snap.is_paused {
+                                            self.intelli_worker.request_scan();
+                                        }
+                                    }
+                                    self.dispatch_search();
                                 }
                                 LauncherUiCommand::RefreshAiModels => {
                                     let p = self.config.ai.provider;
@@ -2564,13 +2620,19 @@ impl eframe::App for LauncherApp {
                             }
                         }
                         let stats = self.file_index.stats();
+                        let intelli_stats = self.intelli_worker.stats_snapshot();
+                        let intelli_models_available = self.intelli_worker.models_available();
                         let detail = self.hotkey_detail();
                         let mut settings_state = SettingsViewState {
                             config: &mut self.config,
                             tab: &mut self.settings_tab,
                             new_dir_input: &mut self.new_dir_input,
                             new_excl_input: &mut self.new_excl_input,
+                            new_intelli_ext_input: &mut self.new_intelli_ext_input,
+                            confirm_rebuild_intelli: &mut self.confirm_rebuild_intelli,
                             index_stats: &stats,
+                            intelli_stats: Some(&intelli_stats),
+                            intelli_models_available,
                             apps_count: self.app_provider.count(),
                             hotkey_status: &detail,
                             mode_shortcut_status: self.mode_shortcut_status.as_ref(),
@@ -2634,9 +2696,10 @@ impl eframe::App for LauncherApp {
                                     if let Some(w) = &self.file_watcher {
                                         w.reconfigure(&self.config.search.indexed_directories);
                                     } else {
-                                        self.file_watcher = LiveFileWatcher::start(
+                                        self.file_watcher = LiveFileWatcher::start_with_intelli(
                                             self.file_index.clone(),
                                             self.config.search.clone(),
+                                            Some(self.intelli_worker.clone()),
                                         );
                                     }
                                 }
@@ -2742,6 +2805,31 @@ impl eframe::App for LauncherApp {
                                 }
                                 SettingsCommand::ThemeStudio(sc) => {
                                     self.handle_theme_studio_command(&ctx, sc);
+                                }
+                                SettingsCommand::IntelliStartOrScan => {
+                                    self.intelli_worker.resume();
+                                    self.intelli_worker.request_scan();
+                                    self.set_status("Started Intelli Search background scan");
+                                }
+                                SettingsCommand::IntelliPause => {
+                                    self.intelli_worker.pause();
+                                    self.set_status("Paused Intelli Search indexing");
+                                }
+                                SettingsCommand::IntelliResume => {
+                                    self.intelli_worker.resume();
+                                    self.set_status("Resumed Intelli Search indexing");
+                                }
+                                SettingsCommand::IntelliRebuild => {
+                                    self.intelli_worker.rebuild();
+                                    self.set_status("Rebuilding Intelli Search index in background");
+                                }
+                                SettingsCommand::IntelliClearIndex => {
+                                    self.intelli_worker.clear_index();
+                                    self.set_status("Cleared Intelli Search index");
+                                }
+                                SettingsCommand::IntelliUnloadModels => {
+                                    self.intelli_worker.unload_models_now();
+                                    self.set_status("Unloaded local OCR & semantic models");
                                 }
                             }
                         }

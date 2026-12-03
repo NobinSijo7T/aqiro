@@ -1,4 +1,5 @@
 use crate::error::Result;
+use crate::intelli::IntelliSearchConfig;
 use crate::modes::{AiConfig, DEFAULT_GROQ_MODEL, SearchMode, WebSearchModeConfig};
 use crate::theme_config::{AdaptiveThemeConfig, PatternConfig, THEME_STUDIO_SCHEMA_VERSION};
 #[cfg(windows)]
@@ -253,6 +254,7 @@ pub struct AppConfig {
     pub web_search: WebSearchModeConfig,
     pub ai: AiConfig,
     pub clipboard: ClipboardConfig,
+    pub intelli: IntelliSearchConfig,
     pub onboarding: OnboardingConfig,
 }
 
@@ -329,6 +331,14 @@ impl AppPaths {
 
     pub fn clipboard_images_dir(&self) -> PathBuf {
         self.root_dir.join("clipboard_images")
+    }
+
+    pub fn intelli_db_path(&self) -> PathBuf {
+        self.database_dir.join("intelli.db")
+    }
+
+    pub fn intelli_tantivy_dir(&self) -> PathBuf {
+        self.root_dir.join("intelli_tantivy")
     }
 
     pub fn ensure_all(&self) -> Result<()> {

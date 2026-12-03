@@ -38,6 +38,12 @@ install -m 0644 "$ROOT_DIR/assets/logo/logo.png" "$DATA_DIR/usr/share/pixmaps/aq
 if [ -d "$ROOT_DIR/assets/models/ocr" ]; then
   cp -a "$ROOT_DIR/assets/models/ocr" "$DATA_DIR/usr/share/aqiro/assets/models/"
 fi
+if [ -d "$ROOT_DIR/assets/models/semantic" ]; then
+  cp -a "$ROOT_DIR/assets/models/semantic" "$DATA_DIR/usr/share/aqiro/assets/models/"
+fi
+if [ -f "$ROOT_DIR/THIRD_PARTY_NOTICES.md" ]; then
+  install -m 0644 "$ROOT_DIR/THIRD_PARTY_NOTICES.md" "$DATA_DIR/usr/share/doc/aqiro/THIRD_PARTY_NOTICES.md"
+fi
 cat > "$DATA_DIR/usr/share/applications/aqiro.desktop" <<'EOF'
 [Desktop Entry]
 Name=AQIRO

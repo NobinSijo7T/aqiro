@@ -5,7 +5,10 @@ use crate::theme::ThemePalette;
 use crate::views::theme_studio::{
     ThemeStudioCommand, ThemeStudioUiState, ThemeStudioViewContext, render_appearance_studio,
 };
-use aqiro_core::{AiProviderKind, AppConfig, LayoutDensity, SearchMode, WebSearchEngine};
+use aqiro_core::{
+    AiProviderKind, AppConfig, IntelliStatsSnapshot, LayoutDensity, PerformanceProfile, SearchMode,
+    WebSearchEngine,
+};
 use aqiro_indexer::IndexStats;
 use aqiro_theme::ThemeRegistry;
 use egui::{Align, Color32, CornerRadius, FontId, Key, Layout, Margin, RichText, Stroke, Vec2};
@@ -16,6 +19,7 @@ pub enum SettingsTab {
     Appearance,
     Layout,
     Search,
+    Performance,
     Ai,
     Behavior,
 }
@@ -54,6 +58,12 @@ pub enum SettingsCommand {
     ClearAiConversation,
     SwitchAiProvider(AiProviderKind),
     ThemeStudio(ThemeStudioCommand),
+    IntelliStartOrScan,
+    IntelliPause,
+    IntelliResume,
+    IntelliRebuild,
+    IntelliClearIndex,
+    IntelliUnloadModels,
 }
 
 pub struct SettingsViewState<'a> {
@@ -61,7 +71,11 @@ pub struct SettingsViewState<'a> {
     pub tab: &'a mut SettingsTab,
     pub new_dir_input: &'a mut String,
     pub new_excl_input: &'a mut String,
+    pub new_intelli_ext_input: &'a mut String,
+    pub confirm_rebuild_intelli: &'a mut bool,
     pub index_stats: &'a IndexStats,
+    pub intelli_stats: Option<&'a IntelliStatsSnapshot>,
+    pub intelli_models_available: (bool, bool),
     pub apps_count: usize,
     pub hotkey_status: &'a str,
     pub mode_shortcut_status: Option<&'a (bool, String)>,
@@ -145,6 +159,7 @@ pub fn render_settings_view(
                     (SettingsTab::Appearance, "APPEARANCE"),
                     (SettingsTab::Layout, "LAYOUT"),
                     (SettingsTab::Search, "SEARCH"),
+                    (SettingsTab::Performance, "PERFORMANCE"),
                     (SettingsTab::Ai, "AI & WEB"),
                     (SettingsTab::Behavior, "SHORTCUTS & BEHAVIOR"),
                 ] {
@@ -210,9 +225,20 @@ pub fn render_settings_view(
                             state.config,
                             state.new_dir_input,
                             state.new_excl_input,
+                            state.new_intelli_ext_input,
+                            state.confirm_rebuild_intelli,
                             state.index_stats,
+                            state.intelli_stats,
                             state.apps_count,
                             state.brand_assets,
+                            &mut cmds,
+                        ),
+                        SettingsTab::Performance => render_performance_tab(
+                            ui,
+                            palette,
+                            state.config,
+                            state.intelli_stats,
+                            state.intelli_models_available,
                             &mut cmds,
                         ),
                         SettingsTab::Ai => render_ai_tab(
@@ -331,7 +357,10 @@ fn render_search_tab(
     config: &mut AppConfig,
     new_dir_input: &mut String,
     new_excl_input: &mut String,
+    new_intelli_ext_input: &mut String,
+    confirm_rebuild_intelli: &mut bool,
     index_stats: &IndexStats,
+    intelli_stats: Option<&IntelliStatsSnapshot>,
     apps_count: usize,
     brand_assets: &mut BrandAssets,
     cmds: &mut Vec<SettingsCommand>,
@@ -590,6 +619,342 @@ fn render_search_tab(
             }
         }
     });
+
+    ui.add_space(16.0);
+    draw_hairline(ui, palette.rule);
+    ui.add_space(12.0);
+    render_intelli_indexing_section(
+        ui,
+        palette,
+        config,
+        new_intelli_ext_input,
+        confirm_rebuild_intelli,
+        intelli_stats,
+        cmds,
+    );
+}
+
+fn render_intelli_indexing_section(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    config: &mut AppConfig,
+    new_intelli_ext_input: &mut String,
+    confirm_rebuild_intelli: &mut bool,
+    intelli_stats: Option<&IntelliStatsSnapshot>,
+    cmds: &mut Vec<SettingsCommand>,
+) {
+    section_title(ui, palette, "Intelli Search & Content Indexing");
+    ui.label(
+        RichText::new(
+            "Understand your files locally with PP-OCRv5 and All-MiniLM-L6-v2 without slowing normal search.",
+        )
+        .font(FontId::new(11.5, mono_family()))
+        .color(palette.ink_muted),
+    );
+    ui.add_space(8.0);
+
+    ui.checkbox(
+        &mut config.intelli.enabled,
+        "Enable Intelli Search by default in launcher",
+    );
+    ui.checkbox(
+        &mut config.intelli.background_indexing_enabled,
+        "Background Content Indexing (ahead of time)",
+    );
+
+    ui.add_space(10.0);
+    if let Some(stats) = intelli_stats {
+        ui.label(
+            RichText::new(format!(
+                "Stage: {}  |  Indexed Docs: {}  |  Images: {}  |  PDFs: {}  |  Text: {}  |  Queued: {}  |  Chunks: {}  |  OCR Runs: {}  |  Failed: {}",
+                stats.stage.label(),
+                stats.total_indexed_documents,
+                stats.images_processed,
+                stats.pdfs_processed,
+                stats.text_files_processed,
+                stats.queued_jobs,
+                stats.semantic_chunks_created,
+                stats.ocr_jobs_completed,
+                stats.failures.len(),
+            ))
+            .font(FontId::new(11.0, mono_family()))
+            .color(palette.ink_muted),
+        );
+        if !stats.status_detail.is_empty() {
+            ui.label(
+                RichText::new(format!(
+                    "Status: {}{}",
+                    stats.status_detail,
+                    if stats.on_battery {
+                        " (on battery)"
+                    } else {
+                        ""
+                    }
+                ))
+                .font(FontId::new(10.5, mono_family()))
+                .color(palette.accent),
+            );
+        }
+    }
+
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        if render_capsule(ui, palette, "START SCAN", true).clicked() {
+            cmds.push(SettingsCommand::IntelliStartOrScan);
+        }
+        let is_paused = intelli_stats.is_some_and(|s| s.is_paused);
+        if render_capsule(
+            ui,
+            palette,
+            if is_paused { "RESUME" } else { "PAUSE" },
+            false,
+        )
+        .clicked()
+        {
+            cmds.push(if is_paused {
+                SettingsCommand::IntelliResume
+            } else {
+                SettingsCommand::IntelliPause
+            });
+        }
+        if !*confirm_rebuild_intelli {
+            if render_capsule(ui, palette, "REBUILD INTELLI INDEX", false).clicked() {
+                *confirm_rebuild_intelli = true;
+            }
+        } else {
+            if render_capsule(ui, palette, "CONFIRM REBUILD", true).clicked() {
+                *confirm_rebuild_intelli = false;
+                cmds.push(SettingsCommand::IntelliRebuild);
+            }
+            if render_capsule(ui, palette, "CANCEL", false).clicked() {
+                *confirm_rebuild_intelli = false;
+            }
+        }
+        if render_capsule(ui, palette, "CLEAR INTELLI INDEX", false).clicked() {
+            *confirm_rebuild_intelli = false;
+            cmds.push(SettingsCommand::IntelliClearIndex);
+        }
+    });
+
+    ui.add_space(10.0);
+    editorial_slider(
+        ui,
+        palette,
+        "Max File Size (OCR & Docs)",
+        &mut config.intelli.max_file_size_mb,
+        1..=250,
+        "MB",
+    );
+    editorial_slider(
+        ui,
+        palette,
+        "Max PDF Pages Per File",
+        &mut config.intelli.max_pdf_pages,
+        1..=500,
+        "pg",
+    );
+    editorial_slider(
+        ui,
+        palette,
+        "Max Queued Jobs",
+        &mut config.intelli.max_queued_jobs,
+        32..=2048,
+        "",
+    );
+
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        mono_label(ui, palette, "OCR Language");
+        ui.add_space(10.0);
+        if render_capsule(
+            ui,
+            palette,
+            "ENGLISH (PP-OCRv5)",
+            config.intelli.ocr_language == "en",
+        )
+        .clicked()
+        {
+            config.intelli.ocr_language = "en".to_string();
+        }
+    });
+
+    ui.add_space(10.0);
+    ui.label(
+        RichText::new("EXCLUDED FILE EXTENSIONS")
+            .font(FontId::new(11.0, broad_sans_family()))
+            .color(palette.ink_muted),
+    );
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        let mut remove_ext = None;
+        for (idx, ext) in config.intelli.excluded_extensions.iter().enumerate() {
+            if render_capsule(ui, palette, &format!(".{ext} x"), false).clicked() {
+                remove_ext = Some(idx);
+            }
+        }
+        if let Some(idx) = remove_ext {
+            config.intelli.excluded_extensions.remove(idx);
+        }
+    });
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let ext_resp = underlined_input(
+            ui,
+            palette,
+            new_intelli_ext_input,
+            "Exclude extension (e.g. bin)",
+            220.0,
+        );
+        let enter_ext = ext_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        ui.add_space(8.0);
+        if enter_ext || render_capsule(ui, palette, "EXCLUDE EXT", false).clicked() {
+            let trimmed = new_intelli_ext_input
+                .trim()
+                .trim_start_matches('.')
+                .to_ascii_lowercase();
+            if !trimmed.is_empty() && !config.intelli.excluded_extensions.contains(&trimmed) {
+                config.intelli.excluded_extensions.push(trimmed);
+                new_intelli_ext_input.clear();
+            }
+        }
+    });
+
+    if let Some(stats) = intelli_stats
+        && !stats.failures.is_empty()
+    {
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new("RECENT INDEXING FAILURES")
+                .font(FontId::new(11.0, broad_sans_family()))
+                .color(palette.danger),
+        );
+        ui.add_space(4.0);
+        for failure in stats.failures.iter().take(5) {
+            ui.label(
+                RichText::new(format!("{} — {}", failure.path, failure.reason))
+                    .font(FontId::new(10.5, mono_family()))
+                    .color(palette.ink_muted),
+            );
+        }
+    }
+}
+
+fn render_performance_tab(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    config: &mut AppConfig,
+    intelli_stats: Option<&IntelliStatsSnapshot>,
+    intelli_models_available: (bool, bool),
+    cmds: &mut Vec<SettingsCommand>,
+) {
+    section_title(ui, palette, "Indexing Resource Profile");
+    ui.label(
+        RichText::new(config.intelli.performance_profile.summary())
+            .font(FontId::new(11.5, mono_family()))
+            .color(palette.ink_muted),
+    );
+    ui.add_space(8.0);
+
+    ui.horizontal_wrapped(|ui| {
+        for profile in PerformanceProfile::ALL {
+            if render_capsule(
+                ui,
+                palette,
+                profile.label(),
+                config.intelli.performance_profile == profile,
+            )
+            .clicked()
+            {
+                config.intelli.apply_profile(profile);
+            }
+            ui.add_space(4.0);
+        }
+    });
+
+    ui.add_space(10.0);
+    ui.checkbox(
+        &mut config.intelli.pause_on_battery,
+        "Automatically pause heavy OCR & embedding when running on battery",
+    );
+    ui.checkbox(
+        &mut config.intelli.prefer_idle_periods,
+        "Prefer user-idle periods for heavy OCR & embedding batches",
+    );
+
+    ui.add_space(8.0);
+    editorial_slider(
+        ui,
+        palette,
+        "OCR Worker Threads",
+        &mut config.intelli.max_ocr_workers,
+        1..=2,
+        "",
+    );
+    editorial_slider(
+        ui,
+        palette,
+        "Semantic Worker Threads",
+        &mut config.intelli.max_semantic_workers,
+        1..=2,
+        "",
+    );
+    editorial_slider(
+        ui,
+        palette,
+        "Max OCR Image Dimension",
+        &mut config.intelli.max_image_dimension,
+        640..=4096,
+        "px",
+    );
+    editorial_slider(
+        ui,
+        palette,
+        "Model Idle Unload Timeout",
+        &mut config.intelli.model_idle_unload_secs,
+        15..=600,
+        "s",
+    );
+
+    ui.add_space(14.0);
+    draw_hairline(ui, palette.rule);
+    ui.add_space(10.0);
+    section_title(ui, palette, "Local Model Memory");
+    let (ocr_avail, sem_avail) = intelli_models_available;
+    if let Some(stats) = intelli_stats {
+        ui.label(
+            RichText::new(format!(
+                "PP-OCRv5: {} ({})  |  All-MiniLM-L6-v2: {} ({})",
+                if ocr_avail { "Ready" } else { "Missing" },
+                if stats.ocr_model_loaded {
+                    "Loaded in RAM"
+                } else {
+                    "Unloaded"
+                },
+                if sem_avail { "Ready" } else { "Missing" },
+                if stats.semantic_model_loaded {
+                    "Loaded in RAM"
+                } else {
+                    "Unloaded"
+                },
+            ))
+            .font(FontId::new(11.5, mono_family()))
+            .color(palette.ink),
+        );
+    } else {
+        ui.label(
+            RichText::new(format!(
+                "PP-OCRv5: {}  |  All-MiniLM-L6-v2: {}  (Worker inactive)",
+                if ocr_avail { "Ready" } else { "Missing" },
+                if sem_avail { "Ready" } else { "Missing" },
+            ))
+            .font(FontId::new(11.5, mono_family()))
+            .color(palette.ink_muted),
+        );
+    }
+    ui.add_space(8.0);
+    if render_capsule(ui, palette, "UNLOAD MODELS NOW", false).clicked() {
+        cmds.push(SettingsCommand::IntelliUnloadModels);
+    }
 }
 
 fn render_ai_tab(

@@ -266,6 +266,7 @@ fn materialize_result(
             extension: entry.extension,
             is_dir: entry.is_dir,
         }),
+        intelli_info: None,
     }
 }
 
@@ -283,7 +284,7 @@ fn classify_entry(entry: &IndexedEntry) -> ResultCategory {
     }
 }
 
-fn build_file_actions(entry: &IndexedEntry) -> Vec<ResultAction> {
+pub(crate) fn build_file_actions(entry: &IndexedEntry) -> Vec<ResultAction> {
     let mut actions = vec![
         ResultAction {
             id: "open".to_string(),

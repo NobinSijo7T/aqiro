@@ -235,6 +235,7 @@ impl SearchProvider for AppProvider {
                     title_match_indices: match_indices,
                     actions,
                     preview: None,
+                    intelli_info: None,
                 });
             }
 

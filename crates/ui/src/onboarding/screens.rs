@@ -1232,8 +1232,10 @@ fn render_ai_setup_screen(
 ) {
     ui.horizontal(|ui| {
         ui.add_space(28.0);
+        let content_w = (ui.available_width() - 28.0).max(320.0);
         ui.vertical(|ui| {
-            ui.set_max_width((ui.available_width() - 28.0).max(320.0));
+            ui.set_width(content_w);
+            ui.set_max_width(content_w);
             ui.add_space(10.0);
             ui.label(
                 RichText::new("Give AQIRO an AI assistant.")
@@ -1241,12 +1243,15 @@ fn render_ai_setup_screen(
                     .color(palette.ink),
             );
             ui.add_space(6.0);
-            ui.label(
-                RichText::new(
-                    "Optional: connect Groq for fast cloud responses or use a local Ollama model. Models are discovered dynamically — nothing is hardcoded.",
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Optional: connect Groq for fast cloud responses or use a local Ollama model. Models are discovered dynamically — nothing is hardcoded.",
+                    )
+                    .font(FontId::new(12.0, mono_family()))
+                    .color(palette.ink_muted),
                 )
-                .font(FontId::new(12.0, mono_family()))
-                .color(palette.ink_muted),
+                .wrap(),
             );
             ui.add_space(16.0);
 
@@ -1256,7 +1261,10 @@ fn render_ai_setup_screen(
                     .color(palette.ink_muted),
             );
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            let card_gap = 12.0;
+            let card_w = ((content_w - card_gap) * 0.5).floor().max(220.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = card_gap;
                 for (kind, subtitle) in [
                     (
                         AiProviderKind::Groq,
@@ -1268,40 +1276,50 @@ fn render_ai_setup_screen(
                     ),
                 ] {
                     let selected = config.ai.provider == kind;
-                    let resp = egui::Frame::new()
-                        .fill(if selected {
-                            palette.parchment
-                        } else {
-                            palette.capsule_alt_bg
-                        })
-                        .stroke(if selected {
-                            Stroke::new(1.5, palette.terracotta)
-                        } else {
-                            palette.hairline_stroke()
-                        })
-                        .corner_radius(CornerRadius::ZERO)
-                        .inner_margin(Margin::same(14))
-                        .show(ui, |ui| {
-                            ui.set_min_width(290.0);
-                            ui.label(
-                                RichText::new(kind.display_name())
-                                    .font(FontId::new(14.0, mono_medium_family()))
-                                    .color(palette.ink),
-                            );
-                            ui.add_space(3.0);
-                            ui.label(
-                                RichText::new(subtitle)
-                                    .font(FontId::new(11.0, mono_family()))
-                                    .color(palette.ink_muted),
-                            );
-                        })
-                        .response
-                        .interact(egui::Sense::click());
-                    if resp.clicked() {
-                        config.ai.provider = kind;
-                        cmds.push(OnboardingCommand::SwitchAiProvider(kind));
-                    }
-                    ui.add_space(10.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(card_w, 86.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            let resp = egui::Frame::new()
+                                .fill(if selected {
+                                    palette.parchment
+                                } else {
+                                    palette.capsule_alt_bg
+                                })
+                                .stroke(if selected {
+                                    Stroke::new(1.5, palette.terracotta)
+                                } else {
+                                    palette.hairline_stroke()
+                                })
+                                .corner_radius(CornerRadius::ZERO)
+                                .inner_margin(Margin::same(14))
+                                .show(ui, |ui| {
+                                    let inner_w = (card_w - 28.0).max(160.0);
+                                    ui.set_width(inner_w);
+                                    ui.set_min_height(56.0);
+                                    ui.label(
+                                        RichText::new(kind.display_name())
+                                            .font(FontId::new(14.0, mono_medium_family()))
+                                            .color(palette.ink),
+                                    );
+                                    ui.add_space(3.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(subtitle)
+                                                .font(FontId::new(11.0, mono_family()))
+                                                .color(palette.ink_muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                })
+                                .response
+                                .interact(egui::Sense::click());
+                            if resp.clicked() {
+                                config.ai.provider = kind;
+                                cmds.push(OnboardingCommand::SwitchAiProvider(kind));
+                            }
+                        },
+                    );
                 }
             });
 
@@ -1311,20 +1329,24 @@ fn render_ai_setup_screen(
 
             match config.ai.provider {
                 AiProviderKind::Groq => {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("GROQ API KEY (STORED IN OS CREDENTIAL MANAGER)")
-                                .font(FontId::new(10.5, broad_sans_family()))
-                                .color(palette.ink_muted),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if render_small_capsule(ui, palette, "GET FREE API KEY").clicked() {
-                                cmds.push(OnboardingCommand::OpenUrl(
-                                    "https://console.groq.com/keys".to_string(),
-                                ));
-                            }
-                        });
-                    });
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(content_w, 26.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new("GROQ API KEY (STORED IN OS CREDENTIAL MANAGER)")
+                                    .font(FontId::new(10.5, broad_sans_family()))
+                                    .color(palette.ink_muted),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if render_small_capsule(ui, palette, "GET FREE API KEY").clicked() {
+                                    cmds.push(OnboardingCommand::OpenUrl(
+                                        "https://console.groq.com/keys".to_string(),
+                                    ));
+                                }
+                            });
+                        },
+                    );
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(if secrets_ui.groq_key_present {
@@ -1340,12 +1362,12 @@ fn render_ai_setup_screen(
                         }),
                     );
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut secrets_ui.groq_key_input)
                                 .password(!secrets_ui.groq_key_visible)
                                 .hint_text("gsk_...")
-                                .desired_width(340.0)
+                                .desired_width((content_w - 330.0).clamp(220.0, 340.0))
                                 .font(FontId::new(12.0, mono_family())),
                         );
                         if render_small_capsule(
@@ -1420,11 +1442,11 @@ fn render_ai_setup_screen(
                             .color(palette.ink_muted),
                     );
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut config.ai.ollama.server_url)
                                 .hint_text("http://localhost:11434")
-                                .desired_width(300.0)
+                                .desired_width((content_w - 280.0).clamp(220.0, 320.0))
                                 .font(FontId::new(12.0, mono_family())),
                         );
                         if ui
@@ -1494,8 +1516,10 @@ fn render_web_grounding_screen(
 ) {
     ui.horizontal(|ui| {
         ui.add_space(28.0);
+        let content_w = (ui.available_width() - 28.0).max(320.0);
         ui.vertical(|ui| {
-            ui.set_max_width((ui.available_width() - 28.0).max(320.0));
+            ui.set_width(content_w);
+            ui.set_max_width(content_w);
             ui.add_space(10.0);
             ui.label(
                 RichText::new("Get answers backed by the web.")
@@ -1534,20 +1558,24 @@ fn render_web_grounding_screen(
                 });
 
             ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("SERPAPI KEY (STORED IN OS CREDENTIAL MANAGER)")
-                        .font(FontId::new(10.5, broad_sans_family()))
-                        .color(palette.ink_muted),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if render_small_capsule(ui, palette, "GET SERPAPI KEY").clicked() {
-                        cmds.push(OnboardingCommand::OpenUrl(
-                            "https://serpapi.com/manage-api-key".to_string(),
-                        ));
-                    }
-                });
-            });
+            ui.allocate_ui_with_layout(
+                Vec2::new(content_w, 26.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(
+                        RichText::new("SERPAPI KEY (STORED IN OS CREDENTIAL MANAGER)")
+                            .font(FontId::new(10.5, broad_sans_family()))
+                            .color(palette.ink_muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if render_small_capsule(ui, palette, "GET SERPAPI KEY").clicked() {
+                            cmds.push(OnboardingCommand::OpenUrl(
+                                "https://serpapi.com/manage-api-key".to_string(),
+                            ));
+                        }
+                    });
+                },
+            );
             ui.add_space(6.0);
             ui.label(
                 RichText::new(if secrets_ui.serpapi_key_present {
@@ -1563,12 +1591,12 @@ fn render_web_grounding_screen(
                 }),
             );
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut secrets_ui.serpapi_key_input)
                         .password(!secrets_ui.serpapi_key_visible)
                         .hint_text("Enter SerpAPI key...")
-                        .desired_width(340.0)
+                        .desired_width((content_w - 300.0).clamp(220.0, 340.0))
                         .font(FontId::new(12.0, mono_family())),
                 );
                 if render_small_capsule(
@@ -1715,7 +1743,7 @@ fn render_search_modes_screen(
                 ),
             ] {
                 let capturing = state.capturing_target == Some(target);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.allocate_ui_with_layout(
                         Vec2::new(130.0, 32.0),
                         Layout::left_to_right(Align::Center),
@@ -1950,7 +1978,7 @@ fn render_personalize_screen(
             );
             ui.add_space(8.0);
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let capturing_launcher =
                     state.capturing_target == Some(OnboardingShortcutTarget::Launcher);
                 egui::Frame::new()
@@ -2034,31 +2062,34 @@ fn render_ready_screen(
     theme_registry: &ThemeRegistry,
     logo_tex: Option<&TextureHandle>,
 ) {
-    ui.horizontal(|ui| {
+    ui.horizontal_top(|ui| {
         ui.add_space(28.0);
         let total_w = (ui.available_width() - 28.0).max(400.0);
-        let left_w = (total_w * 0.56).max(280.0);
+        let gap = 24.0;
+        let left_w = (total_w * 0.57).floor().max(280.0);
+        let right_w = (total_w - left_w - gap).floor().max(220.0);
 
         ui.allocate_ui_with_layout(
-            Vec2::new(left_w, ui.available_height()),
+            Vec2::new(left_w, 0.0),
             Layout::top_down(Align::LEFT),
             |ui| {
-                ui.add_space(14.0);
+                ui.set_width(left_w);
+                ui.add_space(6.0);
                 ui.label(
                     RichText::new("Everything is within reach.")
-                        .font(FontId::new(38.0, serif_family()))
+                        .font(FontId::new(34.0, serif_family()))
                         .color(palette.ink),
                 );
-                ui.add_space(8.0);
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new("Your desktop is ready for a simpler way to find things.")
-                        .font(FontId::new(13.0, mono_family()))
+                        .font(FontId::new(12.0, mono_family()))
                         .color(palette.ink_muted),
                 );
 
-                ui.add_space(22.0);
+                ui.add_space(10.0);
                 draw_hairline(ui, palette.rule);
-                ui.add_space(14.0);
+                ui.add_space(10.0);
 
                 // Configuration summary rows
                 let startup_val = if config.behavior.start_on_login {
@@ -2143,28 +2174,28 @@ fn render_ready_screen(
                             );
                         });
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(4.5);
                 }
 
-                ui.add_space(14.0);
+                ui.add_space(10.0);
                 // Compact visual preview of the AQIRO launcher bar
                 egui::Frame::new()
                     .fill(palette.capsule_alt_bg)
                     .stroke(palette.hairline_stroke())
                     .corner_radius(CornerRadius::ZERO)
-                    .inner_margin(Margin::symmetric(16, 12))
+                    .inner_margin(Margin::symmetric(14, 10))
                     .show(ui, |ui| {
-                        ui.set_min_width((left_w - 32.0).max(220.0));
+                        ui.set_width((left_w - 28.0).max(220.0));
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("AQIRO")
-                                    .font(FontId::new(16.0, serif_family()))
+                                    .font(FontId::new(15.0, serif_family()))
                                     .color(palette.ink),
                             );
-                            ui.add_space(12.0);
+                            ui.add_space(10.0);
                             ui.label(
                                 RichText::new("Everything, one search away...")
-                                    .font(FontId::new(12.0, mono_family()))
+                                    .font(FontId::new(11.5, mono_family()))
                                     .color(palette.ink_muted),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2181,22 +2212,22 @@ fn render_ready_screen(
             },
         );
 
-        ui.add_space(24.0);
+        ui.add_space(gap);
 
         // Windows Application Identity Preview Tile (uses actual .ico artwork)
-        let right_w = (ui.available_width() - 28.0).max(220.0);
         ui.allocate_ui_with_layout(
-            Vec2::new(right_w, ui.available_height()),
+            Vec2::new(right_w, 0.0),
             Layout::top_down(Align::LEFT),
             |ui| {
-                ui.add_space(18.0);
+                ui.set_width(right_w);
+                ui.add_space(10.0);
                 egui::Frame::new()
                     .fill(palette.parchment)
                     .stroke(palette.hairline_stroke())
                     .corner_radius(CornerRadius::ZERO)
                     .inner_margin(Margin::same(22))
                     .show(ui, |ui| {
-                        ui.set_min_width((right_w - 44.0).max(180.0));
+                        ui.set_width((right_w - 44.0).max(180.0));
                         ui.label(
                             RichText::new("APPLICATION IDENTITY")
                                 .font(FontId::new(10.5, broad_sans_family()))

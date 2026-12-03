@@ -1,6 +1,7 @@
 pub mod clipboard;
 pub mod config;
 pub mod error;
+pub mod intelli;
 pub mod logging;
 pub mod model;
 pub mod modes;
@@ -15,13 +16,17 @@ pub use config::{
     ThemeMode,
 };
 pub use error::{CoreError, Result};
+pub use intelli::{
+    INTELLI_EXTRACTION_VERSION, IntelliFailureRecord, IntelliIndexingStage, IntelliSearchConfig,
+    IntelliStatsSnapshot, PerformanceProfile,
+};
 pub use logging::{
     DEFAULT_MAX_LOG_BYTES, DEFAULT_MAX_LOG_FILES, LogSinkWriter, RotatingLogFile,
     install_panic_hook,
 };
 pub use model::{
-    ActionKind, FilePreviewInfo, IconHint, IndexedEntry, MatchSpan, ProviderDescriptor,
-    ResultAction, ResultCategory, SearchResult,
+    ActionKind, FilePreviewInfo, IconHint, IndexedEntry, IntelliMatchInfo, MatchSpan,
+    ProviderDescriptor, ResultAction, ResultCategory, SearchResult,
 };
 pub use modes::{
     AiConfig, AiProviderKind, GroqConfig, OllamaConfig, SearchMode, WebGroundingConfig,

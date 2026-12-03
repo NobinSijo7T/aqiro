@@ -1,4 +1,4 @@
-use aqiro_core::{ProviderDescriptor, SearchQuery, SearchResult};
+use aqiro_core::{IntelliSearchConfig, ProviderDescriptor, SearchQuery, SearchResult};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -13,6 +13,8 @@ pub struct SearchContext {
     pub app_priority: i32,
     pub file_priority: i32,
     pub app_aliases: std::collections::BTreeMap<String, String>,
+    pub intelli_search: bool,
+    pub intelli_config: IntelliSearchConfig,
 }
 
 impl SearchContext {

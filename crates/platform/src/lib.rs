@@ -4,6 +4,7 @@ pub mod clipboard;
 pub mod error;
 pub mod hotkey;
 pub mod ipc;
+pub mod resources;
 pub mod secrets;
 pub mod startup;
 pub mod wallpaper;
@@ -27,6 +28,7 @@ pub use hotkey::{
 pub use ipc::{
     InstanceLock, IpcCommand, IpcListener, acquire_single_instance_lock, send_ipc_command,
 };
+pub use resources::SystemResourceState;
 pub use secrets::{MemorySecretStore, OsSecretStore, SecretId, SecretStore, mask_secret_preview};
 pub use startup::{
     StartupRegistrationState, prefers_reduced_motion, query_launch_at_login, set_launch_at_login,

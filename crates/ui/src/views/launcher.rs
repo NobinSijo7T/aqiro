@@ -12,17 +12,19 @@ use crate::views::clipboard::{
 };
 use crate::views::settings::SettingsTab;
 use aqiro_core::{
-    AiProviderKind, CategoryFilter, IconHint, LayoutDensity, PatternConfig, PatternStyle,
-    ResultAction, SearchMode, SearchResult, WebSearchEngine, WebSearchModeConfig,
+    AiProviderKind, CategoryFilter, IconHint, IntelliStatsSnapshot, LayoutDensity, PatternConfig,
+    PatternStyle, ResultAction, ResultCategory, SearchMode, SearchResult, WebSearchEngine,
+    WebSearchModeConfig,
 };
 use aqiro_providers::files::format_bytes;
 use aqiro_providers::provider_for_engine;
 use chrono::{Local, TimeZone};
 use egui::text::LayoutJob;
 use egui::{
-    Align, Color32, CornerRadius, FontId, Key, Layout, Margin, RichText, Stroke, TextFormat,
-    TextureHandle, Vec2,
+    Align, Color32, ColorImage, CornerRadius, FontId, Key, Layout, Margin, RichText, Stroke,
+    TextFormat, TextureHandle, TextureOptions, Vec2,
 };
+use image::imageops::FilterType;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -37,6 +39,7 @@ pub enum LauncherUiCommand {
     },
     AiProviderModelSelected(String),
     ToggleAiWebSearch(bool),
+    ToggleIntelliSearch(bool),
     RefreshAiModels,
     SubmitAiPrompt {
         prompt: String,
@@ -101,8 +104,11 @@ pub struct LauncherViewState<'a> {
     pub hotkey_badge: &'a str,
     pub status_banner: Option<&'a str>,
     pub request_focus_input: &'a mut bool,
+    pub intelli_search_enabled: bool,
+    pub intelli_stats: Option<&'a IntelliStatsSnapshot>,
     pub preview_cache_path: &'a mut Option<String>,
     pub preview_cache_text: &'a mut Option<String>,
+    pub preview_cache_image: &'a mut Option<TextureHandle>,
     pub app_icons: &'a HashMap<String, TextureHandle>,
     pub brand_assets: &'a mut BrandAssets,
     pub clipboard: ClipboardUiState<'a>,
@@ -237,13 +243,20 @@ pub fn render_launcher_view(
 
         // Reserve space for mode-specific controls on the right so dropdowns never overlap input
         let reserved_right = match state.active_mode {
-            SearchMode::Default | SearchMode::SearchEngine => 32.0,
+            SearchMode::Default => 152.0,
+            SearchMode::SearchEngine => 32.0,
             SearchMode::Ai => (310.0 * web_vis.max(0.85)).max(280.0),
             SearchMode::Clipboard => 256.0,
         };
         let input_w = (ui.available_width() - reserved_right).max(160.0);
         let hint = match state.active_mode {
-            SearchMode::Default => "Search apps, files, ext:pdf, (report OR summary)...",
+            SearchMode::Default => {
+                if state.intelli_search_enabled {
+                    "Intelli Search: find inside PDFs, screenshots, notes, or filenames..."
+                } else {
+                    "Search apps, files, ext:pdf, (report OR summary)..."
+                }
+            }
             SearchMode::SearchEngine => match state.active_engine {
                 WebSearchEngine::Google => "Search Google and open in browser...",
                 WebSearchEngine::Brave => "Search Brave Search and open in browser...",
@@ -284,7 +297,9 @@ pub fn render_launcher_view(
         // Right-side mode controls
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(24.0);
-            if state.active_mode == SearchMode::Ai {
+            if state.active_mode == SearchMode::Default {
+                render_intelli_bar_control(ui, palette, state, &mut cmds);
+            } else if state.active_mode == SearchMode::Ai {
                 render_ai_bar_controls(ui, palette, state, &mut cmds);
             } else if state.active_mode == SearchMode::Clipboard {
                 render_clipboard_bar_controls(ui, palette, &mut state.clipboard, &mut cmds);
@@ -631,6 +646,47 @@ fn render_ai_bar_controls(
     }
 }
 
+fn render_intelli_bar_control(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    state: &LauncherViewState<'_>,
+    cmds: &mut Vec<LauncherUiCommand>,
+) {
+    let on = state.intelli_search_enabled;
+    let (fill, fg, stroke) = if on {
+        (palette.terracotta, Color32::WHITE, Stroke::NONE)
+    } else {
+        (
+            palette.capsule_alt_bg,
+            palette.capsule_alt_ink,
+            palette.hairline_stroke(),
+        )
+    };
+    let toggle_btn = egui::Button::new(
+        RichText::new(if on {
+            "INTELLI SEARCH  ON"
+        } else {
+            "INTELLI SEARCH"
+        })
+        .font(FontId::new(9.5, mono_medium_family()))
+        .color(fg),
+    )
+    .fill(fill)
+    .stroke(stroke)
+    .corner_radius(palette.capsule_radius)
+    .min_size(Vec2::new(118.0, 26.0));
+
+    if ui
+        .add(toggle_btn)
+        .on_hover_text(
+            "Intelli Search — Understand your files. Find information even when you don't remember the filename.",
+        )
+        .clicked()
+    {
+        cmds.push(LauncherUiCommand::ToggleIntelliSearch(!on));
+    }
+}
+
 fn render_default_mode_body(
     ui: &mut egui::Ui,
     palette: &ThemePalette,
@@ -682,6 +738,30 @@ fn render_default_mode_body(
                 ui.add_space(24.0);
                 let index_label = if state.is_indexing {
                     "INDEXING".to_string()
+                } else if state.intelli_search_enabled {
+                    if let Some(stats) = state.intelli_stats {
+                        if stats.is_paused {
+                            format!("{} DOCS (PAUSED)", stats.total_indexed_documents)
+                        } else if !matches!(stats.stage, aqiro_core::IntelliIndexingStage::Idle) {
+                            format!(
+                                "{} DOCS ({})",
+                                stats.total_indexed_documents,
+                                stats.stage.label()
+                            )
+                        } else {
+                            format!(
+                                "{} APPS, {} FILES, {} INTELLI",
+                                state.discovered_apps_count,
+                                state.indexed_files_count,
+                                stats.total_indexed_documents
+                            )
+                        }
+                    } else {
+                        format!(
+                            "{} APPS, {} FILES (INTELLI)",
+                            state.discovered_apps_count, state.indexed_files_count
+                        )
+                    }
                 } else if state.is_watching {
                     format!(
                         "{} APPS, {} FILES (LIVE)",
@@ -1853,8 +1933,19 @@ fn render_result_row(
         app_icons,
     );
 
+    let primary_intelli_badge = item
+        .intelli_info
+        .as_ref()
+        .and_then(|info| info.badges.first())
+        .map(String::as_str);
+
     let text_left = icon_rect.right() + 12.0;
-    let right_limit = row_rect.right() - 48.0;
+    let badge_reserve = if primary_intelli_badge.is_some() {
+        118.0
+    } else {
+        64.0
+    };
+    let right_limit = row_rect.right() - badge_reserve;
     let clip_rect = egui::Rect::from_min_max(
         egui::pos2(text_left, row_rect.top()),
         egui::pos2(right_limit, row_rect.bottom()),
@@ -1895,11 +1986,28 @@ fn render_result_row(
     }
 
     if is_selected {
+        if let Some(badge) = primary_intelli_badge {
+            ui.painter().text(
+                egui::pos2(row_rect.right() - 44.0, row_rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                badge,
+                FontId::new(9.5, mono_medium_family()),
+                to_color32_opaque(palette.tokens.accent.primary),
+            );
+        }
         paint_northeast_arrow(
             ui.painter(),
             egui::pos2(row_rect.right() - 26.0, row_rect.center().y),
             12.0,
             to_color32_opaque(palette.tokens.accent.primary),
+        );
+    } else if let Some(badge) = primary_intelli_badge {
+        ui.painter().text(
+            egui::pos2(row_rect.right() - 20.0, row_rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            badge,
+            FontId::new(9.5, mono_medium_family()),
+            palette.accent,
         );
     } else {
         ui.painter().text(
@@ -2013,9 +2121,19 @@ fn render_preview_and_actions(
                             .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
                             .unwrap_or_else(|| "Unknown".to_string());
 
+                        let loc_ref = item
+                            .intelli_info
+                            .as_ref()
+                            .and_then(|i| {
+                                i.page_number
+                                    .map(|p| format!("   Page {p}"))
+                                    .or_else(|| i.line_number.map(|l| format!("   Line {l}")))
+                            })
+                            .unwrap_or_default();
+
                         ui.label(
                             RichText::new(format!(
-                                "{kind}   {}   Modified {modified}",
+                                "{kind}   {}   Modified {modified}{loc_ref}",
                                 if info.is_dir {
                                     "Directory".to_string()
                                 } else {
@@ -2026,14 +2144,70 @@ fn render_preview_and_actions(
                             .color(palette.ink),
                         );
 
-                        if !info.is_dir && is_text_previewable(info.extension.as_deref()) {
+                        if let Some(intelli) = &item.intelli_info
+                            && !intelli.badges.is_empty()
+                        {
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for badge in &intelli.badges {
+                                    egui::Frame::new()
+                                        .fill(palette.capsule_alt_bg)
+                                        .stroke(palette.hairline_stroke())
+                                        .corner_radius(palette.capsule_radius)
+                                        .inner_margin(Margin::symmetric(8, 3))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(badge)
+                                                    .font(FontId::new(9.5, mono_medium_family()))
+                                                    .color(palette.accent),
+                                            );
+                                        });
+                                }
+                            });
+                        }
+
+                        if !info.is_dir
+                            && (is_text_previewable(info.extension.as_deref())
+                                || item.category == ResultCategory::Image)
+                        {
                             let path_key = info.path.display().to_string();
                             if state.preview_cache_path.as_deref() != Some(path_key.as_str()) {
-                                *state.preview_cache_path = Some(path_key);
-                                *state.preview_cache_text = read_text_preview(&info.path);
+                                *state.preview_cache_path = Some(path_key.clone());
+                                *state.preview_cache_text =
+                                    if is_text_previewable(info.extension.as_deref()) {
+                                        read_text_preview(&info.path)
+                                    } else {
+                                        None
+                                    };
+                                *state.preview_cache_image = if item.category
+                                    == ResultCategory::Image
+                                {
+                                    load_image_thumbnail_texture(ui.ctx(), &info.path, &path_key)
+                                } else {
+                                    None
+                                };
                             }
-                            if let Some(snippet) = state.preview_cache_text.as_deref() {
-                                ui.add_space(10.0);
+                        }
+
+                        if item.category == ResultCategory::Image
+                            && let Some(tex) = state.preview_cache_image.as_ref()
+                        {
+                            ui.add_space(8.0);
+                            let avail = (ui.available_width() - 24.0).clamp(120.0, 280.0);
+                            let raw = tex.size_vec2();
+                            let scale = (avail / raw.x.max(1.0))
+                                .min(140.0 / raw.y.max(1.0))
+                                .min(1.0);
+                            ui.add(egui::Image::new((tex.id(), raw * scale)));
+                        }
+
+                        if let Some(intelli) = &item.intelli_info {
+                            let body = intelli
+                                .extracted_preview
+                                .as_deref()
+                                .unwrap_or(intelli.snippet.as_str());
+                            if !body.is_empty() {
+                                ui.add_space(8.0);
                                 egui::Frame::new()
                                     .fill(palette.canvas)
                                     .stroke(palette.hairline_stroke())
@@ -2042,12 +2216,30 @@ fn render_preview_and_actions(
                                     .show(ui, |ui| {
                                         ui.set_max_width((ui.available_width() - 20.0).max(140.0));
                                         ui.label(
-                                            RichText::new(snippet)
+                                            RichText::new(body)
                                                 .font(FontId::new(11.0, mono_family()))
                                                 .color(palette.ink),
                                         );
                                     });
                             }
+                        } else if !info.is_dir
+                            && is_text_previewable(info.extension.as_deref())
+                            && let Some(snippet) = state.preview_cache_text.as_deref()
+                        {
+                            ui.add_space(10.0);
+                            egui::Frame::new()
+                                .fill(palette.canvas)
+                                .stroke(palette.hairline_stroke())
+                                .corner_radius(CornerRadius::ZERO)
+                                .inner_margin(10.0)
+                                .show(ui, |ui| {
+                                    ui.set_max_width((ui.available_width() - 20.0).max(140.0));
+                                    ui.label(
+                                        RichText::new(snippet)
+                                            .font(FontId::new(11.0, mono_family()))
+                                            .color(palette.ink),
+                                    );
+                                });
                         }
                     });
                 });
@@ -2523,4 +2715,29 @@ fn read_text_preview(path: &Path) -> Option<String> {
     } else {
         Some(preview)
     }
+}
+
+fn load_image_thumbnail_texture(
+    ctx: &egui::Context,
+    path: &Path,
+    cache_key: &str,
+) -> Option<TextureHandle> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > 20 * 1024 * 1024 {
+        return None;
+    }
+    let reader = image::ImageReader::open(path).ok()?;
+    let dims = reader.into_dimensions().ok()?;
+    if dims.0 == 0 || dims.1 == 0 || dims.0 > 8192 || dims.1 > 8192 {
+        return None;
+    }
+    let img = image::open(path).ok()?;
+    let thumb = img.resize(320, 200, FilterType::Triangle).to_rgba8();
+    let size = [thumb.width() as usize, thumb.height() as usize];
+    let color = ColorImage::from_rgba_unmultiplied(size, thumb.as_raw());
+    Some(ctx.load_texture(
+        format!("intelli_preview:{cache_key}"),
+        color,
+        TextureOptions::LINEAR,
+    ))
 }
