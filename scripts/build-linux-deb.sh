@@ -25,14 +25,21 @@ trap 'rm -rf "$STAGE"' EXIT
 
 DATA_DIR="$STAGE/data"
 CTRL_DIR="$STAGE/control"
-mkdir -p "$DATA_DIR/usr/bin" "$DATA_DIR/usr/share/applications" "$DATA_DIR/usr/share/doc/aqiro" "$CTRL_DIR"
+mkdir -p \
+  "$DATA_DIR/usr/bin" \
+  "$DATA_DIR/usr/share/applications" \
+  "$DATA_DIR/usr/share/pixmaps" \
+  "$DATA_DIR/usr/share/doc/aqiro" \
+  "$CTRL_DIR"
 
 install -m 0755 "$OUT_BIN" "$DATA_DIR/usr/bin/aqiro"
+install -m 0644 "$ROOT_DIR/assets/logo/logo.png" "$DATA_DIR/usr/share/pixmaps/aqiro.png"
 cat > "$DATA_DIR/usr/share/applications/aqiro.desktop" <<'EOF'
 [Desktop Entry]
 Name=AQIRO
 Comment=Everything, one search away.
 Exec=/usr/bin/aqiro
+Icon=aqiro
 Terminal=false
 Type=Application
 Categories=Utility;
@@ -51,7 +58,7 @@ Priority: optional
 Architecture: ${DEB_ARCH}
 Installed-Size: ${INSTALLED_KB}
 Maintainer: AQIRO Contributors <maintainers@aqiro.local>
-Depends: libc6, libgl1, libx11-6, libxkbcommon0, libwayland-client0, libfontconfig1, libfreetype6, libgtk-3-0
+Depends: libc6, libgl1, libx11-6, libxkbcommon0, libwayland-client0, libfontconfig1, libfreetype6, libgtk-3-0, libdbus-1-3
 Description: AQIRO - Everything, one search away.
  Lightweight universal desktop search launcher built with Rust,
  egui/eframe, Tantivy, nucleo-matcher, and Notify.

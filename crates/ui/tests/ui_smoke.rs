@@ -476,7 +476,7 @@ fn renders_all_five_japanese_themes_light_and_dark_and_adaptive() {
             );
             let palette = ThemePalette::from_tokens(adaptive.tokens, cfg.appearance.font_size);
 
-            let out = ctx.run_ui(RawInput::default(), |ui| {
+            let mut out = ctx.run_ui(RawInput::default(), |ui| {
                 let mut state = LauncherViewState {
                     active_mode: SearchMode::Default,
                     active_engine: WebSearchEngine::Google,
@@ -519,13 +519,14 @@ fn renders_all_five_japanese_themes_light_and_dark_and_adaptive() {
                 let _ = render_launcher_view(ui, &palette, &mut state);
             });
             assert!(!out.shapes.is_empty());
+            out.textures_delta.clear();
         }
     }
 
     for style in PatternStyle::CONCRETE {
         cfg.appearance.pattern.style = style;
         let palette = ThemePalette::from_config(&cfg, &ctx);
-        let out = ctx.run_ui(RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
             let mut state = LauncherViewState {
                 active_mode: SearchMode::Default,
                 active_engine: WebSearchEngine::Google,
@@ -568,5 +569,6 @@ fn renders_all_five_japanese_themes_light_and_dark_and_adaptive() {
             let _ = render_launcher_view(ui, &palette, &mut state);
         });
         assert!(!out.shapes.is_empty());
+        out.textures_delta.clear();
     }
 }
