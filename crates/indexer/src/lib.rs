@@ -487,6 +487,14 @@ mod tests {
         );
         assert!(store.search_content_tantivy("ignored", 10).is_empty());
 
+        let image_ocr_hits = store.search_content_tantivy("AQI", 10);
+        assert!(
+            image_ocr_hits
+                .iter()
+                .any(|h| h.path == png_path && h.source_kind == ContentSourceKind::ImageOcr),
+            "OCR text from the selected image should be searchable"
+        );
+
         // Semantic similarity retrieval with paraphrased query
         let q_vec = aqiro_semantic::SemanticService::embed_query(
             "how Rust manages memory without garbage collection",
@@ -497,6 +505,15 @@ mod tests {
             sem_hits.iter().any(|h| h.path == txt_path),
             "semantic query should retrieve rust_ownership.md, hits: {:?}",
             sem_hits.iter().map(|h| &h.file_name).collect::<Vec<_>>()
+        );
+        let pdf_query = aqiro_semantic::SemanticService::embed_query(
+            "procedures for identifying workplace risks",
+        )
+        .expect("PDF semantic query vec");
+        let pdf_sem_hits = store.search_semantic(&pdf_query, 10, 0.18, &i_cfg);
+        assert!(
+            pdf_sem_hits.iter().any(|h| h.path == pdf_path),
+            "semantic query should retrieve the matching PDF page"
         );
 
         // Incremental update: modify txt_path (different size & mtime) and delete csv_path

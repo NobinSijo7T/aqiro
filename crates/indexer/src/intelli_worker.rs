@@ -42,6 +42,7 @@ pub struct IntelliWorkerHandle {
     store: IntelliStore,
     cmd_tx: Sender<WorkerCmd>,
     paused: Arc<AtomicBool>,
+    background_indexing_enabled: Arc<AtomicBool>,
     live_state: Arc<RwLock<WorkerLiveState>>,
 }
 
@@ -72,6 +73,8 @@ impl IntelliWorkerHandle {
     ) -> Self {
         let (cmd_tx, cmd_rx) = channel::<WorkerCmd>();
         let paused = Arc::new(AtomicBool::new(!intelli_cfg.background_indexing_enabled));
+        let background_indexing_enabled =
+            Arc::new(AtomicBool::new(intelli_cfg.background_indexing_enabled));
         let live_state = Arc::new(RwLock::new(WorkerLiveState::default()));
 
         let store_bg = store.clone();
@@ -97,6 +100,7 @@ impl IntelliWorkerHandle {
             store,
             cmd_tx,
             paused,
+            background_indexing_enabled,
             live_state,
         }
     }
@@ -138,8 +142,12 @@ impl IntelliWorkerHandle {
     }
 
     pub fn update_config(&self, search: SearchConfig, intelli: IntelliSearchConfig) {
-        if !intelli.background_indexing_enabled {
-            self.paused.store(true, Ordering::SeqCst);
+        let background_enabled = intelli.background_indexing_enabled;
+        let previous = self
+            .background_indexing_enabled
+            .swap(background_enabled, Ordering::SeqCst);
+        if previous != background_enabled {
+            self.paused.store(!background_enabled, Ordering::SeqCst);
         }
         let _ = self.cmd_tx.send(WorkerCmd::UpdateConfig {
             search: Box::new(search),
@@ -204,6 +212,7 @@ fn run_worker_loop(
 ) {
     let mut last_scan = Instant::now();
     let mut did_initial_sync = false;
+    let mut needs_refill = false;
     let mut last_file_epoch: Option<i64> = None;
     let mut tokenizer_cache = None;
     let mut last_resource_check = Instant::now() - Duration::from_secs(60);
@@ -232,7 +241,7 @@ fn run_worker_loop(
                 }
                 WorkerCmd::RebuildAll => {
                     let _ = store.clear_all();
-                    sync_file_index_into_queue(
+                    needs_refill = sync_file_index_into_queue(
                         &store,
                         &file_index,
                         &search_cfg,
@@ -244,7 +253,7 @@ fn run_worker_loop(
                     last_scan = Instant::now();
                 }
                 WorkerCmd::ScanFileIndex => {
-                    sync_file_index_into_queue(
+                    needs_refill = sync_file_index_into_queue(
                         &store,
                         &file_index,
                         &search_cfg,
@@ -259,7 +268,10 @@ fn run_worker_loop(
                     let _ = store.remove_paths(&removals);
                     let jobs = collect_eligible_jobs(upserts, &search_cfg, &intelli_cfg);
                     if !jobs.is_empty() {
-                        let _ = store.enqueue_jobs(&jobs, intelli_cfg.max_queued_jobs);
+                        let enqueued = store
+                            .enqueue_jobs(&jobs, intelli_cfg.max_queued_jobs.max(1))
+                            .unwrap_or(0);
+                        needs_refill |= enqueued < jobs.len();
                     }
                 }
             }
@@ -284,10 +296,7 @@ fn run_worker_loop(
             aqiro_platform::trim_process_memory();
         }
 
-        if paused.load(Ordering::Relaxed)
-            || !intelli_cfg.background_indexing_enabled
-            || intelli_cfg.indexed_directories.is_empty()
-        {
+        if paused.load(Ordering::Relaxed) || intelli_cfg.indexed_directories.is_empty() {
             if intelli_cfg.indexed_directories.is_empty() {
                 set_live(
                     &live,
@@ -323,7 +332,7 @@ fn run_worker_loop(
                     }
                     WorkerCmd::RebuildAll => {
                         let _ = store.clear_all();
-                        sync_file_index_into_queue(
+                        needs_refill = sync_file_index_into_queue(
                             &store,
                             &file_index,
                             &search_cfg,
@@ -335,7 +344,7 @@ fn run_worker_loop(
                         last_scan = Instant::now();
                     }
                     WorkerCmd::ScanFileIndex => {
-                        sync_file_index_into_queue(
+                        needs_refill = sync_file_index_into_queue(
                             &store,
                             &file_index,
                             &search_cfg,
@@ -350,7 +359,10 @@ fn run_worker_loop(
                         let _ = store.remove_paths(&removals);
                         let jobs = collect_eligible_jobs(upserts, &search_cfg, &intelli_cfg);
                         if !jobs.is_empty() {
-                            let _ = store.enqueue_jobs(&jobs, intelli_cfg.max_queued_jobs);
+                            let enqueued = store
+                                .enqueue_jobs(&jobs, intelli_cfg.max_queued_jobs.max(1))
+                                .unwrap_or(0);
+                            needs_refill |= enqueued < jobs.len();
                         }
                     }
                     WorkerCmd::Shutdown => return,
@@ -381,9 +393,11 @@ fn run_worker_loop(
         let should_sync = !did_initial_sync
             || (fi_stats.last_indexed_epoch.is_some()
                 && fi_stats.last_indexed_epoch != last_file_epoch)
+            || (needs_refill && store.stats().queued_jobs == 0)
             || last_scan.elapsed() >= Duration::from_secs(1800);
         if should_sync {
-            sync_file_index_into_queue(&store, &file_index, &search_cfg, &intelli_cfg, &live);
+            needs_refill =
+                sync_file_index_into_queue(&store, &file_index, &search_cfg, &intelli_cfg, &live);
             did_initial_sync = true;
             last_file_epoch = fi_stats.last_indexed_epoch;
             last_scan = Instant::now();
@@ -426,7 +440,7 @@ fn run_worker_loop(
                         }
                         WorkerCmd::RebuildAll => {
                             let _ = store.clear_all();
-                            sync_file_index_into_queue(
+                            needs_refill = sync_file_index_into_queue(
                                 &store,
                                 &file_index,
                                 &search_cfg,
@@ -436,7 +450,7 @@ fn run_worker_loop(
                             last_scan = Instant::now();
                         }
                         WorkerCmd::ScanFileIndex => {
-                            sync_file_index_into_queue(
+                            needs_refill = sync_file_index_into_queue(
                                 &store,
                                 &file_index,
                                 &search_cfg,
@@ -513,7 +527,7 @@ fn sync_file_index_into_queue(
     search_cfg: &SearchConfig,
     intelli_cfg: &IntelliSearchConfig,
     live: &Arc<RwLock<WorkerLiveState>>,
-) {
+) -> bool {
     if intelli_cfg.indexed_directories.is_empty() {
         if !store.list_all_indexed_paths().is_empty() {
             let _ = store.clear_all();
@@ -524,7 +538,7 @@ fn sync_file_index_into_queue(
             "No Intelli Search folders selected",
             Some(0),
         );
-        return;
+        return false;
     }
 
     set_live(
@@ -534,12 +548,20 @@ fn sync_file_index_into_queue(
         None,
     );
 
-    let max_depth = search_cfg.max_index_depth.max(1);
-    let max_discover = intelli_cfg.max_queued_jobs.max(64) * 16;
-    let mut eligible: Vec<QueuedJob> = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let queue_cap = intelli_cfg.max_queued_jobs.max(1);
+    let available_slots = queue_cap.saturating_sub(store.stats().queued_jobs);
+    if available_slots == 0 {
+        return true;
+    }
 
-    for root in &intelli_cfg.indexed_directories {
+    let max_depth = search_cfg.max_index_depth.max(1);
+    let max_files = search_cfg.max_indexed_files.max(1);
+    let mut discovered = 0usize;
+    let mut to_enqueue = Vec::with_capacity(available_slots.min(2048));
+    let mut queued_paths = HashSet::with_capacity(available_slots.min(2048));
+    let mut stopped_early = false;
+
+    'roots: for root in &intelli_cfg.indexed_directories {
         if !root.exists() {
             continue;
         }
@@ -552,9 +574,13 @@ fn sync_file_index_into_queue(
                 continue;
             }
             let path = entry.path();
-            if !is_path_eligible(path, search_cfg, intelli_cfg) || !seen.insert(path.to_path_buf())
-            {
+            if !is_path_eligible(path, search_cfg, intelli_cfg) {
                 continue;
+            }
+            discovered += 1;
+            if discovered > max_files {
+                discovered = max_files;
+                break 'roots;
             }
             if let Ok(meta) = entry.metadata() {
                 let mtime = meta
@@ -563,52 +589,50 @@ fn sync_file_index_into_queue(
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map(|d| d.as_secs() as i64)
                     .unwrap_or(0);
-                eligible.push(QueuedJob {
-                    path: path.to_path_buf(),
-                    size_bytes: meta.len(),
-                    modified_epoch: mtime,
-                });
-                if eligible.len() >= max_discover {
-                    break;
+                let path_buf = path.to_path_buf();
+                if !store.is_up_to_date(
+                    &path_buf,
+                    meta.len(),
+                    mtime,
+                    INTELLI_EXTRACTION_VERSION,
+                    SEMANTIC_MODEL_VERSION,
+                ) && queued_paths.insert(path_buf.clone())
+                {
+                    to_enqueue.push(QueuedJob {
+                        path: path_buf,
+                        size_bytes: meta.len(),
+                        modified_epoch: mtime,
+                    });
+                    if to_enqueue.len() >= available_slots {
+                        stopped_early = true;
+                        break 'roots;
+                    }
                 }
             }
-        }
-        if eligible.len() >= max_discover {
-            break;
         }
     }
 
     if let Ok(mut g) = live.write() {
-        g.total_discovered_files = eligible.len();
+        g.total_discovered_files = discovered;
     }
 
-    // Prune deleted or newly-excluded files cleanly from IntelliStore
-    let live_set: HashSet<&Path> = eligible.iter().map(|e| e.path.as_path()).collect();
-    let stale_paths: Vec<PathBuf> = store
-        .list_all_indexed_paths()
-        .into_iter()
-        .filter(|p| !live_set.contains(p.as_path()) || !p.exists())
-        .collect();
-    if !stale_paths.is_empty() {
-        let _ = store.remove_paths(&stale_paths);
-    }
-
-    // Enqueue only new/changed/incomplete files cleanly
-    let mut to_enqueue = Vec::new();
-    for entry in eligible {
-        if !store.is_up_to_date(
-            &entry.path,
-            entry.size_bytes,
-            entry.modified_epoch,
-            INTELLI_EXTRACTION_VERSION,
-            SEMANTIC_MODEL_VERSION,
-        ) {
-            to_enqueue.push(entry);
+    if !stopped_early {
+        // Prune only after a full pass; an early queue batch must not make
+        // unvisited paths look stale.
+        let stale_paths: Vec<PathBuf> = store
+            .list_all_indexed_paths()
+            .into_iter()
+            .filter(|p| !is_path_eligible(p, search_cfg, intelli_cfg))
+            .collect();
+        if !stale_paths.is_empty() {
+            let _ = store.remove_paths(&stale_paths);
         }
     }
-    if !to_enqueue.is_empty() {
-        let _ = store.enqueue_jobs(&to_enqueue, intelli_cfg.max_queued_jobs);
-    }
+
+    // Queue a bounded batch. Once it drains, the worker repeats this scan and
+    // skips completed documents until every eligible path has been visited.
+    let enqueued = store.enqueue_jobs(&to_enqueue, queue_cap).unwrap_or(0);
+    stopped_early || enqueued < to_enqueue.len()
 }
 
 pub fn process_job_sync(
@@ -714,6 +738,8 @@ fn process_single_job(
     ) {
         Ok(out) => out,
         Err(err) => {
+            OcrService::unload_now();
+            aqiro_platform::trim_process_memory();
             let _ = store.mark_failed(
                 &job.path,
                 kind_str,
@@ -725,6 +751,14 @@ fn process_single_job(
             return;
         }
     };
+
+    // OCR and MiniLM are both native inference sessions. Release the OCR
+    // session before loading MiniLM so indexing a scan never keeps both large
+    // models resident at the same time.
+    if outcome.ocr_jobs_completed > 0 {
+        OcrService::unload_now();
+        aqiro_platform::trim_process_memory();
+    }
 
     set_live(
         live,
@@ -891,5 +925,65 @@ fn set_live(
         if let Some(d) = discovered {
             g.total_discovered_files = d;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scanner_refills_bounded_queue_until_all_selected_files_are_visited() {
+        let root =
+            std::env::temp_dir().join(format!("aqiro-intelli-queue-refill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create selected folder");
+        for i in 0..40 {
+            std::fs::write(
+                root.join(format!("note-{i:02}.txt")),
+                "selected folder note",
+            )
+            .expect("write note");
+        }
+
+        let store = IntelliStore::open_in_memory().expect("intelli store");
+        let search_cfg = SearchConfig {
+            max_indexed_files: 100,
+            ..SearchConfig::default()
+        };
+        let intelli_cfg = IntelliSearchConfig {
+            indexed_directories: vec![root.clone()],
+            max_queued_jobs: 32,
+            ..IntelliSearchConfig::default()
+        };
+        let live = Arc::new(RwLock::new(WorkerLiveState::default()));
+        let file_index = FileIndex::new();
+
+        let needs_refill =
+            sync_file_index_into_queue(&store, &file_index, &search_cfg, &intelli_cfg, &live);
+        assert!(needs_refill);
+        assert_eq!(store.stats().queued_jobs, 32);
+
+        // Mark the first bounded batch terminal so the next pass advances to
+        // the remaining paths without needing heavy OCR or embedding models.
+        for _ in 0..32 {
+            let job = store.pop_next_queued_job().expect("queued batch item");
+            store
+                .mark_failed(
+                    &job.path,
+                    "text",
+                    job.size_bytes,
+                    job.modified_epoch,
+                    "fixture",
+                    INTELLI_EXTRACTION_VERSION,
+                )
+                .expect("mark fixture complete");
+        }
+
+        let needs_refill =
+            sync_file_index_into_queue(&store, &file_index, &search_cfg, &intelli_cfg, &live);
+        assert!(!needs_refill);
+        assert_eq!(store.stats().queued_jobs, 8);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -84,6 +84,7 @@ pub struct LauncherViewState<'a> {
     pub ai_state: &'a AiRuntimeUiState,
     pub next_mode_shortcut: &'a str,
     pub prev_mode_shortcut: &'a str,
+    pub intelli_shortcut: &'a str,
     pub reduced_motion: bool,
     pub pattern_cfg: &'a PatternConfig,
     pub theme_default_pattern: PatternStyle,
@@ -352,86 +353,97 @@ pub fn render_launcher_view(
     }
 
     // Charcoal Closing Band
-    let footer_inner_w = (ui.available_width() - 48.0).max(220.0);
-    egui::Frame::new()
-        .fill(palette.closing_bg)
-        .corner_radius(CornerRadius::ZERO)
-        .inner_margin(Margin::symmetric(24, 12))
-        .show(ui, |ui| {
-            ui.set_width(footer_inner_w);
-            ui.set_max_width(footer_inner_w);
-            ui.horizontal(|ui| {
-                if let Some(banner) = state.status_banner {
-                    ui.label(
-                        RichText::new(banner)
-                            .font(FontId::new(11.5, mono_medium_family()))
-                            .color(palette.closing_ink),
-                    );
-                } else {
-                    let footer_hint = match state.active_mode {
-                        SearchMode::Default => format!(
-                            "UP/DOWN NAV   ENTER OPEN   {} / {} MODE   ESC HIDE",
-                            state.prev_mode_shortcut.to_ascii_uppercase(),
-                            state.next_mode_shortcut.to_ascii_uppercase()
-                        ),
-                        SearchMode::SearchEngine => format!(
-                            "ENTER SEARCH WEB   {} / {} MODE   ESC HIDE",
-                            state.prev_mode_shortcut.to_ascii_uppercase(),
-                            state.next_mode_shortcut.to_ascii_uppercase()
-                        ),
-                        SearchMode::Ai => format!(
-                            "ENTER ASK AI   {} / {} MODE   ESC HIDE",
-                            state.prev_mode_shortcut.to_ascii_uppercase(),
-                            state.next_mode_shortcut.to_ascii_uppercase()
-                        ),
-                        SearchMode::Clipboard => format!(
-                            "UP/DOWN NAV   ENTER PASTE   {} / {} MODE   ESC HIDE",
-                            state.prev_mode_shortcut.to_ascii_uppercase(),
-                            state.next_mode_shortcut.to_ascii_uppercase()
-                        ),
-                    };
-                    ui.label(
-                        RichText::new(footer_hint)
-                            .font(FontId::new(10.5, mono_family()))
-                            .color(palette.closing_muted),
-                    );
-                }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(state.hotkey_badge.to_ascii_uppercase())
-                            .font(FontId::new(10.5, mono_medium_family()))
-                            .color(palette.closing_ink),
-                    );
-                    if state.active_mode == SearchMode::Default && !state.results.is_empty() {
-                        ui.add_space(14.0);
+    let footer_rect = egui::Rect::from_min_size(
+        egui::pos2(panel_rect.left(), panel_rect.bottom() - footer_h),
+        Vec2::new(panel_rect.width(), footer_h),
+    );
+    let footer_inner_w = (footer_rect.width() - 48.0).max(220.0);
+    ui.painter()
+        .rect_filled(footer_rect, CornerRadius::ZERO, palette.closing_bg);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(footer_rect), |ui| {
+        egui::Frame::new()
+            .corner_radius(CornerRadius::ZERO)
+            .inner_margin(Margin::symmetric(24, 12))
+            .show(ui, |ui| {
+                ui.set_width(footer_inner_w);
+                ui.set_max_width(footer_inner_w);
+                ui.horizontal(|ui| {
+                    if let Some(banner) = state.status_banner {
                         ui.label(
-                            RichText::new(format!(
-                                "{} RESULTS ({:.1} MS)",
-                                state.results.len(),
-                                state.last_elapsed_ms
-                            ))
-                            .font(FontId::new(10.5, mono_family()))
-                            .color(palette.closing_muted),
+                            RichText::new(banner)
+                                .font(FontId::new(11.5, mono_medium_family()))
+                                .color(palette.closing_ink),
                         );
-                    } else if state.active_mode == SearchMode::Ai {
-                        ui.add_space(14.0);
+                    } else {
+                        let footer_hint = match state.active_mode {
+                            SearchMode::Default => format!(
+                                "UP/DOWN NAV   ENTER OPEN   {} / {} MODE   ESC HIDE",
+                                state.prev_mode_shortcut.to_ascii_uppercase(),
+                                state.next_mode_shortcut.to_ascii_uppercase()
+                            ),
+                            SearchMode::SearchEngine => format!(
+                                "ENTER SEARCH WEB   {} / {} MODE   ESC HIDE",
+                                state.prev_mode_shortcut.to_ascii_uppercase(),
+                                state.next_mode_shortcut.to_ascii_uppercase()
+                            ),
+                            SearchMode::Ai => format!(
+                                "ENTER ASK AI   {} / {} MODE   ESC HIDE",
+                                state.prev_mode_shortcut.to_ascii_uppercase(),
+                                state.next_mode_shortcut.to_ascii_uppercase()
+                            ),
+                            SearchMode::Clipboard => format!(
+                                "UP/DOWN NAV   ENTER PASTE   {} / {} MODE   ESC HIDE",
+                                state.prev_mode_shortcut.to_ascii_uppercase(),
+                                state.next_mode_shortcut.to_ascii_uppercase()
+                            ),
+                        };
                         ui.label(
-                            RichText::new(state.ai_provider.display_name().to_ascii_uppercase())
-                                .font(FontId::new(10.5, mono_family()))
-                                .color(palette.closing_muted),
-                        );
-                    } else if state.active_mode == SearchMode::Clipboard {
-                        ui.add_space(14.0);
-                        ui.label(
-                            RichText::new(format!("{} CLIPS", state.clipboard.entries.len()))
+                            RichText::new(footer_hint)
                                 .font(FontId::new(10.5, mono_family()))
                                 .color(palette.closing_muted),
                         );
                     }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !state.hotkey_badge.is_empty() {
+                            ui.label(
+                                RichText::new(state.hotkey_badge.to_ascii_uppercase())
+                                    .font(FontId::new(10.5, mono_medium_family()))
+                                    .color(palette.closing_ink),
+                            );
+                        }
+                        if state.active_mode == SearchMode::Default && !state.results.is_empty() {
+                            ui.add_space(14.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} RESULTS ({:.1} MS)",
+                                    state.results.len(),
+                                    state.last_elapsed_ms
+                                ))
+                                .font(FontId::new(10.5, mono_family()))
+                                .color(palette.closing_muted),
+                            );
+                        } else if state.active_mode == SearchMode::Ai {
+                            ui.add_space(14.0);
+                            ui.label(
+                                RichText::new(
+                                    state.ai_provider.display_name().to_ascii_uppercase(),
+                                )
+                                .font(FontId::new(10.5, mono_family()))
+                                .color(palette.closing_muted),
+                            );
+                        } else if state.active_mode == SearchMode::Clipboard {
+                            ui.add_space(14.0);
+                            ui.label(
+                                RichText::new(format!("{} CLIPS", state.clipboard.entries.len()))
+                                    .font(FontId::new(10.5, mono_family()))
+                                    .color(palette.closing_muted),
+                            );
+                        }
+                    });
                 });
             });
-        });
+    });
 
     cmds
 }
@@ -697,9 +709,10 @@ fn render_intelli_bar_control(
 
     if ui
         .add(toggle_btn)
-        .on_hover_text(
-            "Intelli Search — Understand your files. Find information even when you don't remember the filename.",
-        )
+        .on_hover_text(format!(
+            "Intelli Search ({}) — Search inside selected PDFs, images, and documents.",
+            state.intelli_shortcut
+        ))
         .clicked()
     {
         cmds.push(LauncherUiCommand::ToggleIntelliSearch(!on));
@@ -1587,6 +1600,12 @@ fn handle_keyboard_navigation(
         cmds.push(LauncherUiCommand::ModeSelected(state.active_mode.prev()));
         return false;
     }
+    if shortcut_matches_input(ctx, state.intelli_shortcut) {
+        cmds.push(LauncherUiCommand::ToggleIntelliSearch(
+            !state.intelli_search_enabled,
+        ));
+        return false;
+    }
 
     let mut down = false;
     let mut up = false;
@@ -2095,24 +2114,33 @@ fn render_preview_and_actions(
                                 Color32::WHITE,
                             );
                             ui.add_space(10.0);
-                            ui.label(
-                                RichText::new(&item.title)
-                                    .font(FontId::new(28.0, serif_family()))
-                                    .color(palette.ink),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&item.title)
+                                        .font(FontId::new(28.0, serif_family()))
+                                        .color(palette.ink),
+                                )
+                                .wrap(),
                             );
                         });
                     } else {
-                        ui.label(
-                            RichText::new(&item.title)
-                                .font(FontId::new(28.0, serif_family()))
-                                .color(palette.ink),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&item.title)
+                                    .font(FontId::new(28.0, serif_family()))
+                                    .color(palette.ink),
+                            )
+                            .wrap(),
                         );
                     }
                     ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(&item.uri_or_payload)
-                            .font(FontId::new(11.5, mono_family()))
-                            .color(palette.ink_muted),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&item.uri_or_payload)
+                                .font(FontId::new(11.5, mono_family()))
+                                .color(palette.ink_muted),
+                        )
+                        .wrap(),
                     );
                 });
             });
@@ -2293,9 +2321,20 @@ fn render_preview_and_actions(
             });
             ui.add_space(8.0);
 
-            for (idx, action) in item.actions.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.add_space(20.0);
+            let action_columns = if ui.available_width() >= 360.0 && item.actions.len() > 1 {
+                2
+            } else {
+                1
+            };
+            let action_gap = 6.0;
+            let action_width =
+                ((ui.available_width() - 20.0 - action_gap * (action_columns as f32 - 1.0))
+                    / action_columns as f32)
+                    .max(120.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(20.0);
+                ui.spacing_mut().item_spacing = Vec2::splat(action_gap);
+                for (idx, action) in item.actions.iter().enumerate() {
                     let is_primary = idx == 0;
                     let fill = if is_primary {
                         palette.capsule_bg
@@ -2321,26 +2360,25 @@ fn render_preview_and_actions(
                         Some(h) => format!("{}  ({})", action.label.to_ascii_uppercase(), h),
                         None => action.label.to_ascii_uppercase(),
                     };
-                    let w = (ui.available_width() - 24.0).max(140.0);
                     let btn = egui::Button::new(
                         RichText::new(label)
                             .font(FontId::new(11.0, mono_medium_family()))
                             .color(text_col),
                     )
+                    .wrap()
                     .fill(fill)
                     .stroke(stroke)
                     .corner_radius(palette.capsule_radius)
-                    .min_size(Vec2::new(w, 34.0));
+                    .min_size(Vec2::new(action_width, 42.0));
 
-                    if ui.add(btn).clicked() {
+                    if ui.add_sized(Vec2::new(action_width, 42.0), btn).clicked() {
                         cmds.push(LauncherUiCommand::TriggerAction {
                             result: Box::new(item.clone()),
                             action: Box::new(action.clone()),
                         });
                     }
-                });
-                ui.add_space(4.0);
-            }
+                }
+            });
             ui.add_space(12.0);
         });
 }

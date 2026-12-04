@@ -100,12 +100,14 @@ pub enum OnboardingShortcutTarget {
     Launcher,
     NextMode,
     PrevMode,
+    Intelli,
 }
 
 pub enum OnboardingCommand {
     StepChanged(OnboardingStep),
     SetStartupEnabled(bool),
     ApplyHotkey(String),
+    ApplyIntelliShortcut(String),
     RestoreDefaultHotkey,
     ApplyModeShortcuts {
         next_mode: String,
@@ -229,6 +231,9 @@ pub fn render_onboarding_view(
                             next_mode: config.hotkeys.next_mode.clone(),
                             prev_mode: spec,
                         });
+                    }
+                    OnboardingShortcutTarget::Intelli => {
+                        cmds.push(OnboardingCommand::ApplyIntelliShortcut(spec));
                     }
                 }
             }
@@ -1807,7 +1812,9 @@ fn render_search_modes_screen(
 
             ui.add_space(16.0);
             ui.label(
-                RichText::new("MODE-SWITCHING SHORTCUTS (ACTIVE ONLY WHEN AQIRO IS FOCUSED)")
+                RichText::new(
+                    "MODE & INTELLI SEARCH SHORTCUTS (ACTIVE ONLY WHEN AQIRO IS FOCUSED)",
+                )
                     .font(FontId::new(10.5, broad_sans_family()))
                     .color(palette.ink_muted),
             );
@@ -1823,6 +1830,11 @@ fn render_search_modes_screen(
                     "Previous Mode",
                     OnboardingShortcutTarget::PrevMode,
                     config.hotkeys.prev_mode.as_str(),
+                ),
+                (
+                    "Toggle Intelli Search",
+                    OnboardingShortcutTarget::Intelli,
+                    config.hotkeys.toggle_intelli.as_str(),
                 ),
             ] {
                 let capturing = state.capturing_target == Some(target);
@@ -1876,7 +1888,7 @@ fn render_search_modes_screen(
                 ui.add_space(8.0);
             }
 
-            if render_small_capsule(ui, palette, "RESTORE MODE DEFAULTS").clicked() {
+            if render_small_capsule(ui, palette, "RESTORE MODE & INTELLI DEFAULTS").clicked() {
                 state.capturing_target = None;
                 cmds.push(OnboardingCommand::RestoreDefaultModeShortcuts);
             }

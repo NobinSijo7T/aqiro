@@ -118,7 +118,10 @@ impl SearchProvider for IntelliSearchProvider {
                     self.weights.min_semantic_cosine,
                     &ctx.intelli_config,
                 ),
-                Err(_) => Vec::new(),
+                Err(err) => {
+                    tracing::warn!(%err, "Intelli Search semantic query embedding failed; using lexical matches");
+                    Vec::new()
+                }
             };
 
             if lexical_hits.is_empty() && semantic_hits.is_empty() {

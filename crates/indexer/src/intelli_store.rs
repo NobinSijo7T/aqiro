@@ -361,7 +361,7 @@ impl IntelliStore {
         .ok()
         .flatten()
         .is_some_and(|(sz, mtime, ex_v, mod_v, status)| {
-            status == "completed"
+            matches!(status.as_str(), "completed" | "failed")
                 && sz as u64 == size_bytes
                 && mtime == modified_epoch
                 && ex_v as u32 == extraction_version
@@ -755,7 +755,12 @@ impl IntelliStore {
             .collect();
 
         // Stream (chunk_id, path, embedding_f16) without reading full content_text into memory until top-K.
-        let mut top_candidates: Vec<(i64, f32)> = Vec::new();
+        // Keep semantic search memory independent of the total indexed corpus.
+        // The old implementation retained every chunk above the cosine
+        // threshold before truncating, which could allocate millions of pairs.
+        let keep_limit = limit.clamp(1, 512).saturating_mul(2);
+        let prune_at = keep_limit.saturating_add(256);
+        let mut top_candidates: Vec<(i64, f32)> = Vec::with_capacity(prune_at);
         let conn = self.conn.lock().expect("intelli db lock");
         {
             let Ok(mut stmt) = conn.prepare(
@@ -795,12 +800,16 @@ impl IntelliStore {
                 let sim = decode_f16_le_dot(query_vec, &blob);
                 if sim >= min_cosine {
                     top_candidates.push((chunk_id, sim));
+                    if top_candidates.len() >= prune_at {
+                        top_candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+                        top_candidates.truncate(keep_limit);
+                    }
                 }
             }
         }
 
         top_candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
-        top_candidates.truncate(limit.max(1) * 2);
+        top_candidates.truncate(keep_limit);
 
         let mut hits = Vec::with_capacity(top_candidates.len());
         let Ok(mut detail_stmt) = conn.prepare(

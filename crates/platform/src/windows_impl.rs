@@ -54,8 +54,8 @@ use windows::Win32::UI::Shell::{
     SLGP_RAWPATH, SetCurrentProcessExplicitAppUserModelID, ShellExecuteW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GetIconInfo, HICON, ICONINFO, MB_ICONERROR, MB_OK, MessageBoxW,
-    SPI_GETCLIENTAREAANIMATION, SPI_GETDESKWALLPAPER, SW_SHOWNORMAL,
+    DestroyIcon, GetForegroundWindow, GetIconInfo, HICON, ICONINFO, MB_ICONERROR, MB_OK,
+    MessageBoxW, SPI_GETCLIENTAREAANIMATION, SPI_GETDESKWALLPAPER, SW_SHOWNORMAL,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, w};
@@ -1333,7 +1333,11 @@ unsafe fn run_file_open_dialog_sta(title: &str, folder_picker: bool) -> Option<P
     let h_title = HSTRING::from(title);
     let _ = unsafe { dialog.SetTitle(&h_title) };
 
-    if unsafe { dialog.Show(HWND::default()) }.is_ok()
+    // The dialog runs on a dedicated STA worker. Passing its foreground
+    // window as owner keeps it in front of the launcher and gives Windows a
+    // proper modal owner instead of an unowned dialog that can open behind it.
+    let owner = unsafe { GetForegroundWindow() };
+    if unsafe { dialog.Show(owner) }.is_ok()
         && let Ok(item) = unsafe { dialog.GetResult() }
     {
         return unsafe { shell_item_to_path(&item, folder_picker) };

@@ -568,7 +568,7 @@ impl LauncherApp {
             HotkeyStatus::Registered(spec) => format!("Hotkey: {spec}"),
             HotkeyStatus::WaylandPortal(spec) => format!("Portal: {spec}"),
             HotkeyStatus::UnavailableWayland(_) => "Wayland: bind `aqiro --toggle`".to_string(),
-            HotkeyStatus::Failed(_) => "Hotkey unavailable".to_string(),
+            HotkeyStatus::Failed(_) => String::new(),
         }
     }
 
@@ -1650,6 +1650,17 @@ impl LauncherApp {
                 ),
             );
         }
+        if shortcuts_conflict(next_t, &self.config.hotkeys.toggle_intelli)
+            || shortcuts_conflict(prev_t, &self.config.hotkeys.toggle_intelli)
+        {
+            return (
+                false,
+                format!(
+                    "Mode shortcuts cannot conflict with the Intelli Search shortcut ({}).",
+                    self.config.hotkeys.toggle_intelli
+                ),
+            );
+        }
 
         let next_norm = normalize_shortcut_spec(next_t).unwrap_or_else(|_| next_t.to_string());
         let prev_norm = normalize_shortcut_spec(prev_t).unwrap_or_else(|_| prev_t.to_string());
@@ -1683,11 +1694,9 @@ impl LauncherApp {
         }
         if shortcuts_conflict(trimmed, &self.config.hotkeys.next_mode)
             || shortcuts_conflict(trimmed, &self.config.hotkeys.prev_mode)
+            || shortcuts_conflict(trimmed, &self.config.hotkeys.toggle_intelli)
         {
-            return (
-                false,
-                "Conflicts with an AQIRO mode-switching shortcut.".to_string(),
-            );
+            return (false, "Conflicts with another AQIRO shortcut.".to_string());
         }
 
         // Drop the previous hotkey registration before registering the new one so
@@ -1708,6 +1717,30 @@ impl LauncherApp {
                 (false, format!("Could not register \"{trimmed}\": {err}"))
             }
         }
+    }
+
+    fn apply_intelli_shortcut(&mut self, spec: &str) -> (bool, String) {
+        let trimmed = spec.trim();
+        if let Err(err) = parse_hotkey_string(trimmed) {
+            return (false, format!("Invalid Intelli Search shortcut: {err}"));
+        }
+        if [
+            &self.config.hotkeys.toggle_launcher,
+            &self.config.hotkeys.next_mode,
+            &self.config.hotkeys.prev_mode,
+        ]
+        .into_iter()
+        .any(|existing| shortcuts_conflict(trimmed, existing))
+        {
+            return (
+                false,
+                "Intelli Search shortcut conflicts with another AQIRO shortcut.".to_string(),
+            );
+        }
+        let normalized = normalize_shortcut_spec(trimmed).unwrap_or_else(|_| trimmed.to_string());
+        self.config.hotkeys.toggle_intelli = normalized.clone();
+        let _ = self.config.save();
+        (true, format!("Intelli Search shortcut set to {normalized}"))
     }
 
     fn finish_onboarding(&mut self, ctx: &egui::Context) {
@@ -2636,6 +2669,10 @@ impl eframe::App for LauncherApp {
                                     let feedback = self.apply_hotkey_setting(&spec);
                                     self.onboarding_state.shortcut_feedback = Some(feedback);
                                 }
+                                OnboardingCommand::ApplyIntelliShortcut(spec) => {
+                                    let feedback = self.apply_intelli_shortcut(&spec);
+                                    self.onboarding_state.mode_shortcut_feedback = Some(feedback);
+                                }
                                 OnboardingCommand::RestoreDefaultHotkey => {
                                     let feedback = self.apply_hotkey_setting("Alt+Space");
                                     self.onboarding_state.shortcut_feedback = Some(feedback);
@@ -2649,8 +2686,17 @@ impl eframe::App for LauncherApp {
                                     self.onboarding_state.mode_shortcut_feedback = Some(feedback);
                                 }
                                 OnboardingCommand::RestoreDefaultModeShortcuts => {
+                                    let intelli_feedback =
+                                        self.apply_intelli_shortcut("Ctrl+Shift+I");
                                     let feedback =
                                         self.apply_mode_shortcuts("Alt+Right", "Alt+Left");
+                                    let feedback = if feedback.0 && !intelli_feedback.0 {
+                                        intelli_feedback
+                                    } else if feedback.0 {
+                                        (true, "Restored default mode and Intelli shortcuts.".to_string())
+                                    } else {
+                                        feedback
+                                    };
                                     self.onboarding_state.mode_shortcut_feedback = Some(feedback);
                                 }
                                 OnboardingCommand::SaveGroqKey(val) => {
@@ -2745,6 +2791,7 @@ impl eframe::App for LauncherApp {
                             ai_state: &self.ai_state,
                             next_mode_shortcut: &self.config.hotkeys.next_mode,
                             prev_mode_shortcut: &self.config.hotkeys.prev_mode,
+                            intelli_shortcut: &self.config.hotkeys.toggle_intelli,
                             reduced_motion,
                             pattern_cfg: &self.config.appearance.pattern,
                             theme_default_pattern: theme_def_pattern,
@@ -3095,6 +3142,11 @@ impl eframe::App for LauncherApp {
                                     self.mode_shortcut_status = Some(res.clone());
                                     self.set_status(res.1);
                                 }
+                                SettingsCommand::ApplyIntelliShortcut(spec) => {
+                                    let res = self.apply_intelli_shortcut(&spec);
+                                    self.mode_shortcut_status = Some(res.clone());
+                                    self.set_status(res.1);
+                                }
                                 SettingsCommand::ApplyModeShortcuts {
                                     next_mode,
                                     prev_mode,
@@ -3104,18 +3156,23 @@ impl eframe::App for LauncherApp {
                                     self.set_status(res.1);
                                 }
                                 SettingsCommand::RestoreDefaultShortcuts => {
+                                    self.config.hotkeys.toggle_intelli = "Ctrl+Shift+I".to_string();
+                                    let _ = self.config.save();
                                     let hk_res = self.apply_hotkey_setting("Alt+Space");
                                     let mode_res = self.apply_mode_shortcuts("Alt+Right", "Alt+Left");
-                                    let combined = if hk_res.0 && mode_res.0 {
+                                    let intelli_res = self.apply_intelli_shortcut("Ctrl+Shift+I");
+                                    let combined = if hk_res.0 && mode_res.0 && intelli_res.0 {
                                         (
                                             true,
-                                            "Restored default shortcuts (Alt+Space, Alt+Left, Alt+Right)."
+                                            "Restored default shortcuts (Alt+Space, Alt+Left, Alt+Right, Ctrl+Shift+I)."
                                                 .to_string(),
                                         )
                                     } else if !hk_res.0 {
                                         hk_res
-                                    } else {
+                                    } else if !mode_res.0 {
                                         mode_res
+                                    } else {
+                                        intelli_res
                                     };
                                     self.mode_shortcut_status = Some(combined.clone());
                                     self.set_status(combined.1);
