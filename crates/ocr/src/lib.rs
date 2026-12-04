@@ -168,7 +168,7 @@ impl OcrService {
         }
 
         // Guard against decompression bombs before decoding full raster into memory.
-        if u64::from(orig_w) * u64::from(orig_h) > 80_000_000 {
+        if u64::from(orig_w) * u64::from(orig_h) > 16_000_000 {
             return Err(format!(
                 "image {} dimensions ({}x{}) exceed safety limit",
                 path.display(),

@@ -7,6 +7,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
+const MAX_DECODED_PDF_STREAM_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_EMBEDDED_IMAGE_DIMENSION: u32 = 4096;
+const MAX_PDF_PAGE_TEXT_BYTES: usize = 512 * 1024;
+const MAX_PDF_DOCUMENT_TEXT_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct PdfPageText {
     pub page_number: u32,
@@ -57,11 +62,15 @@ pub fn extract_pdf_hybrid(
     let page_cap = max_pages.max(1);
     let mut pages_out = Vec::new();
     let mut ocr_pages_run = 0usize;
+    let mut extracted_text_bytes = 0usize;
 
     // Build per-object ToUnicode maps lazily when needed
     let mut cmap_cache: HashMap<(u32, u16), HashMap<Vec<u8>, String>> = HashMap::new();
 
     for (idx, page_id) in ordered_pages.into_iter().take(page_cap).enumerate() {
+        if extracted_text_bytes >= MAX_PDF_DOCUMENT_TEXT_BYTES {
+            break;
+        }
         let page_num = (idx + 1) as u32;
         if (idx + 1) <= resume_from_page {
             continue;
@@ -71,6 +80,7 @@ pub fn extract_pdf_hybrid(
         };
 
         let mut page_text = extract_page_text_layer(page_obj, &objects, &mut cmap_cache);
+        truncate_utf8(&mut page_text, MAX_PDF_PAGE_TEXT_BYTES);
         let readable_chars = page_text.chars().filter(|c| c.is_alphanumeric()).count();
         let mut used_ocr = false;
 
@@ -93,6 +103,9 @@ pub fn extract_pdf_hybrid(
         }
 
         if !page_text.trim().is_empty() {
+            let remaining = MAX_PDF_DOCUMENT_TEXT_BYTES.saturating_sub(extracted_text_bytes);
+            truncate_utf8(&mut page_text, remaining);
+            extracted_text_bytes = extracted_text_bytes.saturating_add(page_text.len());
             pages_out.push(PdfPageText {
                 page_number: page_num,
                 text: page_text,
@@ -297,13 +310,30 @@ fn decode_stream_bytes(obj: &PdfObject<'_>) -> Option<Vec<u8>> {
     let raw = obj.stream_bytes?;
     let dict = String::from_utf8_lossy(obj.dict_bytes);
     if dict.contains("/FlateDecode") {
-        let mut decoder = ZlibDecoder::new(raw);
+        let decoder = ZlibDecoder::new(raw);
         let mut out = Vec::new();
-        if decoder.read_to_end(&mut out).is_ok() && !out.is_empty() {
+        if decoder
+            .take(MAX_DECODED_PDF_STREAM_BYTES + 1)
+            .read_to_end(&mut out)
+            .is_ok()
+            && !out.is_empty()
+            && out.len() as u64 <= MAX_DECODED_PDF_STREAM_BYTES
+        {
             return Some(out);
         }
     }
     Some(raw.to_vec())
+}
+
+fn truncate_utf8(text: &mut String, max_bytes: usize) {
+    if text.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
 }
 
 fn extract_page_text_layer(
@@ -755,13 +785,24 @@ fn try_ocr_page_embedded_images(
         } else if dict.contains("/FlateDecode") {
             let w = extract_dict_uint(&dict, "/Width").unwrap_or(0) as u32;
             let h = extract_dict_uint(&dict, "/Height").unwrap_or(0) as u32;
-            if w > 0 && h > 0 && w <= 8000 && h <= 8000 {
-                let mut dec = ZlibDecoder::new(raw);
+            if w > 0
+                && h > 0
+                && w <= MAX_EMBEDDED_IMAGE_DIMENSION
+                && h <= MAX_EMBEDDED_IMAGE_DIMENSION
+                && u64::from(w) * u64::from(h) <= 16_000_000
+            {
+                let rgb_len = w as usize * h as usize * 3;
+                let gray_len = w as usize * h as usize;
+                let decoder = ZlibDecoder::new(raw);
                 let mut pixels = Vec::new();
-                if dec.read_to_end(&mut pixels).is_ok() {
-                    if dict.contains("/DeviceRGB") && pixels.len() == (w * h * 3) as usize {
+                if decoder
+                    .take(rgb_len.max(gray_len) as u64 + 1)
+                    .read_to_end(&mut pixels)
+                    .is_ok()
+                {
+                    if dict.contains("/DeviceRGB") && pixels.len() == rgb_len {
                         image::RgbImage::from_raw(w, h, pixels).map(DynamicImage::ImageRgb8)
-                    } else if dict.contains("/DeviceGray") && pixels.len() == (w * h) as usize {
+                    } else if dict.contains("/DeviceGray") && pixels.len() == gray_len {
                         image::GrayImage::from_raw(w, h, pixels).map(DynamicImage::ImageLuma8)
                     } else {
                         None

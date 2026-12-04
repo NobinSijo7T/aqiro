@@ -361,6 +361,11 @@ mod tests {
             .iter()
             .find(|r| r.title == "project-notes.txt")
             .expect("with Intelli Search ON, paraphrased query should retrieve project-notes.txt");
+        assert_eq!(
+            on_resp.results.first().map(|r| r.title.as_str()),
+            Some("project-notes.txt"),
+            "the strongest semantic content match should rank first"
+        );
         let info = hit
             .intelli_info
             .as_ref()

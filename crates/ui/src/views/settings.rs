@@ -31,6 +31,7 @@ pub enum ShortcutTarget {
     Launcher,
     NextMode,
     PrevMode,
+    Intelli,
 }
 
 pub enum SettingsCommand {
@@ -39,6 +40,7 @@ pub enum SettingsCommand {
     ResetDefaults,
     RebuildIndex,
     ApplyHotkey(String),
+    ApplyIntelliShortcut(String),
     ApplyModeShortcuts {
         next_mode: String,
         prev_mode: String,
@@ -123,6 +125,9 @@ pub fn render_settings_view(
                         prev_mode: spec,
                     });
                 }
+                ShortcutTarget::Intelli => {
+                    cmds.push(SettingsCommand::ApplyIntelliShortcut(spec));
+                }
             }
         }
     }
@@ -154,7 +159,11 @@ pub fn render_settings_view(
     // Tab Switcher
     egui::ScrollArea::horizontal()
         .id_salt("settings_tabs")
-        .auto_shrink([false, false])
+        // This scroll area should only take the tab row's height. Keeping
+        // vertical auto-shrink disabled lets it claim the remaining window
+        // height on some native backends (notably Windows release builds),
+        // leaving the settings body clipped below it.
+        .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.add_space(24.0);
@@ -1437,6 +1446,11 @@ fn render_behavior_tab(
             "Previous Search Mode",
             ShortcutTarget::PrevMode,
             config.hotkeys.prev_mode.as_str(),
+        ),
+        (
+            "Toggle Intelli Search",
+            ShortcutTarget::Intelli,
+            config.hotkeys.toggle_intelli.as_str(),
         ),
     ] {
         let capturing = *capturing_shortcut == Some(target);
