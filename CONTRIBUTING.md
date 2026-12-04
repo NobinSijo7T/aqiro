@@ -15,7 +15,7 @@ Every contribution must uphold AQIRO's core engineering priorities:
 3. **Privacy & Security First:** Local indexes, clipboard history, and OS credential store API keys (`keyring`) belong strictly to the user. Never log sensitive contents or phone home unexpectedly.
 4. **Cross-Platform Parity & Craft:** Keep Windows (`x86_64-pc-windows-msvc` / `gnu`) and Linux (Wayland & X11/XWayland) working cleanly without breaking packaging (`scripts/`, `installer/windows/aqiro.iss`) or visual consistency ([`DESIGN.md`](DESIGN.md)).
 
-> **Important Licensing Reminder:** AQIRO is governed by the **AQIRO Project-Only Source-Available License, Version 1.0** (`LICENSE`), **not** an OSI-approved open-source licence. You may study, build, modify, and contribute to AQIRO, but you may not extract or reuse AQIRO source code in unrelated projects without prior written permission.
+> **Licensing Reminder:** AQIRO's original project code is licensed under the MIT License (`LICENSE`). Bundled third-party components, including fonts and AI models, remain under their own licenses; see `THIRD_PARTY_NOTICES.md` and the license files in `assets/`.
 
 ---
 

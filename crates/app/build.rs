@@ -59,7 +59,7 @@ BEGIN
             VALUE "FileDescription", "AQIRO - Universal Desktop Search Launcher\0"
             VALUE "FileVersion", "{pkg_version}\0"
             VALUE "InternalName", "AQIRO\0"
-            VALUE "LegalCopyright", "Licensed under MIT OR Apache-2.0\0"
+            VALUE "LegalCopyright", "Licensed under the MIT License\0"
             VALUE "OriginalFilename", "AQIRO.exe\0"
             VALUE "ProductName", "AQIRO\0"
             VALUE "ProductVersion", "{pkg_version}\0"
