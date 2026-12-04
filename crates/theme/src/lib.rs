@@ -332,7 +332,8 @@ accent_color = "#B84A39"
 
     #[test]
     fn readme_example_theme_json_imports_cleanly() {
-        let readme = include_str!("../../../README.md");
+        // Git may check out this file with CRLF line endings on Windows.
+        let readme = include_str!("../../../README.md").replace("\r\n", "\n");
         let marker = "```json\n";
         let start = readme.find(marker).expect("README example json block") + marker.len();
         let end = readme[start..]

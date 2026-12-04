@@ -1189,7 +1189,7 @@ fn renders_update_onboarding_settings_and_platform_notifications() {
         ..Default::default()
     };
 
-    let out_win = ctx.run_ui(RawInput::default(), |ui| {
+    let mut out_win = ctx.run_ui(RawInput::default(), |ui| {
         let banner_cmds = render_update_notification_banner(ui, &palette, &win_state, true);
         assert!(banner_cmds.is_empty());
         let tab_cmds =
@@ -1199,6 +1199,7 @@ fn renders_update_onboarding_settings_and_platform_notifications() {
         assert!(modal_cmds.is_empty());
     });
     assert!(!out_win.shapes.is_empty());
+    out_win.textures_delta.clear();
 
     win_state.download_state = UpdateDownloadState::Idle;
     win_state.install_kind = InstallKind::Linux(LinuxPackageKind::Rpm);
@@ -1209,7 +1210,7 @@ fn renders_update_onboarding_settings_and_platform_notifications() {
             "Detected Fedora/RPM (.rpm) installation. Download aqiro-1.1.0-1.x86_64.rpm manually."
                 .to_string();
     }
-    let out_linux = ctx.run_ui(RawInput::default(), |ui| {
+    let mut out_linux = ctx.run_ui(RawInput::default(), |ui| {
         let banner_cmds = render_update_notification_banner(ui, &palette, &win_state, false);
         assert!(banner_cmds.is_empty());
         let tab_cmds =
@@ -1217,5 +1218,6 @@ fn renders_update_onboarding_settings_and_platform_notifications() {
         assert!(tab_cmds.is_empty());
     });
     assert!(!out_linux.shapes.is_empty());
+    out_linux.textures_delta.clear();
     let _ = UpdateUiAction::CheckNow;
 }
