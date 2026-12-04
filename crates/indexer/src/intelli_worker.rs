@@ -856,7 +856,14 @@ pub fn is_path_eligible(
         }
     }
 
-    for comp in path.components() {
+    // Exclusions describe folders inside the selected indexing root. Checking
+    // the full absolute path incorrectly rejects roots whose ancestors happen
+    // to have an excluded name (for example Windows' `%LOCALAPPDATA%\Temp`).
+    let relative_path = intelli_cfg
+        .indexed_directories
+        .iter()
+        .find_map(|root| path.strip_prefix(root).ok());
+    for comp in relative_path.into_iter().flat_map(Path::components) {
         let s = comp.as_os_str().to_string_lossy().to_ascii_lowercase();
         if s.starts_with('.') && s != ".env" {
             return false;
