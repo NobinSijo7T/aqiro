@@ -1272,7 +1272,7 @@ fn renders_launcher_with_png_background_wallpaper_and_preloads_ocr() {
     let mut clip_sel = 0usize;
     let mut clip_thumbs = std::collections::HashMap::new();
 
-    let out = ctx.run_ui(RawInput::default(), |ui| {
+    let mut out = ctx.run_ui(RawInput::default(), |ui| {
         let mut state = LauncherViewState {
             active_mode: SearchMode::Default,
             active_engine: WebSearchEngine::Google,
