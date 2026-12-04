@@ -3,7 +3,7 @@
 ; Version is passed from Cargo.toml by CI/build scripts via /DAppVersion=x.y.z.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.1.1"
 #endif
 
 #ifndef StageDir

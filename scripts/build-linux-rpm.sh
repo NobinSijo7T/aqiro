@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
 VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/ s/^version = "\([^"]*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)"
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.1.1}"
 RELEASE="1"
 ARCH="$(uname -m)"
 
@@ -91,6 +91,8 @@ fi
 /usr/share/aqiro/assets/models/
 
 %changelog
+* Fri Dec 04 2026 AQIRO Contributors <maintainers@aqiro.local> - 0.1.1-1
+- Cross-platform indexing and CI fixes
 * Tue Dec 01 2026 AQIRO Contributors <maintainers@aqiro.local> - 0.1.0-1
 - Initial AQIRO release package
 EOF

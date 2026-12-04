@@ -186,7 +186,7 @@ dependencies = [
 
 [[package]]
 name = "aqiro"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aqiro-core",
  "aqiro-indexer",
@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "aqiro-ai"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aqiro-core",
  "futures-util",
@@ -220,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "aqiro-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "directories",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "aqiro-indexer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aqiro-core",
  "aqiro-ocr",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "aqiro-ocr"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "image",
  "serde_json",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "aqiro-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aqiro-core",
  "arboard",
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "aqiro-providers"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aqiro-core",
  "aqiro-indexer",
@@ -291,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "aqiro-search"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aqiro-core",
  "aqiro-indexer",
@@ -302,14 +302,14 @@ dependencies = [
 
 [[package]]
 name = "aqiro-semantic"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "aqiro-theme"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aqiro-core",
  "image",
@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "aqiro-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aqiro-ai",
  "aqiro-core",
@@ -347,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "aqiro-updater"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aqiro-core",
  "chrono",
