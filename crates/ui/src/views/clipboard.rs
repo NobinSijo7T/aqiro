@@ -241,18 +241,24 @@ pub fn render_clipboard_mode_body(
                             .and_then(|&idx| clip.entries.get(idx))
                             .cloned();
                         if let Some(entry) = sel_entry {
-                            render_clipboard_inspector(
-                                ui,
-                                palette,
-                                &entry,
-                                right_w,
-                                pane_h,
-                                clip.ocr_busy_id == Some(entry.id),
-                                clip.ocr_last_elapsed_ms
-                                    .and_then(|(id, ms)| (id == entry.id).then_some(ms)),
-                                clip.thumbnails,
-                                cmds,
-                            );
+                            egui::ScrollArea::vertical()
+                                .id_salt("clipboard_inspector_scroll")
+                                .max_height(pane_h)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    render_clipboard_inspector(
+                                        ui,
+                                        palette,
+                                        &entry,
+                                        right_w,
+                                        pane_h,
+                                        clip.ocr_busy_id == Some(entry.id),
+                                        clip.ocr_last_elapsed_ms
+                                            .and_then(|(id, ms)| (id == entry.id).then_some(ms)),
+                                        clip.thumbnails,
+                                        cmds,
+                                    );
+                                });
                         }
                     },
                 );

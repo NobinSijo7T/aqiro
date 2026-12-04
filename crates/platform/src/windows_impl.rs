@@ -54,8 +54,8 @@ use windows::Win32::UI::Shell::{
     SLGP_RAWPATH, SetCurrentProcessExplicitAppUserModelID, ShellExecuteW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GetForegroundWindow, GetIconInfo, HICON, ICONINFO, MB_ICONERROR, MB_OK,
-    MessageBoxW, SPI_GETCLIENTAREAANIMATION, SPI_GETDESKWALLPAPER, SW_SHOWNORMAL,
+    DestroyIcon, GetIconInfo, HICON, ICONINFO, MB_ICONERROR, MB_OK, MessageBoxW,
+    SPI_GETCLIENTAREAANIMATION, SPI_GETDESKWALLPAPER, SW_SHOWNORMAL,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, w};
@@ -1333,14 +1333,42 @@ unsafe fn run_file_open_dialog_sta(title: &str, folder_picker: bool) -> Option<P
     let h_title = HSTRING::from(title);
     let _ = unsafe { dialog.SetTitle(&h_title) };
 
-    // The dialog runs on a dedicated STA worker. Passing its foreground
-    // window as owner keeps it in front of the launcher and gives Windows a
-    // proper modal owner instead of an unowned dialog that can open behind it.
-    let owner = unsafe { GetForegroundWindow() };
-    if unsafe { dialog.Show(owner) }.is_ok()
-        && let Ok(item) = unsafe { dialog.GetResult() }
-    {
-        return unsafe { shell_item_to_path(&item, folder_picker) };
+    // Always pass HWND::default() from a background STA thread; passing a main-thread
+    // HWND across threads deadlocks IFileOpenDialog's modal message loop.
+    match unsafe { dialog.Show(HWND::default()) } {
+        Ok(()) => {
+            if let Ok(item) = unsafe { dialog.GetResult() } {
+                return unsafe { shell_item_to_path(&item, folder_picker) };
+            }
+            return None;
+        }
+        Err(err) => {
+            // HRESULT_FROM_WIN32(ERROR_CANCELLED) == 0x800704C7
+            const HRESULT_ERROR_CANCELLED: i32 = 0x8007_04C7_u32 as i32;
+            if err.code().0 == HRESULT_ERROR_CANCELLED {
+                return None;
+            }
+            tracing::warn!(
+                ?err,
+                "IFileOpenDialog::Show failed; retrying minimal dialog"
+            );
+        }
+    }
+
+    // Minimal fallback without SetDefaultFolder / extra flags in case shell state rejected them.
+    let retry_res = unsafe {
+        CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+    };
+    if let Ok(retry_dialog) = retry_res {
+        if folder_picker {
+            let _ = unsafe { retry_dialog.SetOptions(FOS_PICKFOLDERS) };
+        }
+        let _ = unsafe { retry_dialog.SetTitle(&h_title) };
+        if unsafe { retry_dialog.Show(HWND::default()) }.is_ok()
+            && let Ok(item) = unsafe { retry_dialog.GetResult() }
+        {
+            return unsafe { shell_item_to_path(&item, folder_picker) };
+        }
     }
     None
 }

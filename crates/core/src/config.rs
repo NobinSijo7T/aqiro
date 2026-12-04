@@ -41,6 +41,8 @@ pub struct AppearanceConfig {
     pub wallpaper_tint_strength: f32,
     pub enable_windows_backdrop: bool,
     pub show_animations: bool,
+    pub background_image_path: Option<PathBuf>,
+    pub background_image_opacity: f32,
     pub pattern: PatternConfig,
     pub adaptive: AdaptiveThemeConfig,
 }
@@ -61,6 +63,8 @@ impl Default for AppearanceConfig {
             wallpaper_tint_strength: 0.16,
             enable_windows_backdrop: false,
             show_animations: true,
+            background_image_path: None,
+            background_image_opacity: 0.28,
             pattern: PatternConfig::default(),
             adaptive: AdaptiveThemeConfig::default(),
         }

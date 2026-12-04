@@ -89,6 +89,10 @@ impl OcrService {
             .unwrap_or(false)
     }
 
+    pub fn preload() -> Result<(), String> {
+        Self::with_engine(|_| Ok(()))
+    }
+
     pub fn unload_if_idle(max_idle: Duration) -> bool {
         if let Ok(mut guard) = state_lock().lock()
             && guard.engine.is_some()

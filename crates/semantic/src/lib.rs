@@ -98,6 +98,15 @@ impl SemanticService {
             .unwrap_or(false)
     }
 
+    pub fn preload() -> Result<(), String> {
+        let mut guard = state_mutex()
+            .lock()
+            .map_err(|_| "semantic mutex poisoned".to_string())?;
+        ensure_loaded_locked(&mut guard)?;
+        guard.last_used = Instant::now();
+        Ok(())
+    }
+
     pub fn unload_if_idle(max_idle: Duration) -> bool {
         if let Ok(mut guard) = state_mutex().lock()
             && guard.model.is_some()

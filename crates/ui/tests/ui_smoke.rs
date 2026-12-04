@@ -188,6 +188,8 @@ fn renders_launcher_modes_and_settings_frames_cleanly() {
                     thumbnails: &mut clip_thumbs,
                 },
                 update_state: &update_state,
+                background_image: None,
+                background_image_opacity: 0.28,
             };
             let cmds = render_launcher_view(ui, &palette, &mut state);
             assert!(cmds.is_empty());
@@ -260,6 +262,8 @@ fn renders_launcher_modes_and_settings_frames_cleanly() {
                 thumbnails: &mut clip_thumbs,
             },
             update_state: &update_state,
+            background_image: None,
+            background_image_opacity: 0.28,
         };
         let cmds = render_launcher_view(ui, &palette, &mut state);
         assert!(
@@ -390,6 +394,8 @@ fn renders_launcher_modes_and_settings_frames_cleanly() {
                 thumbnails: &mut clip_thumbs,
             },
             update_state: &update_state,
+            background_image: None,
+            background_image_opacity: 0.28,
         };
         let cmds = render_launcher_view(ui, &dark_palette, &mut state);
         assert!(cmds.is_empty());
@@ -678,6 +684,8 @@ fn renders_all_five_japanese_themes_light_and_dark_and_adaptive() {
                         thumbnails: &mut clip_thumbs,
                     },
                     update_state: &update_state,
+                    background_image: None,
+                    background_image_opacity: 0.28,
                 };
                 let _ = render_launcher_view(ui, &palette, &mut state);
             });
@@ -741,6 +749,8 @@ fn renders_all_five_japanese_themes_light_and_dark_and_adaptive() {
                     thumbnails: &mut clip_thumbs,
                 },
                 update_state: &update_state,
+                background_image: None,
+                background_image_opacity: 0.28,
             };
             let _ = render_launcher_view(ui, &palette, &mut state);
         });
@@ -869,6 +879,8 @@ fn settings_layout_sliders_opacity_and_zero_radius_apply_end_to_end() {
                     thumbnails: &mut clip_thumbs,
                 },
                 update_state: &update_state,
+                background_image: None,
+                background_image_opacity: 0.28,
             };
             let _ = render_launcher_view(ui, &palette, &mut state);
         });
@@ -996,6 +1008,8 @@ fn renders_clipboard_mode_with_screenshots_and_paste_key() {
                 thumbnails: &mut clip_thumbs,
             },
             update_state: &update_state,
+            background_image: None,
+            background_image_opacity: 0.28,
         };
         let cmds = render_launcher_view(ui, &palette, &mut state);
         assert!(
@@ -1123,6 +1137,8 @@ fn renders_intelli_search_badges_snippets_and_performance_settings() {
                 thumbnails: &mut clip_thumbs,
             },
             update_state: &update_state,
+            background_image: None,
+            background_image_opacity: 0.28,
         };
         let cmds = render_launcher_view(ui, &palette, &mut state);
         assert!(cmds.is_empty());
@@ -1228,4 +1244,95 @@ fn renders_update_onboarding_settings_and_platform_notifications() {
     assert!(!out_linux.shapes.is_empty());
     out_linux.textures_delta.clear();
     let _ = UpdateUiAction::CheckNow;
+}
+
+#[test]
+fn renders_launcher_with_png_background_wallpaper_and_preloads_ocr() {
+    let ctx = egui::Context::default();
+    install_editorial_fonts(&ctx);
+    let mut cfg = AppConfig::default();
+    cfg.appearance.background_image_opacity = 0.35;
+    let palette = ThemePalette::from_config(&cfg, &ctx);
+
+    let bg_color = egui::ColorImage::filled([64, 36], egui::Color32::from_rgb(184, 71, 42));
+    let bg_tex = ctx.load_texture("test_bg_wallpaper", bg_color, egui::TextureOptions::LINEAR);
+
+    let mut query = String::new();
+    let mut selected = 0usize;
+    let mut show_actions = false;
+    let mut request_focus = false;
+    let mut preview_path = None;
+    let mut preview_text = None;
+    let mut preview_image = None;
+    let app_icons = std::collections::HashMap::new();
+    let update_state = UpdateUiState::default();
+    let mut assets = BrandAssets::default();
+    let ai_state = AiRuntimeUiState::default();
+    let mut clip_filter = ClipboardFilter::All;
+    let mut clip_sel = 0usize;
+    let mut clip_thumbs = std::collections::HashMap::new();
+
+    let out = ctx.run_ui(RawInput::default(), |ui| {
+        let mut state = LauncherViewState {
+            active_mode: SearchMode::Default,
+            active_engine: WebSearchEngine::Google,
+            web_search_cfg: &cfg.web_search,
+            ai_provider: AiProviderKind::Groq,
+            active_ai_model: None,
+            ai_web_search: false,
+            show_ai_citations: true,
+            groq_key_configured: false,
+            serpapi_key_configured: false,
+            ai_state: &ai_state,
+            next_mode_shortcut: "Alt+Right",
+            prev_mode_shortcut: "Alt+Left",
+            reduced_motion: true,
+            pattern_cfg: &cfg.appearance.pattern,
+            theme_default_pattern: PatternStyle::PaperGrain,
+            query: &mut query,
+            active_tab: CategoryFilter::All,
+            results: &[],
+            selected_index: &mut selected,
+            show_actions_drawer: &mut show_actions,
+            show_preview_pane: true,
+            show_category_tabs: true,
+            density: LayoutDensity::Expanded,
+            row_height: 54.0,
+            icon_size: 24.0,
+            last_elapsed_ms: 0.4,
+            is_indexing: false,
+            is_watching: true,
+            indexed_files_count: 10,
+            discovered_apps_count: 5,
+            hotkey_badge: "Alt+Space",
+            status_banner: None,
+            request_focus_input: &mut request_focus,
+            intelli_search_enabled: false,
+            intelli_shortcut: "Ctrl+I",
+            intelli_stats: None,
+            preview_cache_path: &mut preview_path,
+            preview_cache_text: &mut preview_text,
+            preview_cache_image: &mut preview_image,
+            app_icons: &app_icons,
+            brand_assets: &mut assets,
+            clipboard: ClipboardUiState {
+                entries: &[],
+                filter: &mut clip_filter,
+                selected_index: &mut clip_sel,
+                ocr_busy_id: None,
+                ocr_last_elapsed_ms: None,
+                thumbnails: &mut clip_thumbs,
+            },
+            update_state: &update_state,
+            background_image: Some(&bg_tex),
+            background_image_opacity: cfg.appearance.background_image_opacity,
+        };
+        let cmds = render_launcher_view(ui, &palette, &mut state);
+        assert!(cmds.is_empty());
+    });
+    assert!(!out.shapes.is_empty());
+
+    aqiro_ocr::OcrService::preload().expect("OCR model preloads cleanly");
+    assert!(aqiro_ocr::OcrService::is_loaded());
+    aqiro_ocr::OcrService::unload_now();
 }
