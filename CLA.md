@@ -1,6 +1,6 @@
 # AQIRO Contributor License Agreement (CLA)
 
-**Important Notice:** This agreement governs Contributions submitted to **AQIRO** (`https://github.com/NobinSijo7T/aqiro`). It is designed to protect both Contributors and the AQIRO project while keeping AQIRO under the **AQIRO Project-Only Source-Available License, Version 1.0** (`LICENSE`). **Do not treat this document as formal legal advice; several provisions should be reviewed by qualified legal counsel before relying on them in disputes.**
+**Important Notice:** This agreement governs Contributions submitted to **AQIRO** (`https://github.com/NobinSijo7T/aqiro`). Contributions included in AQIRO are distributed under the MIT License in `LICENSE`. **Do not treat this document as formal legal advice.**
 
 ---
 
@@ -27,7 +27,7 @@ In exchange for AQIRO's consideration and potential inclusion of your Contributi
 - **Worldwide, non-exclusive, perpetual, irrevocable, royalty-free, transferable, and sublicensable copyright licence** to:
   1. Incorporate your Contribution into AQIRO.
   2. Copy, modify, refactor, translate, optimise, and maintain your Contribution as part of AQIRO.
-  3. Build, package, and distribute your Contribution (in both source and compiled binary forms, including official Windows installers `AQIRO-Setup-*.exe`, portable archives `AQIRO-Portable-*.zip`, Fedora `.rpm`, Debian/Ubuntu `.deb`, and GitHub release artifacts) under AQIRO's `LICENSE` or successor AQIRO licences approved by the Maintainer.
+  3. Build, package, and distribute your Contribution (in both source and compiled binary forms, including official Windows installers `AQIRO-Setup-*.exe`, portable archives `AQIRO-Portable-*.zip`, Fedora `.rpm`, Debian/Ubuntu `.deb`, and GitHub release artifacts) under the MIT License in `LICENSE`.
   4. Maintain and continue the AQIRO project long-term without requiring individual re-approval for maintenance edits or releases.
 
 - **Patent Licence (Scope-Limited):** To the extent your Contribution necessarily infringes patent claims that you own or have the right to licence, you grant a **worldwide, non-exclusive, perpetual, irrevocable, royalty-free patent licence** strictly covering the incorporation, making, using, modifying, and distribution of your Contribution within AQIRO releases.
@@ -38,10 +38,10 @@ In exchange for AQIRO's consideration and potential inclusion of your Contributi
 
 ## 4. How Third Parties Receive AQIRO
 
-Because AQIRO is licensed under the **AQIRO Project-Only Source-Available License, Version 1.0** (`LICENSE`):
+AQIRO is licensed under the MIT License (`LICENSE`):
 
-- You accept that approved Contributions included in AQIRO are distributed to end users and contributors under `LICENSE` (a source-available, project-restricted licence, **not** an OSI-approved open-source licence).
-- Third-party recipients of AQIRO do **not** receive general permission to copy your incorporated Contribution or AQIRO's code into unrelated projects without prior written permission from the Copyright Holder (except for code you independently own outside AQIRO).
+- You accept that approved Contributions included in AQIRO are distributed to end users and contributors under the terms of `LICENSE`.
+- Third-party recipients may use, copy, modify, merge, publish, distribute, sublicense, and sell copies of AQIRO and substantial portions of it, provided they satisfy the notice condition in `LICENSE`.
 
 ---
 

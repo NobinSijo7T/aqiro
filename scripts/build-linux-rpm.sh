@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
 VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/ s/^version = "\([^"]*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)"
-VERSION="${VERSION:-0.1.1}"
+VERSION="${VERSION:-1.1.2}"
 RELEASE="1"
 ARCH="$(uname -m)"
 
@@ -53,7 +53,7 @@ Name:           aqiro
 Version:        ${VERSION}
 Release:        ${RELEASE}
 Summary:        AQIRO - Everything, one search away.
-License:        MIT OR Apache-2.0
+License:        MIT
 URL:            https://github.com/NobinSijo7T/aqiro
 
 %global debug_package %{nil}
