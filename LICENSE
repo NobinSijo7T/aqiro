@@ -1,142 +1,24 @@
-# AQIRO Project-Only Source-Available License, Version 1.0
+MIT License
 
-**Notice:** This is a custom, **source-available, project-restricted licence**. It is **not** an Open Source Initiative (OSI)-approved open-source licence and must not be represented as open source.
+Copyright (c) 2026 AQIRO Contributors
 
-**Copyright Notice:**
-Copyright (c) 2026 [LEGAL NAME OF COPYRIGHT HOLDER] (GitHub: `NobinSijo7T`). All rights reserved, except as expressly stated below.
-Official Repository: https://github.com/NobinSijo7T/aqiro
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
 
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
 
----
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
-## 1. Purpose and Scope
-
-This licence governs access to, use of, modification of, and distribution of the **AQIRO** software ("Software"), including its Rust workspace source code (`crates/`), documentation, installer and packaging files (Windows Inno Setup scripts, RPM and DEB build scripts, CI release workflows), and project-original assets, except where third-party licences apply (see Section 8).
-
-AQIRO's source code is made available solely so that users and contributors can run AQIRO for its intended desktop search launcher, local indexing, Intelli Search (local OCR and semantic retrieval), clipboard history, and integrated assistant functionality, and develop, test, audit, fix, improve, and contribute to AQIRO itself.
-
-This licence makes an explicit distinction between **using the AQIRO application** and **reusing AQIRO source code in another software project**. Permission to view, study, or contribute to AQIRO does **not** grant general permission to copy, extract, or reuse its source code, modules, algorithms, or assets outside the AQIRO project.
-
----
-
-## 2. Definitions
-
-- **"Copyright Holder"** means `[LEGAL NAME OF COPYRIGHT HOLDER]` (repository maintainer `NobinSijo7T`, `https://github.com/NobinSijo7T/aqiro`), or any legal successor expressly designated in writing.
-- **"Software"** means the AQIRO application, source files, documentation, build scripts, installer scripts, and project-original materials distributed under this licence.
-- **"Contribution"** means any bug fix, feature, test, patch, refactor, documentation update, packaging change, or other modification intentionally submitted for inclusion in AQIRO through the official contribution workflow.
-- **"Unrelated Project"** means any software product, library, tool, fork-turned-product, or service other than the official AQIRO project and approved AQIRO builds.
-
----
-
-## 3. Permitted Activities
-
-Subject to full compliance with every term of this licence, you are permitted to:
-
-1. **View and study** the Software's source code, architecture, security model, and documentation.
-2. **Clone and fork** the official repository for the purpose of developing, testing, or preparing Contributions to AQIRO.
-3. **Build and run** AQIRO on supported systems for its intended personal or internal desktop search, indexing, clipboard, and productivity launcher functionality.
-4. **Modify** the source code locally to fix bugs, improve performance, enhance security, adapt Windows/Linux/Wayland/X11 compatibility, or build features intended for AQIRO.
-5. **Submit** modifications to the official AQIRO repository through the documented pull-request and contributor-licensing process (`CONTRIBUTING.md` and `CLA.md`), targeting the designated integration branch (`test`).
-6. **Distribute** unmodified, maintainer-approved AQIRO builds (including official Windows `.exe`/`.zip` releases, `.rpm`, `.deb`, and source archives) solely in accordance with this licence, provided all copyright, attribution, and licence notices remain intact.
-7. **Test** the Software in local development, staging, or continuous-integration environments for AQIRO evaluation or contribution verification.
-
----
-
-## 4. Restricted Activities
-
-Unless you obtain **prior explicit written permission** from the Copyright Holder, you must **not**:
-
-1. Copy, extract, or incorporate any AQIRO source code into an Unrelated Project.
-2. Use AQIRO source code, architecture, or UI implementation as the foundation for a separate launcher, search tool, clipboard utility, clone, or competing software product.
-3. Reuse individual AQIRO modules, crates, helper functions, algorithms, database schemas, or substantial implementation portions in any other project.
-4. Republish modified versions of AQIRO (whether under the AQIRO name or a different name) as independent or standalone products.
-5. Remove, alter, obscure, or falsify any copyright notice, this `LICENSE` file, author attribution, or licence header in source files or binary packages.
-6. Sell, sublicense, rent, lease, or commercially distribute reused AQIRO source code or derivative works outside the permitted AQIRO project scope.
-7. Represent AQIRO's original code, documentation, or design as the original creation of another person, organisation, or project.
-
-Running the AQIRO desktop application or building it locally for AQIRO use does not permit extracting or embedding AQIRO's source code into external software.
-
----
-
-## 5. Attribution and Prior Written Permission for External Reuse
-
-No external reuse of AQIRO source code is permitted without **first** obtaining signed or verifiable written permission from the Copyright Holder.
-
-If—and only if—the Copyright Holder grants explicit written permission permitting reuse of specific AQIRO code in another project, the recipient must display clear, prominent attribution in documentation, about dialogs/notices, and source headers containing:
-
-1. **AQIRO** identified as the original project.
-2. The original Copyright Holder and author (`[LEGAL NAME OF COPYRIGHT HOLDER]`, GitHub: `NobinSijo7T`).
-3. The official AQIRO repository URL (`https://github.com/NobinSijo7T/aqiro`).
-4. A reference to this licence and the specific written permission granted.
-5. A clear statement describing any material modifications made to the reused code.
-
-Required attribution notice format:
-
-> `"Portions of this software are derived from AQIRO, originally created by [LEGAL NAME OF COPYRIGHT HOLDER] (GitHub: NobinSijo7T). Original project: https://github.com/NobinSijo7T/aqiro. Used with permission."`
-
-**Attribution alone never grants permission.** Providing attribution without first securing written permission from the Copyright Holder does not authorise code reuse and constitutes a breach of this licence.
-
----
-
-## 6. Contributor Ownership and Licensing Distinction
-
-Submitting a Contribution to AQIRO does **not** transfer or assign your copyright ownership to the Copyright Holder.
-
-- **Ownership:** You retain the copyright in original code that you independently create and submit.
-- **Grant to AQIRO:** As set forth in `CLA.md` and `CONTRIBUTING.md`, by submitting a Contribution you grant the Copyright Holder and AQIRO the rights necessary to incorporate your Contribution into AQIRO, modify and maintain it, distribute it as part of AQIRO source and binary releases (including official Windows installers/portable archives and Linux `.rpm`/`.deb` packages), and continue operating the AQIRO project.
-- **Your Independent Code vs. AQIRO Code:** Nothing in this licence claims ownership over or restricts your reuse of code you independently authored from scratch outside AQIRO. However, combining your work with AQIRO's pre-existing code does not grant you or third parties permission to redistribute AQIRO's code in Unrelated Projects.
-
----
-
-## 7. Termination and Consequences of Violations
-
-1. This licence and all rights granted under it terminate **automatically and immediately** without notice if you fail to comply with any restriction or condition in Sections 3, 4, or 5.
-2. Upon termination, you must immediately cease all copying, building, modification, distribution, and use of AQIRO's source code and derivative materials (except as may be non-waivable under applicable mandatory law).
-3. The Copyright Holder reserves all available legal and equitable remedies for breach of this licence or copyright infringement.
-4. Termination of rights granted to you does not affect licences validly granted for unmodified official AQIRO binary releases properly obtained prior to your breach, nor does it revoke valid contributor grants already incorporated into AQIRO releases.
-
----
-
-## 8. Third-Party Dependencies, Fonts, AI Models, and Media Assets
-
-AQIRO bundles or links against third-party components that remain governed by their own separate licences and notices, **not** by this custom licence:
-
-- **Rust Crates & System Libraries:** Third-party dependencies listed in `Cargo.toml` and `Cargo.lock` (as well as Windows system APIs and Linux GTK/Wayland/X11/OpenGL/D-Bus libraries) are governed by their respective licences.
-- **Bundled Fonts (`assets/fonts/`):**
-  - `Archivo` (`assets/fonts/Archivo/OFL.txt`), `IBM Plex Mono` (`assets/fonts/IBM_Plex_Mono/OFL.txt`), and `Instrument Serif` (`assets/fonts/Instrument_Serif/OFL.txt`) are distributed under the **SIL Open Font License, Version 1.1**.
-- **Bundled Local AI Models (`assets/models/`, see `THIRD_PARTY_NOTICES.md`):**
-  - `PaddleOCR PP-OCRv5` mobile detection and English recognition models (`assets/models/ocr/pp-ocrv5/`) are licensed under the **Apache License, Version 2.0**.
-  - `All-MiniLM-L6-v2` quantized ONNX model and tokenizer assets (`assets/models/semantic/all-minilm-l6-v2/`) are licensed under the **Apache License, Version 2.0** (`assets/models/semantic/all-minilm-l6-v2/LICENSE`).
-- **Images, Search Engine Logos, & Themes:** Project media assets (`assets/banner.png`, `assets/onboarding/bg.png`, `assets/logo/*`, `assets/themes/*`) remain subject to their respective rights and owner provenance; third-party search engine logos under `assets/logo/search_engines/` remain the trademarks/assets of their respective owners.
-
----
-
-## 9. Disclaimer of Warranty and Limitation of Liability
-
-**[PROVISION REQUIRES LEGAL REVIEW FOR APPLICABLE JURISDICTIONS]**
-
-TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, THE SOFTWARE IS PROVIDED **"AS IS"**, WITH ALL FAULTS AND WITHOUT WARRANTY OF ANY KIND, EXPRESS, IMPLIED, OR STATUTORY, INCLUDING WITHOUT LIMITATION ANY IMPLIED WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, TITLE, NON-INFRINGEMENT, QUIET ENJOYMENT, OR SYSTEM SECURITY.
-
-AQIRO PROCESSES LOCAL FILE INDEXES, DOCUMENT TEXT, CLIPBOARD HISTORY, SCREENSHOT OCR TEXT, AND OPTIONAL USER-CONFIGURED API KEYS OR WEB SEARCH QUERIES. USERS ASSUME FULL RESPONSIBILITY FOR CONFIGURING INDEXED FOLDERS, PRIVACY EXCLUSIONS, OS CREDENTIAL SECURITY, AND DISK ENCRYPTION APPROPRIATELY.
-
-TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, PUNITIVE, OR CONSEQUENTIAL DAMAGES (INCLUDING WITHOUT LIMITATION LOSS OF DATA, CLIPBOARD LOSS, SECURITY BREACHES, SYSTEM FAILURE, OR BUSINESS INTERRUPTION) ARISING OUT OF OR IN ANY WAY RELATED TO THE USE OR INABILITY TO USE THE SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGES.
-
----
-
-## 10. Governing Law and General Provisions
-
-- **Governing Law & Jurisdiction:** `[TO BE SPECIFIED BY LEGAL COUNSEL / COPYRIGHT HOLDER — NO JURISDICTION INVENTED IN THIS DRAFT]`.
-- **Severability:** If any provision of this licence is held invalid or unenforceable by a competent court, the remaining provisions remain in full force and effect to the maximum extent permitted by law.
-- **Entire Agreement Regarding AQIRO Code:** Unless superseded by a signed written agreement from the Copyright Holder, this licence (together with `CLA.md` for Contributions) constitutes the complete statement of terms governing AQIRO source code.
-
----
-
-## Legal Review Notice (Maintainer Checklist)
-
-Before relying on this custom licence for enforcement or commercial distribution, have qualified intellectual-property counsel review:
-
-1. Confirmation of `[LEGAL NAME OF COPYRIGHT HOLDER]` and official licensing contact email/channel.
-2. Governing law, venue, and consumer-law mandatory carve-outs in the Copyright Holder's jurisdiction.
-3. Enforceability of source-available project-only restrictions and termination clauses.
-4. Compatibility and notice compliance for bundled system libraries, Rust crates (`Cargo.lock`), bundled fonts (`assets/fonts/*/OFL.txt`), and bundled Apache-2.0 models (`assets/models/`, `THIRD_PARTY_NOTICES.md`) in public source repos and Windows/RPM/DEB installers.
-5. Consistency updates in package metadata (`Cargo.toml` currently lists `license = "MIT OR Apache-2.0"` and `scripts/build-linux-rpm.sh` lists `License: MIT OR Apache-2.0`).
+Third-party components bundled with AQIRO may be covered by separate licenses.
+See `THIRD_PARTY_NOTICES.md` and the applicable license files in `assets/`.
