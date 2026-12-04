@@ -67,6 +67,7 @@ pub enum SettingsCommand {
     IntelliResume,
     IntelliRebuild,
     IntelliClearIndex,
+    IntelliLoadModels,
     IntelliUnloadModels,
     BrowseIntelliFolder,
     UpdateAction(UpdateUiAction),
@@ -1067,9 +1068,15 @@ fn render_performance_tab(
         );
     }
     ui.add_space(8.0);
-    if render_capsule(ui, palette, "UNLOAD MODELS NOW", false).clicked() {
-        cmds.push(SettingsCommand::IntelliUnloadModels);
-    }
+    ui.horizontal(|ui| {
+        if render_capsule(ui, palette, "LOAD MODELS NOW", true).clicked() {
+            cmds.push(SettingsCommand::IntelliLoadModels);
+        }
+        ui.add_space(8.0);
+        if render_capsule(ui, palette, "UNLOAD MODELS NOW", false).clicked() {
+            cmds.push(SettingsCommand::IntelliUnloadModels);
+        }
+    });
 }
 
 fn render_ai_tab(

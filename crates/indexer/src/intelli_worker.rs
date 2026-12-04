@@ -34,6 +34,10 @@ pub enum WorkerCmd {
         search: Box<SearchConfig>,
         intelli: Box<IntelliSearchConfig>,
     },
+    LoadModels {
+        load_ocr: bool,
+        load_semantic: bool,
+    },
     Shutdown,
 }
 
@@ -43,6 +47,7 @@ pub struct IntelliWorkerHandle {
     cmd_tx: Sender<WorkerCmd>,
     paused: Arc<AtomicBool>,
     background_indexing_enabled: Arc<AtomicBool>,
+    keep_ocr_loaded: Arc<AtomicBool>,
     live_state: Arc<RwLock<WorkerLiveState>>,
 }
 
@@ -75,10 +80,12 @@ impl IntelliWorkerHandle {
         let paused = Arc::new(AtomicBool::new(!intelli_cfg.background_indexing_enabled));
         let background_indexing_enabled =
             Arc::new(AtomicBool::new(intelli_cfg.background_indexing_enabled));
+        let keep_ocr_loaded = Arc::new(AtomicBool::new(true));
         let live_state = Arc::new(RwLock::new(WorkerLiveState::default()));
 
         let store_bg = store.clone();
         let paused_bg = paused.clone();
+        let keep_ocr_bg = keep_ocr_loaded.clone();
         let live_bg = live_state.clone();
 
         std::thread::Builder::new()
@@ -91,16 +98,23 @@ impl IntelliWorkerHandle {
                     intelli_cfg,
                     cmd_rx,
                     paused_bg,
+                    keep_ocr_bg,
                     live_bg,
                 );
             })
             .ok();
+
+        let _ = cmd_tx.send(WorkerCmd::LoadModels {
+            load_ocr: true,
+            load_semantic: false,
+        });
 
         Self {
             store,
             cmd_tx,
             paused,
             background_indexing_enabled,
+            keep_ocr_loaded,
             live_state,
         }
     }
@@ -155,7 +169,16 @@ impl IntelliWorkerHandle {
         });
     }
 
+    pub fn load_models_now(&self) {
+        self.keep_ocr_loaded.store(true, Ordering::SeqCst);
+        let _ = self.cmd_tx.send(WorkerCmd::LoadModels {
+            load_ocr: true,
+            load_semantic: true,
+        });
+    }
+
     pub fn unload_models_now(&self) {
+        self.keep_ocr_loaded.store(false, Ordering::SeqCst);
         OcrService::unload_now();
         SemanticService::unload_now();
     }
@@ -201,6 +224,16 @@ impl Drop for IntelliWorkerHandle {
     }
 }
 
+fn handle_load_models(load_ocr: bool, load_semantic: bool) {
+    if load_ocr && let Err(err) = OcrService::preload() {
+        tracing::warn!(%err, "failed preloading PP-OCRv5 model");
+    }
+    if load_semantic && let Err(err) = SemanticService::preload() {
+        tracing::warn!(%err, "failed preloading semantic model");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_worker_loop(
     store: IntelliStore,
     file_index: FileIndex,
@@ -208,6 +241,7 @@ fn run_worker_loop(
     mut intelli_cfg: IntelliSearchConfig,
     cmd_rx: Receiver<WorkerCmd>,
     paused: Arc<AtomicBool>,
+    keep_ocr_loaded: Arc<AtomicBool>,
     live: Arc<RwLock<WorkerLiveState>>,
 ) {
     let mut last_scan = Instant::now();
@@ -274,6 +308,12 @@ fn run_worker_loop(
                         needs_refill |= enqueued < jobs.len();
                     }
                 }
+                WorkerCmd::LoadModels {
+                    load_ocr,
+                    load_semantic,
+                } => {
+                    handle_load_models(load_ocr, load_semantic);
+                }
             }
         }
 
@@ -287,7 +327,11 @@ fn run_worker_loop(
 
         // Unload heavy ML sessions after configured idle period and trim memory.
         let idle_dur = Duration::from_secs(intelli_cfg.model_idle_unload_secs.max(10));
-        let ocr_unloaded = OcrService::unload_if_idle(idle_dur);
+        let ocr_unloaded = if !keep_ocr_loaded.load(Ordering::Relaxed) {
+            OcrService::unload_if_idle(idle_dur)
+        } else {
+            false
+        };
         let sem_unloaded = SemanticService::unload_if_idle(idle_dur);
         if sem_unloaded {
             tokenizer_cache = None;
@@ -364,6 +408,12 @@ fn run_worker_loop(
                                 .unwrap_or(0);
                             needs_refill |= enqueued < jobs.len();
                         }
+                    }
+                    WorkerCmd::LoadModels {
+                        load_ocr,
+                        load_semantic,
+                    } => {
+                        handle_load_models(load_ocr, load_semantic);
                     }
                     WorkerCmd::Shutdown => return,
                 },

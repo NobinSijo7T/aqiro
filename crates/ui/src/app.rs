@@ -104,9 +104,15 @@ type PaletteExtractMsg = (
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingImageTarget {
+    AdaptivePalette,
+    LauncherBackground,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingPicker {
     Folder { from_onboarding: bool },
-    Image,
+    Image(PendingImageTarget),
 }
 
 struct PickerSendGuard<T> {
@@ -209,12 +215,12 @@ pub struct LauncherApp {
     wallpaper_watch_rx: Option<Receiver<WallpaperDescriptor>>,
     palette_extract_tx: Sender<PaletteExtractMsg>,
     palette_extract_rx: Receiver<PaletteExtractMsg>,
-    image_pick_tx: Sender<Option<PathBuf>>,
-    image_pick_rx: Receiver<Option<PathBuf>>,
+    image_pick_tx: Sender<(PendingImageTarget, Option<PathBuf>)>,
+    image_pick_rx: Receiver<(PendingImageTarget, Option<PathBuf>)>,
     folder_pick_tx: Sender<(bool, Option<PathBuf>)>,
     folder_pick_rx: Receiver<(bool, Option<PathBuf>)>,
     folder_browsing: bool,
-    pending_picker: Option<PendingPicker>,
+    background_wallpaper: Option<(PathBuf, TextureHandle)>,
     active_extracted_palette: Option<(String, String, ExtractedWallpaperPalette)>,
     theme_anim_active: bool,
     last_resolved_theme_key: Option<String>,
@@ -405,6 +411,13 @@ impl LauncherApp {
             },
             adaptive_extracting: false,
             adaptive_browsing: false,
+            background_image_input: config
+                .appearance
+                .background_image_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            background_image_browsing: false,
             adaptive_source_label: init_wp.monitor_label.clone(),
             adaptive_auto_supported: init_wp.auto_detection_available,
             available_monitors: available_wallpaper_monitors(),
@@ -475,7 +488,7 @@ impl LauncherApp {
             folder_pick_tx,
             folder_pick_rx,
             folder_browsing: false,
-            pending_picker: None,
+            background_wallpaper: None,
             active_extracted_palette: None,
             theme_anim_active: false,
             last_resolved_theme_key: None,
@@ -536,6 +549,10 @@ impl LauncherApp {
 
         app.sync_secrets_ui();
         app.sync_wallpaper_watcher(&cc.egui_ctx);
+        app.sync_background_wallpaper_texture(&cc.egui_ctx);
+        if let Some(bg) = &app.config.appearance.background_image_path {
+            app.theme_studio_ui.background_image_input = bg.display().to_string();
+        }
         if app.config.appearance.adaptive.enabled
             && app.config.appearance.adaptive.source != AdaptiveSource::Disabled
         {
@@ -634,7 +651,7 @@ impl LauncherApp {
     fn restore_window_level_if_idle(&self, ctx: &egui::Context) {
         if !self.folder_browsing
             && !self.theme_studio_ui.adaptive_browsing
-            && self.pending_picker.is_none()
+            && !self.theme_studio_ui.background_image_browsing
         {
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
             if self.is_visible {
@@ -644,36 +661,15 @@ impl LauncherApp {
     }
 
     fn begin_picker_launch(&mut self, ctx: &egui::Context, picker: PendingPicker) {
-        if self.pending_picker.is_some() {
-            return;
-        }
         match picker {
-            PendingPicker::Folder { .. } => {
+            PendingPicker::Folder { from_onboarding } => {
                 if self.folder_browsing {
                     return;
                 }
                 self.folder_browsing = true;
                 self.set_status("Opening folder picker...");
-            }
-            PendingPicker::Image => {
-                if self.theme_studio_ui.adaptive_browsing {
-                    return;
-                }
-                self.theme_studio_ui.adaptive_browsing = true;
-            }
-        }
-        // Lower AlwaysOnTop before spawning the native dialog so it cannot open behind AQIRO.
-        self.pending_picker = Some(picker);
-        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
-        ctx.request_repaint();
-    }
-
-    fn flush_pending_picker(&mut self, ctx: &egui::Context) {
-        let Some(picker) = self.pending_picker.take() else {
-            return;
-        };
-        match picker {
-            PendingPicker::Folder { from_onboarding } => {
+                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+                ctx.request_repaint();
                 let guard = PickerSendGuard::new(
                     self.folder_pick_tx.clone(),
                     (from_onboarding, None),
@@ -682,6 +678,7 @@ impl LauncherApp {
                 if let Err(err) = std::thread::Builder::new()
                     .name("aqiro-folder-picker".to_string())
                     .spawn(move || {
+                        std::thread::sleep(Duration::from_millis(50));
                         let picked = pick_directory_path("Select Folder for Intelli Search");
                         guard.finish((from_onboarding, picked));
                     })
@@ -692,20 +689,46 @@ impl LauncherApp {
                     self.set_status("Could not open folder picker");
                 }
             }
-            PendingPicker::Image => {
-                let guard = PickerSendGuard::new(self.image_pick_tx.clone(), None, ctx.clone());
+            PendingPicker::Image(target) => {
+                match target {
+                    PendingImageTarget::AdaptivePalette => {
+                        if self.theme_studio_ui.adaptive_browsing {
+                            return;
+                        }
+                        self.theme_studio_ui.adaptive_browsing = true;
+                    }
+                    PendingImageTarget::LauncherBackground => {
+                        if self.theme_studio_ui.background_image_browsing {
+                            return;
+                        }
+                        self.theme_studio_ui.background_image_browsing = true;
+                    }
+                }
+                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+                ctx.request_repaint();
+                let guard =
+                    PickerSendGuard::new(self.image_pick_tx.clone(), (target, None), ctx.clone());
                 if let Err(err) = std::thread::Builder::new()
                     .name("aqiro-image-picker".to_string())
                     .spawn(move || {
+                        std::thread::sleep(Duration::from_millis(50));
                         let picked = pick_wallpaper_image_file();
-                        guard.finish(picked);
+                        guard.finish((target, picked));
                     })
                 {
                     tracing::warn!(%err, "failed to spawn image picker thread");
-                    self.theme_studio_ui.adaptive_browsing = false;
+                    match target {
+                        PendingImageTarget::AdaptivePalette => {
+                            self.theme_studio_ui.adaptive_browsing = false;
+                            self.theme_studio_ui.adaptive_status =
+                                "Could not open image picker".to_string();
+                        }
+                        PendingImageTarget::LauncherBackground => {
+                            self.theme_studio_ui.background_image_browsing = false;
+                            self.set_status("Could not open image picker");
+                        }
+                    }
                     self.restore_window_level_if_idle(ctx);
-                    self.theme_studio_ui.adaptive_status =
-                        "Could not open image picker".to_string();
                 }
             }
         }
@@ -914,6 +937,8 @@ impl LauncherApp {
                 self.config.appearance = AppearanceConfig::default();
                 self.theme_studio_ui.preview_theme_id = None;
                 self.theme_studio_ui.pending_snapshot = None;
+                self.theme_studio_ui.background_image_input.clear();
+                self.background_wallpaper = None;
                 self.active_extracted_palette = None;
                 self.theme_manager.invalidate_derived_cache();
                 self.sync_wallpaper_watcher(ctx);
@@ -962,7 +987,47 @@ impl LauncherApp {
                 self.refresh_wallpaper_palette(ctx, false);
             }
             ThemeStudioCommand::BrowseManualWallpaper => {
-                self.begin_picker_launch(ctx, PendingPicker::Image);
+                self.begin_picker_launch(
+                    ctx,
+                    PendingPicker::Image(PendingImageTarget::AdaptivePalette),
+                );
+            }
+            ThemeStudioCommand::BrowseBackgroundImage => {
+                self.begin_picker_launch(
+                    ctx,
+                    PendingPicker::Image(PendingImageTarget::LauncherBackground),
+                );
+            }
+            ThemeStudioCommand::SetBackgroundImage(raw_path) => {
+                let p = normalize_manual_image_path(&raw_path);
+                if !p.is_file() {
+                    let msg = format!(
+                        "Background image not found: {} (check path or use Browse).",
+                        p.display()
+                    );
+                    self.theme_studio_ui.feedback = Some((false, msg.clone()));
+                    self.set_status(msg);
+                } else {
+                    self.theme_studio_ui.background_image_input = p.display().to_string();
+                    self.config.appearance.background_image_path = Some(p);
+                    self.sync_background_wallpaper_texture(ctx);
+                    let _ = self.config.save();
+                    if self.background_wallpaper.is_some() {
+                        self.set_status("Applied background wallpaper");
+                    } else {
+                        self.set_status("Could not decode image file");
+                    }
+                }
+            }
+            ThemeStudioCommand::ClearBackgroundImage => {
+                self.config.appearance.background_image_path = None;
+                self.theme_studio_ui.background_image_input.clear();
+                self.background_wallpaper = None;
+                let _ = self.config.save();
+                self.set_status("Cleared background wallpaper");
+            }
+            ThemeStudioCommand::BackgroundImageChanged => {
+                let _ = self.config.save();
             }
             ThemeStudioCommand::LoadManualWallpaper(raw_path) => {
                 let p = normalize_manual_image_path(&raw_path);
@@ -2034,24 +2099,36 @@ impl LauncherApp {
             theme_updated = true;
         }
 
-        let mut pending_manual_pick: Option<PathBuf> = None;
+        let mut pending_manual_picks: Vec<(PendingImageTarget, PathBuf)> = Vec::new();
         let mut image_picker_closed = false;
-        while let Ok(picked) = self.image_pick_rx.try_recv() {
-            self.theme_studio_ui.adaptive_browsing = false;
+        while let Ok((target, picked)) = self.image_pick_rx.try_recv() {
+            match target {
+                PendingImageTarget::AdaptivePalette => {
+                    self.theme_studio_ui.adaptive_browsing = false;
+                }
+                PendingImageTarget::LauncherBackground => {
+                    self.theme_studio_ui.background_image_browsing = false;
+                }
+            }
             image_picker_closed = true;
             theme_updated = true;
             if let Some(p) = picked {
-                pending_manual_pick = Some(p);
+                pending_manual_picks.push((target, p));
             }
         }
         if image_picker_closed {
             self.restore_window_level_if_idle(ctx);
         }
-        if let Some(p) = pending_manual_pick {
-            self.handle_theme_studio_command(
-                ctx,
-                ThemeStudioCommand::LoadManualWallpaper(p.display().to_string()),
-            );
+        for (target, p) in pending_manual_picks {
+            let cmd = match target {
+                PendingImageTarget::AdaptivePalette => {
+                    ThemeStudioCommand::LoadManualWallpaper(p.display().to_string())
+                }
+                PendingImageTarget::LauncherBackground => {
+                    ThemeStudioCommand::SetBackgroundImage(p.display().to_string())
+                }
+            };
+            self.handle_theme_studio_command(ctx, cmd);
         }
 
         let mut picked_folders = Vec::new();
@@ -2452,7 +2529,6 @@ impl eframe::App for LauncherApp {
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_background_events(ctx);
-        self.flush_pending_picker(ctx);
 
         // Support dragging a wallpaper image onto Settings -> Appearance
         if self.screen == ActiveScreen::Settings && self.settings_tab == SettingsTab::Appearance {
@@ -2830,6 +2906,14 @@ impl eframe::App for LauncherApp {
                                 thumbnails: &mut self.clipboard_thumbnails,
                             },
                             update_state: &self.update_state,
+                            background_image: self
+                                .background_wallpaper
+                                .as_ref()
+                                .map(|(_, tex)| tex),
+                            background_image_opacity: self
+                                .config
+                                .appearance
+                                .background_image_opacity,
                         };
 
                         let cmds = render_launcher_view(ui, &palette, &mut view_state);
@@ -3271,6 +3355,10 @@ impl eframe::App for LauncherApp {
                                     self.intelli_worker.clear_index();
                                     self.set_status("Cleared Intelli Search index");
                                 }
+                                SettingsCommand::IntelliLoadModels => {
+                                    self.intelli_worker.load_models_now();
+                                    self.set_status("Loading local OCR & semantic models...");
+                                }
                                 SettingsCommand::IntelliUnloadModels => {
                                     self.intelli_worker.unload_models_now();
                                     trim_process_memory();
@@ -3377,6 +3465,22 @@ impl eframe::App for LauncherApp {
 }
 
 impl LauncherApp {
+    fn sync_background_wallpaper_texture(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.config.appearance.background_image_path.clone() else {
+            self.background_wallpaper = None;
+            return;
+        };
+        if self
+            .background_wallpaper
+            .as_ref()
+            .is_some_and(|(cached, _)| cached == &target)
+        {
+            return;
+        }
+        self.background_wallpaper =
+            load_background_wallpaper_texture(ctx, &target).map(|tex| (target, tex));
+    }
+
     fn is_important_background_task_active(&self) -> bool {
         if self.ocr_busy_id.is_some() {
             return true;
@@ -3601,4 +3705,29 @@ fn normalize_manual_image_path(raw: &str) -> PathBuf {
         return PathBuf::from(home).join(rest);
     }
     PathBuf::from(s)
+}
+
+fn load_background_wallpaper_texture(
+    ctx: &egui::Context,
+    path: &std::path::Path,
+) -> Option<TextureHandle> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > 40 * 1024 * 1024 {
+        return None;
+    }
+    let img = image::open(path).ok()?;
+    let max_dim = 1600u32;
+    let resized = if img.width() > max_dim || img.height() > max_dim {
+        img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let color = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    Some(ctx.load_texture(
+        format!("aqiro_bg_wallpaper::{}", path.display()),
+        color,
+        TextureOptions::LINEAR,
+    ))
 }

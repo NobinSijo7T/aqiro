@@ -19,6 +19,8 @@ pub struct ThemeStudioUiState {
     pub adaptive_status: String,
     pub adaptive_extracting: bool,
     pub adaptive_browsing: bool,
+    pub background_image_input: String,
+    pub background_image_browsing: bool,
     pub adaptive_source_label: String,
     pub adaptive_auto_supported: bool,
     pub available_monitors: Vec<String>,
@@ -39,6 +41,10 @@ pub enum ThemeStudioCommand {
     RefreshWallpaperPalette,
     BrowseManualWallpaper,
     LoadManualWallpaper(String),
+    BrowseBackgroundImage,
+    SetBackgroundImage(String),
+    ClearBackgroundImage,
+    BackgroundImageChanged,
     ApplyAdaptivePreview,
     CancelAdaptivePreview,
     ResetAdaptive,
@@ -315,6 +321,74 @@ pub fn render_appearance_studio(
         "",
     ) {
         cmds.push(ThemeStudioCommand::AdaptiveConfigChanged);
+    }
+
+    // 2b. Custom Launcher Background Image (.png / .jpg)
+    ui.add_space(12.0);
+    studio_section_header(ui, palette, "Background Wallpaper (.png / .jpg)");
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(
+            "Display a local .png or .jpg image behind AQIRO while keeping text readable.",
+        )
+        .font(FontId::new(11.0, mono_family()))
+        .color(palette.ink_muted),
+    );
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        studio_label(ui, palette, "Image File");
+        ui.add_space(8.0);
+        let input_w = (max_w - 340.0).clamp(160.0, 310.0);
+        let bg_edit = ui.add(
+            egui::TextEdit::singleline(&mut ctx.studio.background_image_input)
+                .hint_text("Select or paste a .png / .jpg path...")
+                .desired_width(input_w)
+                .font(FontId::new(11.5, mono_family())),
+        );
+        let bg_enter = bg_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let bg_browse_lbl = if ctx.studio.background_image_browsing {
+            "BROWSING..."
+        } else {
+            "BROWSE IMAGE..."
+        };
+        if ui
+            .add_enabled(
+                !ctx.studio.background_image_browsing,
+                egui::Button::new(
+                    RichText::new(bg_browse_lbl)
+                        .font(FontId::new(10.0, mono_medium_family()))
+                        .color(palette.capsule_alt_ink),
+                )
+                .fill(palette.capsule_alt_bg)
+                .stroke(palette.hairline_stroke())
+                .corner_radius(palette.capsule_radius)
+                .min_size(Vec2::new(96.0, 24.0)),
+            )
+            .clicked()
+        {
+            cmds.push(ThemeStudioCommand::BrowseBackgroundImage);
+        }
+        if bg_enter || studio_capsule(ui, palette, "APPLY", false).clicked() {
+            let p = ctx.studio.background_image_input.trim().to_string();
+            if !p.is_empty() {
+                cmds.push(ThemeStudioCommand::SetBackgroundImage(p));
+            }
+        }
+        if ctx.config.appearance.background_image_path.is_some()
+            && studio_capsule(ui, palette, "CLEAR", false).clicked()
+        {
+            cmds.push(ThemeStudioCommand::ClearBackgroundImage);
+        }
+    });
+    if editorial_slider(
+        ui,
+        palette,
+        "Background Image Opacity",
+        &mut ctx.config.appearance.background_image_opacity,
+        0.05..=0.85,
+        "",
+    ) {
+        cmds.push(ThemeStudioCommand::BackgroundImageChanged);
     }
     ui.add_space(4.0);
     if ui

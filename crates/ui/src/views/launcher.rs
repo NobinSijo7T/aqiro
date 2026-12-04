@@ -116,6 +116,8 @@ pub struct LauncherViewState<'a> {
     pub brand_assets: &'a mut BrandAssets,
     pub clipboard: ClipboardUiState<'a>,
     pub update_state: &'a UpdateUiState,
+    pub background_image: Option<&'a TextureHandle>,
+    pub background_image_opacity: f32,
 }
 
 const TABS: &[(CategoryFilter, &str)] = &[
@@ -135,8 +137,20 @@ pub fn render_launcher_view(
     let mut cmds = Vec::new();
     let scroll_to_selected = handle_keyboard_navigation(ui.ctx(), state, &mut cmds);
 
-    // Subtle adaptive wallpaper tint + Japanese pattern background layer (never obscures foreground)
+    // Optional user-chosen PNG/JPG background wallpaper + adaptive tint + pattern layer
     let panel_rect = ui.max_rect();
+    if let Some(bg_tex) = state.background_image {
+        let uv = compute_cover_uv(bg_tex.size_vec2(), panel_rect.size());
+        let alpha = (state.background_image_opacity.clamp(0.05, 0.85) * 255.0).round() as u8;
+        ui.painter().add(
+            egui::epaint::RectShape::filled(
+                panel_rect,
+                palette.panel_radius,
+                Color32::from_white_alpha(alpha),
+            )
+            .with_texture(bg_tex.id(), uv),
+        );
+    }
     if palette.tokens.background.wallpaper_tint.a > 0 {
         ui.painter().rect_filled(
             panel_rect,
@@ -2321,19 +2335,11 @@ fn render_preview_and_actions(
             });
             ui.add_space(8.0);
 
-            let action_columns = if ui.available_width() >= 360.0 && item.actions.len() > 1 {
-                2
-            } else {
-                1
-            };
             let action_gap = 6.0;
-            let action_width =
-                ((ui.available_width() - 20.0 - action_gap * (action_columns as f32 - 1.0))
-                    / action_columns as f32)
-                    .max(120.0);
-            ui.horizontal_wrapped(|ui| {
+            let action_width = (ui.available_width() - 40.0).max(120.0);
+            ui.vertical(|ui| {
                 ui.add_space(20.0);
-                ui.spacing_mut().item_spacing = Vec2::splat(action_gap);
+                ui.spacing_mut().item_spacing = Vec2::new(0.0, action_gap);
                 for (idx, action) in item.actions.iter().enumerate() {
                     let is_primary = idx == 0;
                     let fill = if is_primary {
@@ -2779,6 +2785,22 @@ fn read_text_preview(path: &Path) -> Option<String> {
     } else {
         Some(preview)
     }
+}
+
+fn compute_cover_uv(image_size: Vec2, container_size: Vec2) -> egui::Rect {
+    let img_aspect = (image_size.x / image_size.y.max(1.0)).max(0.01);
+    let box_aspect = (container_size.x / container_size.y.max(1.0)).max(0.01);
+    let (u_span, v_span) = if box_aspect > img_aspect {
+        (1.0, img_aspect / box_aspect)
+    } else {
+        (box_aspect / img_aspect, 1.0)
+    };
+    let u_min = (1.0 - u_span) * 0.5;
+    let v_min = (1.0 - v_span) * 0.5;
+    egui::Rect::from_min_max(
+        egui::Pos2::new(u_min, v_min),
+        egui::Pos2::new(u_min + u_span, v_min + v_span),
+    )
 }
 
 fn load_image_thumbnail_texture(
