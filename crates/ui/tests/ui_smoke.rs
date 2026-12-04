@@ -1331,6 +1331,7 @@ fn renders_launcher_with_png_background_wallpaper_and_preloads_ocr() {
         assert!(cmds.is_empty());
     });
     assert!(!out.shapes.is_empty());
+    out.textures_delta.clear();
 
     aqiro_ocr::OcrService::preload().expect("OCR model preloads cleanly");
     assert!(aqiro_ocr::OcrService::is_loaded());
