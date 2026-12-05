@@ -54,7 +54,7 @@ pub struct IntelliProgressDetails {
 
 impl IntelliProgressDetails {
     pub fn sort_by_extension(&mut self) {
-        fn key(path: &PathBuf) -> (String, String) {
+        fn key(path: &Path) -> (String, String) {
             (
                 path.extension()
                     .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
@@ -62,8 +62,9 @@ impl IntelliProgressDetails {
                 path.to_string_lossy().to_ascii_lowercase(),
             )
         }
-        self.pending_files.sort_by_cached_key(key);
-        self.recently_completed_files.sort_by_cached_key(key);
+        self.pending_files.sort_by_cached_key(|path| key(path));
+        self.recently_completed_files
+            .sort_by_cached_key(|path| key(path));
     }
 }
 

@@ -20,6 +20,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use walkdir::WalkDir;
 
+type PendingQuerySender = Sender<Result<Vec<f32>, String>>;
+type PendingQueries = Arc<Mutex<std::collections::HashMap<u64, PendingQuerySender>>>;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WorkerCmd {
     ScanFileIndex,
@@ -87,9 +90,7 @@ pub struct IntelliWorkerHandle {
     remote_stats: Arc<RwLock<Option<IntelliStatsSnapshot>>>,
     lifetime: Arc<()>,
     next_query_id: Arc<std::sync::atomic::AtomicU64>,
-    pending_queries: Arc<
-        Mutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<Result<Vec<f32>, String>>>>,
-    >,
+    pending_queries: PendingQueries,
     restart_tx: Option<Sender<WorkerManagerEvent>>,
 }
 
@@ -153,11 +154,8 @@ impl IntelliWorkerHandle {
         let remote_stats = Arc::new(RwLock::new(None));
         let lifetime = Arc::new(());
         let next_query_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
-        let pending_queries: Arc<
-            Mutex<
-                std::collections::HashMap<u64, std::sync::mpsc::Sender<Result<Vec<f32>, String>>>,
-            >,
-        > = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let pending_queries: PendingQueries =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
 
         // In the UI process, index work runs in a child process. The child is
         // the sole SQLite/Tantivy writer; the UI talks to it over a compact
@@ -465,7 +463,7 @@ fn start_managed_indexer_process(
         .name(format!("aqiro-intelli-stdout-{generation}"))
         .spawn(move || {
             let mut ready_tx = Some(ready_tx);
-            for line in BufReader::new(stdout).lines().flatten() {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if let Ok(message) = serde_json::from_str::<WorkerIpcMessage>(&line) {
                     if matches!(message, WorkerIpcMessage::Status(_))
                         && let Some(tx) = ready_tx.take()
@@ -496,7 +494,7 @@ fn start_managed_indexer_process(
     std::thread::Builder::new()
         .name(format!("aqiro-intelli-stderr-{generation}"))
         .spawn(move || {
-            for line in BufReader::new(stderr).lines().flatten() {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 tracing::error!(worker_stderr = %line, "IntelliSearch worker reported an error");
                 if let Ok(mut lines) = captured_stderr.lock() {
                     lines.push(line.clone());
@@ -588,12 +586,7 @@ fn set_remote_worker_status(
     }
 }
 
-fn fail_pending_queries(
-    pending: &Arc<
-        Mutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<Result<Vec<f32>, String>>>>,
-    >,
-    error: &str,
-) {
+fn fail_pending_queries(pending: &PendingQueries, error: &str) {
     if let Ok(mut requests) = pending.lock() {
         for (_, tx) in requests.drain() {
             let _ = tx.send(Err(error.to_string()));
@@ -613,9 +606,7 @@ fn run_worker_process_manager(
     event_rx: Receiver<WorkerManagerEvent>,
     event_tx: Sender<WorkerManagerEvent>,
     status: Arc<RwLock<Option<IntelliStatsSnapshot>>>,
-    pending: Arc<
-        Mutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<Result<Vec<f32>, String>>>>,
-    >,
+    pending: PendingQueries,
 ) {
     use std::io::Write;
 
