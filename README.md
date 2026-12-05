@@ -6,8 +6,9 @@
 
 > *"Everything, one search away."*
 
-<p align="center">
-  <video src="https://github.com/user-attachments/assets/16ee7c20-b59b-4ebe-a4c7-667dc9cad1f6" controls width="720" aria-label="AQIRO demo"></video>
+## AQIRO Demo
+
+https://github.com/user-attachments/assets/16ee7c20-b59b-4ebe-a4c7-667dc9cad1f6
   
 </p>
 
