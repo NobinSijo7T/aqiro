@@ -48,7 +48,7 @@ impl TantivyFileStore {
             _ => Index::create_in_ram(schema.clone()),
         };
 
-        let writer = index.writer(15_000_000)?;
+        let writer = index.writer_with_num_threads(1, 15_000_000)?;
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)

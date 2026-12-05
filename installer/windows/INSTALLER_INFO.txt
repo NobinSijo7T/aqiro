@@ -1,0 +1,53 @@
+AQIRO - Universal Desktop Search & Local AI Launcher
+"Everything, one search away."
+
+======================================================================
+1. ABOUT AQIRO
+======================================================================
+AQIRO is a lightweight, keyboard-first desktop search launcher for
+Windows 10/11 built in Rust. Press Alt+Space at any time to find apps,
+files, folders, documents, and clipboard history in milliseconds.
+
+Key Features:
+- Instant App & File Search: Fast filename matching, boolean query
+  filters (ext:pdf, size:>5mb, modified:last7days), and Tantivy index.
+- Clipboard History: Browse copied text and screenshots, pin favorites,
+  auto-paste into the active window, and extract text from screenshots.
+- Intelli Search (Opt-In): Search inside PDFs, documents, images, and
+  screenshots by meaning or extracted text in folders you choose.
+- Custom Themes & Adaptive Palette: Built-in editorial themes, custom
+  JSON theme import/export, and optional wallpaper palette syncing.
+
+======================================================================
+2. ON-DEVICE LOCAL AI INFERENCE
+======================================================================
+AQIRO prioritizes private, offline AI execution directly on your PC:
+
+- Local OCR Engine: Extracts text from screenshots, images, and
+  scanned PDFs entirely offline on CPU without sending images online.
+- Local Semantic Embeddings: Builds compact vector embeddings on-device
+  for semantic file retrieval across your selected Intelli folders.
+- Low Memory Design: Intelli Search only scans folders you explicitly
+  opt into, and local OCR/semantic models unload automatically when idle
+  to keep background RAM usage low.
+- Local LLM Support (Ollama): Connect AI mode to local Ollama models on
+  your own machine with zero cloud dependency.
+
+======================================================================
+3. PRIVACY POLICY SUMMARY
+======================================================================
+Your files, screenshots, and searches belong strictly to you:
+
+- Local-Only Storage: Settings, search indexes, Intelli metadata, and
+  clipboard history stay on your PC under %LOCALAPPDATA%\AQIRO\.
+- Zero Telemetry & Zero Auto-Update Polling: AQIRO does not collect
+  analytics, usage telemetry, or phone home for updates in the
+  background.
+- Opt-In Cloud Features Only: External AI (Groq) or web grounding
+  (SerpAPI) remain completely inactive unless you explicitly enter your
+  own API key (stored securely in the Windows Credential Manager).
+- Full Control on Uninstall: Removing AQIRO lets you decide whether to
+  keep or delete your local data in %LOCALAPPDATA%\AQIRO\.
+
+Official Repository & Security Policy:
+https://github.com/NobinSijo7T/aqiro

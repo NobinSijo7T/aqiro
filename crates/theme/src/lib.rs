@@ -329,4 +329,52 @@ accent_color = "#B84A39"
         eprintln!("1920x1080 OKLab extraction elapsed: {:?}", elapsed);
         assert!(pal.clusters.len() >= 3);
     }
+
+    #[test]
+    fn readme_example_theme_json_imports_cleanly() {
+        // Git may check out this file with CRLF line endings on Windows.
+        let readme = include_str!("../../../README.md").replace("\r\n", "\n");
+        let marker = "```json\n";
+        let start = readme.find(marker).expect("README example json block") + marker.len();
+        let end = readme[start..]
+            .find("\n```")
+            .expect("closing code fence in README")
+            + start;
+        let def = import_theme_json(&readme[start..end]).expect("valid README theme JSON");
+        assert_eq!(def.id, "kyoto_dusk");
+        assert_eq!(def.name, "Kyoto Dusk");
+    }
+
+    #[test]
+    fn appearance_settings_override_opacity_blur_backdrop_and_zero_radius() {
+        let mgr = ThemeManager::new(ThemeRegistry::default());
+        let mut cfg = AppearanceConfig {
+            active_theme_id: "mochi_bloom".to_string(),
+            border_radius: 0.0,
+            opacity: 1.0,
+            blur_intensity: 0.8,
+            enable_windows_backdrop: false,
+            ..AppearanceConfig::default()
+        };
+
+        let zero_radius = mgr.resolve_base_tokens(&cfg, true);
+        assert_eq!(zero_radius.effect.corner_radius, 0.0);
+        assert!((zero_radius.effect.opacity - 1.0).abs() < 1e-4);
+        assert!(zero_radius.effect.blur > 0.0);
+
+        cfg.border_radius = 40.0;
+        cfg.opacity = 0.65;
+        let clamped = mgr.resolve_base_tokens(&cfg, true);
+        assert_eq!(clamped.effect.corner_radius, 24.0);
+        assert!((clamped.effect.opacity - 0.65).abs() < 1e-4);
+
+        cfg.opacity = 1.0;
+        cfg.enable_windows_backdrop = true;
+        let backdrop = mgr.resolve_base_tokens(&cfg, true);
+        assert!(
+            backdrop.effect.opacity <= 0.80,
+            "backdrop must keep canvas translucent, got {}",
+            backdrop.effect.opacity
+        );
+    }
 }

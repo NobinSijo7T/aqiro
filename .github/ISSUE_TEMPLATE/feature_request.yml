@@ -1,0 +1,42 @@
+name: Feature Request
+description: Propose a new capability, workflow improvement, or UI enhancement for AQIRO
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for proposing an improvement to **AQIRO**!
+        Remember AQIRO prioritizes **fast startup**, **minimal idle RAM/CPU**, **privacy**, and **clean cross-platform UX** on Windows and Linux.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What workflow friction or missing capability does this address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the behavior, UI controls, shortcuts, or CLI changes you have in mind.
+    validations:
+      required: true
+
+  - type: textarea
+    id: impact
+    attributes:
+      label: Resource, Privacy & Platform Considerations
+      description: Does this require background threads, extra disk indexes, network access, OS-specific APIs (Windows/Wayland/X11), or new dependencies?
+      placeholder: "e.g., Runs on demand only; adds ~0 MB idle RAM; works on Windows & Linux."
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: contribution_interest
+    attributes:
+      label: Contribution
+      options:
+        - label: I would be interested in implementing this via a PR targeting the `test` branch (and understand contributions follow `LICENSE` and `CLA.md`).

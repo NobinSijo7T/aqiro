@@ -110,15 +110,15 @@ pub fn render_markdown(
                                     };
                                     ui.label(
                                         RichText::new(label.to_ascii_uppercase())
-                                            .font(FontId::new(9.5, broad_sans_family()))
-                                            .color(palette.terracotta),
+                                            .font(FontId::new(10.5, broad_sans_family()))
+                                            .color(palette.accent_ink),
                                     );
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             let btn = egui::Button::new(
                                                 RichText::new("COPY")
-                                                    .font(FontId::new(9.5, mono_medium_family()))
+                                                    .font(FontId::new(10.5, mono_medium_family()))
                                                     .color(palette.capsule_alt_ink),
                                             )
                                             .fill(palette.capsule_alt_bg)
@@ -164,7 +164,7 @@ pub fn render_markdown(
                                     ui.label(
                                         RichText::new(&bullet)
                                             .font(FontId::new(12.5, mono_bold_family()))
-                                            .color(palette.terracotta),
+                                            .color(palette.accent_ink),
                                     );
                                 },
                             );
@@ -343,7 +343,7 @@ fn render_inline_job(
                             egui::Button::new(
                                 RichText::new(format!("↗ {short}"))
                                     .font(FontId::new(10.5, mono_medium_family()))
-                                    .color(palette.terracotta),
+                                    .color(palette.accent_ink),
                             )
                             .fill(palette.capsule_alt_bg)
                             .stroke(palette.hairline_stroke())

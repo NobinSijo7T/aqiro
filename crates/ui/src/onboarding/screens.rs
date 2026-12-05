@@ -5,6 +5,7 @@ use crate::fonts::{
 };
 use crate::onboarding::motion::{ScreenTransition, WelcomeTimeline};
 use crate::theme::ThemePalette;
+use crate::views::settings::capture_shortcut_from_input;
 use crate::views::theme_studio::{ThemeCardAction, render_theme_card_preview};
 use aqiro_core::{AiProviderKind, AppConfig, SearchMode, ThemeMode, WebSearchEngine};
 use aqiro_theme::{ThemeManager, ThemeRegistry};
@@ -12,7 +13,6 @@ use egui::{
     Align, Color32, CornerRadius, FontId, Key, Layout, Margin, Pos2, Rect, RichText, Stroke,
     TextureHandle, Vec2,
 };
-use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnboardingStep {
@@ -24,7 +24,8 @@ pub enum OnboardingStep {
     WebGrounding = 5,
     SearchModes = 6,
     Personalize = 7,
-    Ready = 8,
+    Updates = 8,
+    Ready = 9,
 }
 
 impl OnboardingStep {
@@ -38,6 +39,7 @@ impl OnboardingStep {
             5 => Self::WebGrounding,
             6 => Self::SearchModes,
             7 => Self::Personalize,
+            8 => Self::Updates,
             _ => Self::Ready,
         }
     }
@@ -48,15 +50,16 @@ impl OnboardingStep {
 
     pub fn number_label(self) -> &'static str {
         match self {
-            Self::Welcome => "01 / 09",
-            Self::Startup => "02 / 09",
-            Self::SearchScope => "03 / 09",
-            Self::SearchEngine => "04 / 09",
-            Self::AiSetup => "05 / 09",
-            Self::WebGrounding => "06 / 09",
-            Self::SearchModes => "07 / 09",
-            Self::Personalize => "08 / 09",
-            Self::Ready => "09 / 09",
+            Self::Welcome => "01 / 10",
+            Self::Startup => "02 / 10",
+            Self::SearchScope => "03 / 10",
+            Self::SearchEngine => "04 / 10",
+            Self::AiSetup => "05 / 10",
+            Self::WebGrounding => "06 / 10",
+            Self::SearchModes => "07 / 10",
+            Self::Personalize => "08 / 10",
+            Self::Updates => "09 / 10",
+            Self::Ready => "10 / 10",
         }
     }
 
@@ -69,7 +72,8 @@ impl OnboardingStep {
             Self::AiSetup => Some(Self::WebGrounding),
             Self::WebGrounding => Some(Self::SearchModes),
             Self::SearchModes => Some(Self::Personalize),
-            Self::Personalize => Some(Self::Ready),
+            Self::Personalize => Some(Self::Updates),
+            Self::Updates => Some(Self::Ready),
             Self::Ready => None,
         }
     }
@@ -84,7 +88,8 @@ impl OnboardingStep {
             Self::WebGrounding => Some(Self::AiSetup),
             Self::SearchModes => Some(Self::WebGrounding),
             Self::Personalize => Some(Self::SearchModes),
-            Self::Ready => Some(Self::Personalize),
+            Self::Updates => Some(Self::Personalize),
+            Self::Ready => Some(Self::Updates),
         }
     }
 }
@@ -94,12 +99,14 @@ pub enum OnboardingShortcutTarget {
     Launcher,
     NextMode,
     PrevMode,
+    Intelli,
 }
 
 pub enum OnboardingCommand {
     StepChanged(OnboardingStep),
     SetStartupEnabled(bool),
     ApplyHotkey(String),
+    ApplyIntelliShortcut(String),
     RestoreDefaultHotkey,
     ApplyModeShortcuts {
         next_mode: String,
@@ -114,6 +121,9 @@ pub enum OnboardingCommand {
     SaveSerpApiKey(String),
     TestSerpApiConnection,
     OpenUrl(String),
+    BrowseIntelliFolder,
+    BrowseSearchFolder,
+    BrowseExcludeFolder,
     SelectTheme(String),
     PreviewTheme(Option<String>),
     ToggleAdaptive(bool),
@@ -132,6 +142,7 @@ pub struct OnboardingState {
     pub shortcut_feedback: Option<(bool, String)>,
     pub mode_shortcut_feedback: Option<(bool, String)>,
     pub custom_folder_input: String,
+    pub custom_intelli_folder_input: String,
     pub exclude_folder_input: String,
     pub preview_theme_id: Option<String>,
 }
@@ -148,6 +159,7 @@ impl OnboardingState {
             shortcut_feedback: None,
             mode_shortcut_feedback: None,
             custom_folder_input: String::new(),
+            custom_intelli_folder_input: String::new(),
             exclude_folder_input: String::new(),
             preview_theme_id: None,
         }
@@ -202,7 +214,7 @@ pub fn render_onboarding_view(
 
     // Keyboard navigation (disabled while capturing shortcut or typing in text field)
     if let Some(target) = state.capturing_target {
-        if let Some(captured) = capture_hotkey_from_input(&ctx) {
+        if let Some(captured) = capture_shortcut_from_input(&ctx) {
             state.capturing_target = None;
             if let Some(spec) = captured {
                 match target {
@@ -220,6 +232,9 @@ pub fn render_onboarding_view(
                             next_mode: config.hotkeys.next_mode.clone(),
                             prev_mode: spec,
                         });
+                    }
+                    OnboardingShortcutTarget::Intelli => {
+                        cmds.push(OnboardingCommand::ApplyIntelliShortcut(spec));
                     }
                 }
             }
@@ -310,7 +325,7 @@ pub fn render_onboarding_view(
         CornerRadius::ZERO,
         palette.rule,
     );
-    let frac = f32::from(state.step.index() + 1) / 9.0;
+    let frac = f32::from(state.step.index() + 1) / 10.0;
     ui.painter().rect_filled(
         Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width() * frac, 2.0)),
         CornerRadius::ZERO,
@@ -363,6 +378,9 @@ pub fn render_onboarding_view(
                         &mut cmds,
                     );
                 }
+                OnboardingStep::Updates => {
+                    render_updates_screen(ui, palette, config, &mut cmds);
+                }
                 OnboardingStep::Ready => {
                     render_ready_screen(
                         ui,
@@ -408,7 +426,8 @@ pub fn render_onboarding_view(
                         | OnboardingStep::AiSetup
                         | OnboardingStep::WebGrounding
                         | OnboardingStep::SearchModes
-                        | OnboardingStep::Personalize => {
+                        | OnboardingStep::Personalize
+                        | OnboardingStep::Updates => {
                             if let Some(next) = state.step.next() {
                                 if render_closing_capsule(ui, palette, "CONTINUE", true).clicked() {
                                     state.go_to(next);
@@ -418,6 +437,10 @@ pub fn render_onboarding_view(
                                 if render_closing_capsule(ui, palette, "SKIP FOR NOW", false)
                                     .clicked()
                                 {
+                                    if state.step == OnboardingStep::Updates {
+                                        config.updates.automatic_downloads = false;
+                                        cmds.push(OnboardingCommand::SaveProgress);
+                                    }
                                     state.go_to(next);
                                     cmds.push(OnboardingCommand::StepChanged(next));
                                 }
@@ -897,7 +920,7 @@ fn render_startup_screen(
                                 ui.label(
                                     RichText::new(config.hotkeys.toggle_launcher.to_ascii_uppercase())
                                         .font(FontId::new(11.5, mono_medium_family()))
-                                        .color(palette.terracotta),
+                                        .color(palette.accent_ink),
                                 );
                             });
                         });
@@ -980,17 +1003,84 @@ fn render_search_scope_screen(
                 {
                     cmds.push(OnboardingCommand::SaveProgress);
                 }
-                cols[0].add_space(8.0);
+                cols[0].add_space(12.0);
                 cols[0].label(
-                    RichText::new("Planned in upcoming milestones:")
-                        .font(FontId::new(11.0, mono_medium_family()))
+                    RichText::new("INTELLI SEARCH FOLDERS (OCR & SEMANTIC)")
+                        .font(FontId::new(10.5, broad_sans_family()))
                         .color(palette.ink_muted),
                 );
-                cols[0].label(
-                    RichText::new("  Document full-text & OCR (Milestone 3)\n  Clipboard history (Milestone 4)")
-                        .font(FontId::new(11.0, mono_family()))
+                cols[0].add_space(4.0);
+                if cols[0]
+                    .checkbox(
+                        &mut config.intelli.enabled,
+                        "Enable Intelli Search (OCR, PDFs & semantic content)",
+                    )
+                    .changed()
+                {
+                    cmds.push(OnboardingCommand::SaveProgress);
+                }
+                cols[0].add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Select only folders that need content/OCR search to keep RAM very low (~100–150 MB).",
+                        )
+                        .font(FontId::new(10.5, mono_family()))
                         .color(palette.ink_muted),
+                    )
+                    .wrap(),
                 );
+                cols[0].add_space(6.0);
+                let mut rm_intelli = None;
+                for (idx, dir) in config.intelli.indexed_directories.iter().enumerate() {
+                    cols[0].horizontal(|ui| {
+                        ui.label(
+                            RichText::new(dir.display().to_string())
+                                .font(FontId::new(11.0, mono_family()))
+                                .color(palette.ink),
+                        );
+                        if render_small_capsule(ui, palette, "REMOVE").clicked() {
+                            rm_intelli = Some(idx);
+                        }
+                    });
+                }
+                if let Some(idx) = rm_intelli {
+                    config.intelli.indexed_directories.remove(idx);
+                    cmds.push(OnboardingCommand::SaveProgress);
+                }
+                cols[0].horizontal_wrapped(|ui| {
+                    for (label, path) in aqiro_core::suggested_intelli_folders() {
+                        if !config.intelli.indexed_directories.contains(&path)
+                            && render_small_capsule(ui, palette, &format!("+ {label}")).clicked()
+                        {
+                            config.intelli.indexed_directories.push(path);
+                            config.intelli.enabled = true;
+                            cmds.push(OnboardingCommand::SaveProgress);
+                        }
+                    }
+                    if render_small_capsule(ui, palette, "BROWSE...").clicked() {
+                        cmds.push(OnboardingCommand::BrowseIntelliFolder);
+                    }
+                });
+                cols[0].add_space(4.0);
+                cols[0].horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.custom_intelli_folder_input)
+                            .hint_text("Add OCR/semantic folder path...")
+                            .font(FontId::new(11.5, mono_family()))
+                            .desired_width(210.0),
+                    );
+                    if render_small_capsule(ui, palette, "ADD").clicked()
+                        && let Some(p) =
+                            aqiro_core::normalize_folder_input(&state.custom_intelli_folder_input)
+                    {
+                        if !config.intelli.indexed_directories.contains(&p) {
+                            config.intelli.indexed_directories.push(p);
+                            config.intelli.enabled = true;
+                        }
+                        state.custom_intelli_folder_input.clear();
+                        cmds.push(OnboardingCommand::SaveProgress);
+                    }
+                });
 
                 cols[1].label(
                     RichText::new("INDEXED LOCATIONS (OPT-IN)")
@@ -1017,27 +1107,29 @@ fn render_search_scope_screen(
                 }
                 cols[1].add_space(6.0);
                 cols[1].horizontal(|ui| {
-                    ui.add(
+                    let path_resp = ui.add(
                         egui::TextEdit::singleline(&mut state.custom_folder_input)
                             .hint_text("Add custom folder path...")
                             .font(FontId::new(11.5, mono_family()))
                             .desired_width(210.0),
                     );
-                    if render_small_capsule(ui, palette, "ADD").clicked() {
-                        let p = PathBuf::from(state.custom_folder_input.trim());
-                        if !state.custom_folder_input.trim().is_empty()
-                            && !config.search.indexed_directories.contains(&p)
-                        {
-                            config.search.indexed_directories.push(p);
+                    let enter_add = path_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if enter_add {
+                        if let Some(path) = aqiro_core::normalize_folder_input(&state.custom_folder_input) {
+                            if !config.search.indexed_directories.contains(&path) {
+                                config.search.indexed_directories.push(path);
+                            }
                             state.custom_folder_input.clear();
                             cmds.push(OnboardingCommand::SaveProgress);
                         }
+                    } else if render_small_capsule(ui, palette, "ADD").clicked() {
+                        cmds.push(OnboardingCommand::BrowseSearchFolder);
                     }
                 });
 
                 cols[1].add_space(10.0);
                 cols[1].label(
-                    RichText::new("EXCLUDED FOLDER NAMES")
+                    RichText::new("EXCLUDED FOLDER NAMES & LOCATIONS")
                         .font(FontId::new(10.5, broad_sans_family()))
                         .color(palette.ink_muted),
                 );
@@ -1054,15 +1146,36 @@ fn render_search_scope_screen(
                         cmds.push(OnboardingCommand::SaveProgress);
                     }
                 });
+                let mut rm_excluded_path = None;
+                for (idx, path) in config.search.excluded_paths.iter().enumerate() {
+                    cols[1].horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(path.display().to_string())
+                                    .font(FontId::new(10.5, mono_family()))
+                                    .color(palette.ink),
+                            )
+                            .wrap(),
+                        );
+                        if render_small_capsule(ui, palette, "REMOVE").clicked() {
+                            rm_excluded_path = Some(idx);
+                        }
+                    });
+                }
+                if let Some(idx) = rm_excluded_path {
+                    config.search.excluded_paths.remove(idx);
+                    cmds.push(OnboardingCommand::SaveProgress);
+                }
                 cols[1].add_space(4.0);
                 cols[1].horizontal(|ui| {
-                    ui.add(
+                    let name_resp = ui.add(
                         egui::TextEdit::singleline(&mut state.exclude_folder_input)
                             .hint_text("Exclude folder name...")
                             .font(FontId::new(11.5, mono_family()))
                             .desired_width(180.0),
                     );
-                    if render_small_capsule(ui, palette, "EXCLUDE").clicked() {
+                    let enter_exclude = name_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if enter_exclude {
                         let trimmed = state.exclude_folder_input.trim().to_string();
                         if !trimmed.is_empty()
                             && !config.search.excluded_directories.contains(&trimmed)
@@ -1071,6 +1184,9 @@ fn render_search_scope_screen(
                             state.exclude_folder_input.clear();
                             cmds.push(OnboardingCommand::SaveProgress);
                         }
+                    }
+                    if render_small_capsule(ui, palette, "EXCLUDE").clicked() {
+                        cmds.push(OnboardingCommand::BrowseExcludeFolder);
                     }
                 });
             });
@@ -1083,7 +1199,7 @@ fn render_search_scope_screen(
                     "Your searches and indexed content stay on your device. Indexing begins only after you click Launch AQIRO.",
                 )
                 .font(FontId::new(11.5, mono_medium_family()))
-                .color(palette.terracotta),
+                .color(palette.accent_ink),
             );
         });
     });
@@ -1231,8 +1347,10 @@ fn render_ai_setup_screen(
 ) {
     ui.horizontal(|ui| {
         ui.add_space(28.0);
+        let content_w = (ui.available_width() - 28.0).max(320.0);
         ui.vertical(|ui| {
-            ui.set_max_width((ui.available_width() - 28.0).max(320.0));
+            ui.set_width(content_w);
+            ui.set_max_width(content_w);
             ui.add_space(10.0);
             ui.label(
                 RichText::new("Give AQIRO an AI assistant.")
@@ -1240,12 +1358,15 @@ fn render_ai_setup_screen(
                     .color(palette.ink),
             );
             ui.add_space(6.0);
-            ui.label(
-                RichText::new(
-                    "Optional: connect Groq for fast cloud responses or use a local Ollama model. Models are discovered dynamically — nothing is hardcoded.",
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Optional: connect Groq for fast cloud responses or use a local Ollama model. Models are discovered dynamically — nothing is hardcoded.",
+                    )
+                    .font(FontId::new(12.0, mono_family()))
+                    .color(palette.ink_muted),
                 )
-                .font(FontId::new(12.0, mono_family()))
-                .color(palette.ink_muted),
+                .wrap(),
             );
             ui.add_space(16.0);
 
@@ -1255,7 +1376,10 @@ fn render_ai_setup_screen(
                     .color(palette.ink_muted),
             );
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            let card_gap = 12.0;
+            let card_w = ((content_w - card_gap) * 0.5).floor().max(220.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = card_gap;
                 for (kind, subtitle) in [
                     (
                         AiProviderKind::Groq,
@@ -1267,40 +1391,50 @@ fn render_ai_setup_screen(
                     ),
                 ] {
                     let selected = config.ai.provider == kind;
-                    let resp = egui::Frame::new()
-                        .fill(if selected {
-                            palette.parchment
-                        } else {
-                            palette.capsule_alt_bg
-                        })
-                        .stroke(if selected {
-                            Stroke::new(1.5, palette.terracotta)
-                        } else {
-                            palette.hairline_stroke()
-                        })
-                        .corner_radius(CornerRadius::ZERO)
-                        .inner_margin(Margin::same(14))
-                        .show(ui, |ui| {
-                            ui.set_min_width(290.0);
-                            ui.label(
-                                RichText::new(kind.display_name())
-                                    .font(FontId::new(14.0, mono_medium_family()))
-                                    .color(palette.ink),
-                            );
-                            ui.add_space(3.0);
-                            ui.label(
-                                RichText::new(subtitle)
-                                    .font(FontId::new(11.0, mono_family()))
-                                    .color(palette.ink_muted),
-                            );
-                        })
-                        .response
-                        .interact(egui::Sense::click());
-                    if resp.clicked() {
-                        config.ai.provider = kind;
-                        cmds.push(OnboardingCommand::SwitchAiProvider(kind));
-                    }
-                    ui.add_space(10.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(card_w, 86.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            let resp = egui::Frame::new()
+                                .fill(if selected {
+                                    palette.parchment
+                                } else {
+                                    palette.capsule_alt_bg
+                                })
+                                .stroke(if selected {
+                                    Stroke::new(1.5, palette.terracotta)
+                                } else {
+                                    palette.hairline_stroke()
+                                })
+                                .corner_radius(CornerRadius::ZERO)
+                                .inner_margin(Margin::same(14))
+                                .show(ui, |ui| {
+                                    let inner_w = (card_w - 28.0).max(160.0);
+                                    ui.set_width(inner_w);
+                                    ui.set_min_height(56.0);
+                                    ui.label(
+                                        RichText::new(kind.display_name())
+                                            .font(FontId::new(14.0, mono_medium_family()))
+                                            .color(palette.ink),
+                                    );
+                                    ui.add_space(3.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(subtitle)
+                                                .font(FontId::new(11.0, mono_family()))
+                                                .color(palette.ink_muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                })
+                                .response
+                                .interact(egui::Sense::click());
+                            if resp.clicked() {
+                                config.ai.provider = kind;
+                                cmds.push(OnboardingCommand::SwitchAiProvider(kind));
+                            }
+                        },
+                    );
                 }
             });
 
@@ -1310,20 +1444,24 @@ fn render_ai_setup_screen(
 
             match config.ai.provider {
                 AiProviderKind::Groq => {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("GROQ API KEY (STORED IN OS CREDENTIAL MANAGER)")
-                                .font(FontId::new(10.5, broad_sans_family()))
-                                .color(palette.ink_muted),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if render_small_capsule(ui, palette, "GET FREE API KEY").clicked() {
-                                cmds.push(OnboardingCommand::OpenUrl(
-                                    "https://console.groq.com/keys".to_string(),
-                                ));
-                            }
-                        });
-                    });
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(content_w, 26.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new("GROQ API KEY (STORED IN OS CREDENTIAL MANAGER)")
+                                    .font(FontId::new(10.5, broad_sans_family()))
+                                    .color(palette.ink_muted),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if render_small_capsule(ui, palette, "GET FREE API KEY").clicked() {
+                                    cmds.push(OnboardingCommand::OpenUrl(
+                                        "https://console.groq.com/keys".to_string(),
+                                    ));
+                                }
+                            });
+                        },
+                    );
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(if secrets_ui.groq_key_present {
@@ -1339,12 +1477,12 @@ fn render_ai_setup_screen(
                         }),
                     );
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut secrets_ui.groq_key_input)
                                 .password(!secrets_ui.groq_key_visible)
                                 .hint_text("gsk_...")
-                                .desired_width(340.0)
+                                .desired_width((content_w - 330.0).clamp(220.0, 340.0))
                                 .font(FontId::new(12.0, mono_family())),
                         );
                         if render_small_capsule(
@@ -1419,11 +1557,11 @@ fn render_ai_setup_screen(
                             .color(palette.ink_muted),
                     );
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut config.ai.ollama.server_url)
                                 .hint_text("http://localhost:11434")
-                                .desired_width(300.0)
+                                .desired_width((content_w - 280.0).clamp(220.0, 320.0))
                                 .font(FontId::new(12.0, mono_family())),
                         );
                         if ui
@@ -1493,8 +1631,10 @@ fn render_web_grounding_screen(
 ) {
     ui.horizontal(|ui| {
         ui.add_space(28.0);
+        let content_w = (ui.available_width() - 28.0).max(320.0);
         ui.vertical(|ui| {
-            ui.set_max_width((ui.available_width() - 28.0).max(320.0));
+            ui.set_width(content_w);
+            ui.set_max_width(content_w);
             ui.add_space(10.0);
             ui.label(
                 RichText::new("Get answers backed by the web.")
@@ -1520,7 +1660,7 @@ fn render_web_grounding_screen(
                     ui.label(
                         RichText::new("COMPLETELY OPTIONAL — NEVER HIDES ERRORS")
                             .font(FontId::new(10.5, broad_sans_family()))
-                            .color(palette.terracotta),
+                            .color(palette.accent_ink),
                     );
                     ui.add_space(4.0);
                     ui.label(
@@ -1533,20 +1673,24 @@ fn render_web_grounding_screen(
                 });
 
             ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("SERPAPI KEY (STORED IN OS CREDENTIAL MANAGER)")
-                        .font(FontId::new(10.5, broad_sans_family()))
-                        .color(palette.ink_muted),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if render_small_capsule(ui, palette, "GET SERPAPI KEY").clicked() {
-                        cmds.push(OnboardingCommand::OpenUrl(
-                            "https://serpapi.com/manage-api-key".to_string(),
-                        ));
-                    }
-                });
-            });
+            ui.allocate_ui_with_layout(
+                Vec2::new(content_w, 26.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(
+                        RichText::new("SERPAPI KEY (STORED IN OS CREDENTIAL MANAGER)")
+                            .font(FontId::new(10.5, broad_sans_family()))
+                            .color(palette.ink_muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if render_small_capsule(ui, palette, "GET SERPAPI KEY").clicked() {
+                            cmds.push(OnboardingCommand::OpenUrl(
+                                "https://serpapi.com/manage-api-key".to_string(),
+                            ));
+                        }
+                    });
+                },
+            );
             ui.add_space(6.0);
             ui.label(
                 RichText::new(if secrets_ui.serpapi_key_present {
@@ -1562,12 +1706,12 @@ fn render_web_grounding_screen(
                 }),
             );
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut secrets_ui.serpapi_key_input)
                         .password(!secrets_ui.serpapi_key_visible)
                         .hint_text("Enter SerpAPI key...")
-                        .desired_width(340.0)
+                        .desired_width((content_w - 300.0).clamp(220.0, 340.0))
                         .font(FontId::new(12.0, mono_family())),
                 );
                 if render_small_capsule(
@@ -1676,7 +1820,7 @@ fn render_search_modes_screen(
                                 ui.label(
                                     RichText::new("  →  ")
                                         .font(FontId::new(13.0, mono_medium_family()))
-                                        .color(palette.terracotta),
+                                        .color(palette.accent_ink),
                                 );
                             }
                             let is_def = config.default_search_mode == *mode;
@@ -1695,7 +1839,9 @@ fn render_search_modes_screen(
 
             ui.add_space(16.0);
             ui.label(
-                RichText::new("MODE-SWITCHING SHORTCUTS (ACTIVE ONLY WHEN AQIRO IS FOCUSED)")
+                RichText::new(
+                    "MODE & INTELLI SEARCH SHORTCUTS (ACTIVE ONLY WHEN AQIRO IS FOCUSED)",
+                )
                     .font(FontId::new(10.5, broad_sans_family()))
                     .color(palette.ink_muted),
             );
@@ -1712,9 +1858,14 @@ fn render_search_modes_screen(
                     OnboardingShortcutTarget::PrevMode,
                     config.hotkeys.prev_mode.as_str(),
                 ),
+                (
+                    "Toggle Intelli Search",
+                    OnboardingShortcutTarget::Intelli,
+                    config.hotkeys.toggle_intelli.as_str(),
+                ),
             ] {
                 let capturing = state.capturing_target == Some(target);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.allocate_ui_with_layout(
                         Vec2::new(130.0, 32.0),
                         Layout::left_to_right(Align::Center),
@@ -1738,19 +1889,23 @@ fn render_search_modes_screen(
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(if capturing {
-                                    "Press shortcut (Esc to cancel)...".to_string()
+                                    "Press new shortcut keys (Esc to cancel)...".to_string()
                                 } else {
                                     current.to_ascii_uppercase()
                                 })
                                 .font(FontId::new(12.0, mono_medium_family()))
-                                .color(palette.ink),
+                                .color(if capturing {
+                                    palette.terracotta
+                                } else {
+                                    palette.ink
+                                }),
                             );
                         });
                     ui.add_space(8.0);
                     if render_small_capsule(
                         ui,
                         palette,
-                        if capturing { "CANCEL" } else { "CHANGE" },
+                        if capturing { "CANCEL" } else { "SET SHORTCUT" },
                     )
                     .clicked()
                     {
@@ -1760,7 +1915,7 @@ fn render_search_modes_screen(
                 ui.add_space(8.0);
             }
 
-            if render_small_capsule(ui, palette, "RESTORE MODE DEFAULTS").clicked() {
+            if render_small_capsule(ui, palette, "RESTORE MODE & INTELLI DEFAULTS").clicked() {
                 state.capturing_target = None;
                 cmds.push(OnboardingCommand::RestoreDefaultModeShortcuts);
             }
@@ -1945,7 +2100,7 @@ fn render_personalize_screen(
             );
             ui.add_space(8.0);
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let capturing_launcher =
                     state.capturing_target == Some(OnboardingShortcutTarget::Launcher);
                 egui::Frame::new()
@@ -1959,14 +2114,18 @@ fn render_personalize_screen(
                     .inner_margin(Margin::symmetric(16, 10))
                     .show(ui, |ui| {
                         let txt = if capturing_launcher {
-                            "Press modifier + key (Esc to cancel)...".to_string()
+                            "Press new shortcut keys (Esc to cancel)...".to_string()
                         } else {
                             config.hotkeys.toggle_launcher.to_ascii_uppercase()
                         };
                         ui.label(
                             RichText::new(txt)
                                 .font(FontId::new(13.0, mono_medium_family()))
-                                .color(palette.ink),
+                                .color(if capturing_launcher {
+                                    palette.terracotta
+                                } else {
+                                    palette.ink
+                                }),
                         );
                     });
 
@@ -1977,7 +2136,7 @@ fn render_personalize_screen(
                     if capturing_launcher {
                         "CANCEL"
                     } else {
-                        "CHANGE SHORTCUT"
+                        "SET SHORTCUT"
                     },
                 )
                 .clicked()
@@ -2025,31 +2184,34 @@ fn render_ready_screen(
     theme_registry: &ThemeRegistry,
     logo_tex: Option<&TextureHandle>,
 ) {
-    ui.horizontal(|ui| {
+    ui.horizontal_top(|ui| {
         ui.add_space(28.0);
         let total_w = (ui.available_width() - 28.0).max(400.0);
-        let left_w = (total_w * 0.56).max(280.0);
+        let gap = 24.0;
+        let left_w = (total_w * 0.57).floor().max(280.0);
+        let right_w = (total_w - left_w - gap).floor().max(220.0);
 
         ui.allocate_ui_with_layout(
-            Vec2::new(left_w, ui.available_height()),
+            Vec2::new(left_w, 0.0),
             Layout::top_down(Align::LEFT),
             |ui| {
-                ui.add_space(14.0);
+                ui.set_width(left_w);
+                ui.add_space(6.0);
                 ui.label(
                     RichText::new("Everything is within reach.")
-                        .font(FontId::new(38.0, serif_family()))
+                        .font(FontId::new(34.0, serif_family()))
                         .color(palette.ink),
                 );
-                ui.add_space(8.0);
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new("Your desktop is ready for a simpler way to find things.")
-                        .font(FontId::new(13.0, mono_family()))
+                        .font(FontId::new(12.0, mono_family()))
                         .color(palette.ink_muted),
                 );
 
-                ui.add_space(22.0);
+                ui.add_space(10.0);
                 draw_hairline(ui, palette.rule);
-                ui.add_space(14.0);
+                ui.add_space(10.0);
 
                 // Configuration summary rows
                 let startup_val = if config.behavior.start_on_login {
@@ -2101,6 +2263,13 @@ fn render_ready_screen(
                 } else {
                     "Off (manual theme palette)"
                 };
+                let updates_str = if !config.updates.automatic_update_checks {
+                    "Manual checks only"
+                } else if config.updates.effective_automatic_downloads() {
+                    "Daily checks + Windows auto-download"
+                } else {
+                    "Daily notifications"
+                };
 
                 for (k, v) in [
                     ("THEME", theme_name),
@@ -2114,10 +2283,15 @@ fn render_ready_screen(
                     ("AI ASSISTANT", ai_summary),
                     ("WEB GROUNDING", grounding_summary),
                     ("STARTUP", startup_val),
+                    ("UPDATES", updates_str),
                     ("PROVIDERS", prov_summary.as_str()),
                     (
                         "INDEXED FOLDERS",
-                        &format!("{} directories", config.search.indexed_directories.len()),
+                        &format!(
+                            "{} search / {} intelli",
+                            config.search.indexed_directories.len(),
+                            config.intelli.indexed_directories.len()
+                        ),
                     ),
                 ] {
                     ui.horizontal(|ui| {
@@ -2134,28 +2308,28 @@ fn render_ready_screen(
                             );
                         });
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(4.5);
                 }
 
-                ui.add_space(14.0);
+                ui.add_space(10.0);
                 // Compact visual preview of the AQIRO launcher bar
                 egui::Frame::new()
                     .fill(palette.capsule_alt_bg)
                     .stroke(palette.hairline_stroke())
                     .corner_radius(CornerRadius::ZERO)
-                    .inner_margin(Margin::symmetric(16, 12))
+                    .inner_margin(Margin::symmetric(14, 10))
                     .show(ui, |ui| {
-                        ui.set_min_width((left_w - 32.0).max(220.0));
+                        ui.set_width((left_w - 28.0).max(220.0));
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("AQIRO")
-                                    .font(FontId::new(16.0, serif_family()))
+                                    .font(FontId::new(15.0, serif_family()))
                                     .color(palette.ink),
                             );
-                            ui.add_space(12.0);
+                            ui.add_space(10.0);
                             ui.label(
                                 RichText::new("Everything, one search away...")
-                                    .font(FontId::new(12.0, mono_family()))
+                                    .font(FontId::new(11.5, mono_family()))
                                     .color(palette.ink_muted),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2164,7 +2338,7 @@ fn render_ready_screen(
                                         config.hotkeys.toggle_launcher.to_ascii_uppercase(),
                                     )
                                     .font(FontId::new(10.5, mono_medium_family()))
-                                    .color(palette.terracotta),
+                                    .color(palette.accent_ink),
                                 );
                             });
                         });
@@ -2172,22 +2346,22 @@ fn render_ready_screen(
             },
         );
 
-        ui.add_space(24.0);
+        ui.add_space(gap);
 
         // Windows Application Identity Preview Tile (uses actual .ico artwork)
-        let right_w = (ui.available_width() - 28.0).max(220.0);
         ui.allocate_ui_with_layout(
-            Vec2::new(right_w, ui.available_height()),
+            Vec2::new(right_w, 0.0),
             Layout::top_down(Align::LEFT),
             |ui| {
-                ui.add_space(18.0);
+                ui.set_width(right_w);
+                ui.add_space(10.0);
                 egui::Frame::new()
                     .fill(palette.parchment)
                     .stroke(palette.hairline_stroke())
                     .corner_radius(CornerRadius::ZERO)
                     .inner_margin(Margin::same(22))
                     .show(ui, |ui| {
-                        ui.set_min_width((right_w - 44.0).max(180.0));
+                        ui.set_width((right_w - 44.0).max(180.0));
                         ui.label(
                             RichText::new("APPLICATION IDENTITY")
                                 .font(FontId::new(10.5, broad_sans_family()))
@@ -2201,19 +2375,27 @@ fn render_ready_screen(
                             }
                             ui.vertical(|ui| {
                                 ui.label(
-                                    RichText::new("AQIRO.exe")
-                                        .font(FontId::new(18.0, mono_medium_family()))
-                                        .color(palette.ink),
+                                    RichText::new(if cfg!(windows) {
+                                        "AQIRO.exe"
+                                    } else {
+                                        "aqiro"
+                                    })
+                                    .font(FontId::new(18.0, mono_medium_family()))
+                                    .color(palette.ink),
                                 );
                                 ui.label(
-                                    RichText::new("Windows application")
-                                        .font(FontId::new(12.0, mono_family()))
-                                        .color(palette.ink_muted),
+                                    RichText::new(if cfg!(windows) {
+                                        "Windows application"
+                                    } else {
+                                        "Linux desktop launcher"
+                                    })
+                                    .font(FontId::new(12.0, mono_family()))
+                                    .color(palette.ink_muted),
                                 );
                                 ui.label(
                                     RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
                                         .font(FontId::new(11.0, mono_family()))
-                                        .color(palette.terracotta),
+                                        .color(palette.accent_ink),
                                 );
                             });
                         });
@@ -2223,93 +2405,133 @@ fn render_ready_screen(
     });
 }
 
-fn capture_hotkey_from_input(ctx: &egui::Context) -> Option<Option<String>> {
-    ctx.input(|i| {
-        if i.key_pressed(Key::Escape) {
-            return Some(None);
-        }
-        let mut mods = Vec::new();
-        if i.modifiers.ctrl {
-            mods.push("Ctrl");
-        }
-        if i.modifiers.alt {
-            mods.push("Alt");
-        }
-        if i.modifiers.shift {
-            mods.push("Shift");
-        }
-        if i.modifiers.mac_cmd || i.modifiers.command && !i.modifiers.ctrl {
-            mods.push("Super");
-        }
-        for ev in &i.events {
-            if let egui::Event::Key {
-                key,
-                pressed: true,
-                repeat: false,
-                ..
-            } = ev
-                && let Some(kname) = key_to_hotkey_token(*key)
-            {
-                if mods.is_empty() {
-                    return Some(Some(kname.to_string()));
-                }
-                mods.push(kname);
-                return Some(Some(mods.join("+")));
-            }
-        }
-        None
-    })
-}
+fn render_updates_screen(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    config: &mut AppConfig,
+    cmds: &mut Vec<OnboardingCommand>,
+) {
+    ui.horizontal(|ui| {
+        ui.add_space(28.0);
+        ui.vertical(|ui| {
+            let content_w = (ui.available_width() - 28.0).clamp(320.0, 760.0);
+            ui.set_max_width(content_w);
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Stay up to date.")
+                    .font(FontId::new(34.0, serif_family()))
+                    .color(palette.ink),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Get the latest AQIRO features, improvements and fixes.")
+                    .font(FontId::new(12.5, mono_family()))
+                    .color(palette.ink_muted),
+            );
+            ui.add_space(14.0);
+            draw_hairline(ui, palette.rule);
+            ui.add_space(14.0);
 
-fn key_to_hotkey_token(key: Key) -> Option<&'static str> {
-    Some(match key {
-        Key::Space => "Space",
-        Key::Enter => "Enter",
-        Key::Tab => "Tab",
-        Key::ArrowLeft => "Left",
-        Key::ArrowRight => "Right",
-        Key::ArrowUp => "Up",
-        Key::ArrowDown => "Down",
-        Key::A => "A",
-        Key::B => "B",
-        Key::C => "C",
-        Key::D => "D",
-        Key::E => "E",
-        Key::F => "F",
-        Key::G => "G",
-        Key::H => "H",
-        Key::I => "I",
-        Key::J => "J",
-        Key::K => "K",
-        Key::L => "L",
-        Key::M => "M",
-        Key::N => "N",
-        Key::O => "O",
-        Key::P => "P",
-        Key::Q => "Q",
-        Key::R => "R",
-        Key::S => "S",
-        Key::T => "T",
-        Key::U => "U",
-        Key::V => "V",
-        Key::W => "W",
-        Key::X => "X",
-        Key::Y => "Y",
-        Key::Z => "Z",
-        Key::F1 => "F1",
-        Key::F2 => "F2",
-        Key::F3 => "F3",
-        Key::F4 => "F4",
-        Key::F5 => "F5",
-        Key::F6 => "F6",
-        Key::F7 => "F7",
-        Key::F8 => "F8",
-        Key::F9 => "F9",
-        Key::F10 => "F10",
-        Key::F11 => "F11",
-        Key::F12 => "F12",
-        _ => return None,
-    })
+            egui::Frame::new()
+                .fill(palette.parchment)
+                .stroke(palette.hairline_stroke())
+                .corner_radius(CornerRadius::ZERO)
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_width((content_w - 32.0).max(260.0));
+                    ui.label(
+                        RichText::new("AUTOMATICALLY CHECK FOR UPDATES")
+                            .font(FontId::new(10.5, broad_sans_family()))
+                            .color(palette.ink_muted),
+                    );
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "AQIRO will periodically check whether a newer version is available.",
+                            )
+                            .font(FontId::new(12.0, mono_family()))
+                            .color(palette.ink_muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    if ui
+                        .checkbox(
+                            &mut config.updates.automatic_update_checks,
+                            "Enabled (recommended — checks once per day in the background)",
+                        )
+                        .changed()
+                    {
+                        cmds.push(OnboardingCommand::SaveProgress);
+                    }
+                });
+
+            ui.add_space(12.0);
+
+            egui::Frame::new()
+                .fill(palette.parchment)
+                .stroke(palette.hairline_stroke())
+                .corner_radius(CornerRadius::ZERO)
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_width((content_w - 32.0).max(260.0));
+                    if cfg!(windows) {
+                        ui.label(
+                            RichText::new("AUTOMATICALLY DOWNLOAD WINDOWS UPDATES")
+                                .font(FontId::new(10.5, broad_sans_family()))
+                                .color(palette.ink_muted),
+                        );
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Download new AQIRO installers in the background when updates are available.",
+                                )
+                                .font(FontId::new(12.0, mono_family()))
+                                .color(palette.ink_muted),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(8.0);
+                        if ui
+                            .checkbox(
+                                &mut config.updates.automatic_downloads,
+                                "Enabled (downloads and verifies checksum before prompting to install)",
+                            )
+                            .changed()
+                        {
+                            cmds.push(OnboardingCommand::SaveProgress);
+                        }
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Optional — AQIRO never silently closes or installs without asking first.",
+                            )
+                            .font(FontId::new(11.0, mono_family()))
+                            .color(palette.ink_muted),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("LINUX UPDATE NOTIFICATIONS")
+                                .font(FontId::new(10.5, broad_sans_family()))
+                                .color(palette.ink_muted),
+                        );
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "On Linux, AQIRO notifies you when a newer version is published and directs you to the official GitHub Releases page so you can download and install the matching .rpm, .deb, or AppImage package manually.",
+                                )
+                                .font(FontId::new(12.0, mono_family()))
+                                .color(palette.ink_muted),
+                            )
+                            .wrap(),
+                        );
+                    }
+                });
+        });
+    });
 }
 
 fn compute_cover_uv(image_size: Vec2, container_size: Vec2, scale: f32, parallax_px: Vec2) -> Rect {

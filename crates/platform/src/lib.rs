@@ -1,8 +1,10 @@
 pub mod actions;
 pub mod app_discovery;
+pub mod clipboard;
 pub mod error;
 pub mod hotkey;
 pub mod ipc;
+pub mod resources;
 pub mod secrets;
 pub mod startup;
 pub mod wallpaper;
@@ -17,6 +19,7 @@ mod windows_impl;
 
 pub use actions::{ActionOutcome, execute_action};
 pub use app_discovery::{DiscoveredApp, discover_applications};
+pub use clipboard::{ClipboardEvent, ClipboardServiceHandle};
 pub use error::{PlatformError, Result};
 pub use hotkey::{
     HotkeyHandle, HotkeyStatus, normalize_shortcut_spec, parse_hotkey_string,
@@ -25,6 +28,7 @@ pub use hotkey::{
 pub use ipc::{
     InstanceLock, IpcCommand, IpcListener, acquire_single_instance_lock, send_ipc_command,
 };
+pub use resources::SystemResourceState;
 pub use secrets::{MemorySecretStore, OsSecretStore, SecretId, SecretStore, mask_secret_preview};
 pub use startup::{
     StartupRegistrationState, prefers_reduced_motion, query_launch_at_login, set_launch_at_login,
@@ -32,7 +36,8 @@ pub use startup::{
 };
 pub use wallpaper::{
     WallpaperDescriptor, WallpaperWatcherHandle, available_wallpaper_monitors,
-    build_wallpaper_source_key, query_current_wallpaper, start_wallpaper_watcher,
+    build_wallpaper_source_key, pick_directory_path, pick_wallpaper_image_file,
+    query_current_wallpaper, start_wallpaper_watcher,
 };
 pub use window::apply_native_window_effects;
 
@@ -61,6 +66,22 @@ pub fn extract_shell_icon_rgba(path: &std::path::Path) -> Option<(Vec<u8>, u32, 
     {
         let _ = path;
         None
+    }
+}
+
+pub fn trim_process_memory() {
+    #[cfg(windows)]
+    {
+        crate::windows_impl::trim_process_memory();
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        unsafe {
+            let _ = malloc_trim(0);
+        }
     }
 }
 

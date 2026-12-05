@@ -6,19 +6,26 @@ use crate::fonts::{
 use crate::markdown::{MarkdownAction, render_markdown};
 use crate::patterns::render_pattern_overlay;
 use crate::theme::{ThemePalette, to_color32, to_color32_opaque};
+use crate::views::clipboard::{
+    ClipboardFilter, ClipboardUiState, filter_clipboard_indices, render_clipboard_bar_controls,
+    render_clipboard_mode_body,
+};
 use crate::views::settings::SettingsTab;
+use crate::views::updates::{UpdateUiAction, UpdateUiState, render_update_notification_banner};
 use aqiro_core::{
-    AiProviderKind, CategoryFilter, IconHint, LayoutDensity, PatternConfig, PatternStyle,
-    ResultAction, SearchMode, SearchResult, WebSearchEngine, WebSearchModeConfig,
+    AiProviderKind, CategoryFilter, IconHint, IntelliStatsSnapshot, LayoutDensity, PatternConfig,
+    PatternStyle, ResultAction, ResultCategory, SearchMode, SearchResult, WebSearchEngine,
+    WebSearchModeConfig,
 };
 use aqiro_providers::files::format_bytes;
 use aqiro_providers::provider_for_engine;
 use chrono::{Local, TimeZone};
 use egui::text::LayoutJob;
 use egui::{
-    Align, Color32, CornerRadius, FontId, Key, Layout, Margin, RichText, Stroke, TextFormat,
-    TextureHandle, Vec2,
+    Align, Color32, ColorImage, CornerRadius, FontId, Key, Layout, Margin, RichText, Stroke,
+    TextFormat, TextureHandle, TextureOptions, Vec2,
 };
+use image::imageops::FilterType;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -33,6 +40,7 @@ pub enum LauncherUiCommand {
     },
     AiProviderModelSelected(String),
     ToggleAiWebSearch(bool),
+    ToggleIntelliSearch(bool),
     RefreshAiModels,
     SubmitAiPrompt {
         prompt: String,
@@ -41,6 +49,14 @@ pub enum LauncherUiCommand {
     StopAiGeneration,
     RegenerateAi,
     ClearAiConversation,
+    ClipboardFilterSelected(ClipboardFilter),
+    ClipboardPasteItem(i64),
+    ClipboardPasteText(String),
+    ClipboardExtractText(i64),
+    ClipboardTogglePin(i64),
+    ClipboardDeleteItem(i64),
+    ClipboardClearUnpinned,
+    ClipboardAskAi(String),
     CopyText(String),
     OpenUrl(String),
     TriggerAction {
@@ -52,6 +68,7 @@ pub enum LauncherUiCommand {
     RebuildIndex,
     ClearQuery,
     CloseRequested,
+    UpdateAction(UpdateUiAction),
 }
 
 pub struct LauncherViewState<'a> {
@@ -67,6 +84,7 @@ pub struct LauncherViewState<'a> {
     pub ai_state: &'a AiRuntimeUiState,
     pub next_mode_shortcut: &'a str,
     pub prev_mode_shortcut: &'a str,
+    pub intelli_shortcut: &'a str,
     pub reduced_motion: bool,
     pub pattern_cfg: &'a PatternConfig,
     pub theme_default_pattern: PatternStyle,
@@ -89,10 +107,17 @@ pub struct LauncherViewState<'a> {
     pub hotkey_badge: &'a str,
     pub status_banner: Option<&'a str>,
     pub request_focus_input: &'a mut bool,
+    pub intelli_search_enabled: bool,
+    pub intelli_stats: Option<&'a IntelliStatsSnapshot>,
     pub preview_cache_path: &'a mut Option<String>,
     pub preview_cache_text: &'a mut Option<String>,
+    pub preview_cache_image: &'a mut Option<TextureHandle>,
     pub app_icons: &'a HashMap<String, TextureHandle>,
     pub brand_assets: &'a mut BrandAssets,
+    pub clipboard: ClipboardUiState<'a>,
+    pub update_state: &'a UpdateUiState,
+    pub background_image: Option<&'a TextureHandle>,
+    pub background_image_opacity: f32,
 }
 
 const TABS: &[(CategoryFilter, &str)] = &[
@@ -112,8 +137,20 @@ pub fn render_launcher_view(
     let mut cmds = Vec::new();
     let scroll_to_selected = handle_keyboard_navigation(ui.ctx(), state, &mut cmds);
 
-    // Subtle adaptive wallpaper tint + Japanese pattern background layer (never obscures foreground)
+    // Optional user-chosen PNG/JPG background wallpaper + adaptive tint + pattern layer
     let panel_rect = ui.max_rect();
+    if let Some(bg_tex) = state.background_image {
+        let uv = compute_cover_uv(bg_tex.size_vec2(), panel_rect.size());
+        let alpha = (state.background_image_opacity.clamp(0.05, 0.85) * 255.0).round() as u8;
+        ui.painter().add(
+            egui::epaint::RectShape::filled(
+                panel_rect,
+                palette.panel_radius,
+                Color32::from_white_alpha(alpha),
+            )
+            .with_texture(bg_tex.id(), uv),
+        );
+    }
     if palette.tokens.background.wallpaper_tint.a > 0 {
         ui.painter().rect_filled(
             panel_rect,
@@ -181,14 +218,7 @@ pub fn render_launcher_view(
     ui.add_space(10.0);
     draw_hairline(ui, palette.rule);
 
-    // Search Input Row with smooth mode-adaptive right-side controls
-    let anim_dur = if state.reduced_motion { 0.0 } else { 0.18 };
-    let web_vis = ui.ctx().animate_bool_with_time(
-        egui::Id::unique("mode_web_vis"),
-        state.active_mode == SearchMode::Ai,
-        anim_dur,
-    );
-
+    // Search Input Row with mode-adaptive right-side controls
     ui.add_space(10.0);
     ui.horizontal(|ui| {
         ui.add_space(24.0);
@@ -216,17 +246,28 @@ pub fn render_launcher_view(
             SearchMode::Ai => {
                 paint_ai_spark_mark(ui, palette.terracotta, 18.0);
             }
+            SearchMode::Clipboard => {
+                paint_clipboard_mark(ui, palette.terracotta, 18.0);
+            }
         }
         ui.add_space(12.0);
 
         // Reserve space for mode-specific controls on the right so dropdowns never overlap input
         let reserved_right = match state.active_mode {
-            SearchMode::Default | SearchMode::SearchEngine => 32.0,
-            SearchMode::Ai => (310.0 * web_vis.max(0.85)).max(280.0),
+            SearchMode::Default => 152.0,
+            SearchMode::SearchEngine => 32.0,
+            SearchMode::Ai => 310.0,
+            SearchMode::Clipboard => 256.0,
         };
-        let input_w = (ui.available_width() - reserved_right).max(180.0);
+        let input_w = (ui.available_width() - reserved_right).max(160.0);
         let hint = match state.active_mode {
-            SearchMode::Default => "Search apps, files, ext:pdf, (report OR summary)...",
+            SearchMode::Default => {
+                if state.intelli_search_enabled {
+                    "Intelli Search: find inside PDFs, screenshots, notes, or filenames..."
+                } else {
+                    "Search apps, files, ext:pdf, (report OR summary)..."
+                }
+            }
             SearchMode::SearchEngine => match state.active_engine {
                 WebSearchEngine::Google => "Search Google and open in browser...",
                 WebSearchEngine::Brave => "Search Brave Search and open in browser...",
@@ -240,11 +281,12 @@ pub fn render_launcher_view(
                     "Ask AI anything (Enter to send)..."
                 }
             }
+            SearchMode::Clipboard => "Filter clipboard text, screenshots, or extracted OCR text...",
         };
 
         let edit = egui::TextEdit::singleline(state.query)
             .hint_text(hint)
-            .font(FontId::new(palette.font_size + 3.0, mono_family()))
+            .font(FontId::new(17.0, mono_family()))
             .text_color(palette.ink)
             .frame(egui::Frame::NONE)
             .desired_width(input_w);
@@ -254,21 +296,36 @@ pub fn render_launcher_view(
             resp.request_focus();
             *state.request_focus_input = false;
         }
-        if resp.changed() && state.active_mode == SearchMode::Default {
-            *state.selected_index = 0;
-            cmds.push(LauncherUiCommand::QueryChanged);
+        if resp.changed() {
+            if state.active_mode == SearchMode::Default {
+                *state.selected_index = 0;
+                cmds.push(LauncherUiCommand::QueryChanged);
+            } else if state.active_mode == SearchMode::Clipboard {
+                *state.clipboard.selected_index = 0;
+            }
         }
 
         // Right-side mode controls
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(24.0);
-            if state.active_mode == SearchMode::Ai {
+            if state.active_mode == SearchMode::Default {
+                render_intelli_bar_control(ui, palette, state, &mut cmds);
+            } else if state.active_mode == SearchMode::Ai {
                 render_ai_bar_controls(ui, palette, state, &mut cmds);
+            } else if state.active_mode == SearchMode::Clipboard {
+                render_clipboard_bar_controls(ui, palette, &mut state.clipboard, &mut cmds);
             }
         });
     });
     ui.add_space(10.0);
     draw_hairline(ui, palette.rule);
+
+    if state.update_state.active_notification.is_some() {
+        for act in render_update_notification_banner(ui, palette, state.update_state, cfg!(windows))
+        {
+            cmds.push(LauncherUiCommand::UpdateAction(act));
+        }
+    }
 
     // Body Content Area (mode-dependent)
     let footer_h = 44.0;
@@ -290,79 +347,124 @@ pub fn render_launcher_view(
         SearchMode::Ai => {
             render_ai_mode_body(ui, palette, state, body_height, &mut cmds);
         }
+        SearchMode::Clipboard => {
+            render_clipboard_mode_body(
+                ui,
+                palette,
+                state.query,
+                &mut state.clipboard,
+                body_height,
+                &mut cmds,
+            );
+        }
     }
 
     // Charcoal Closing Band
-    let footer_inner_w = (ui.available_width() - 48.0).max(220.0);
-    egui::Frame::new()
-        .fill(palette.closing_bg)
-        .corner_radius(CornerRadius::ZERO)
-        .inner_margin(Margin::symmetric(24, 12))
-        .show(ui, |ui| {
-            ui.set_width(footer_inner_w);
-            ui.set_max_width(footer_inner_w);
-            ui.horizontal(|ui| {
-                if let Some(banner) = state.status_banner {
-                    ui.label(
-                        RichText::new(banner)
-                            .font(FontId::new(11.5, mono_medium_family()))
-                            .color(palette.closing_ink),
-                    );
-                } else {
-                    let footer_hint = match state.active_mode {
-                        SearchMode::Default => format!(
-                            "UP/DOWN NAV   ENTER OPEN   {} / {} MODE   ESC HIDE",
-                            state.prev_mode_shortcut.to_ascii_uppercase(),
-                            state.next_mode_shortcut.to_ascii_uppercase()
-                        ),
-                        SearchMode::SearchEngine => format!(
-                            "ENTER SEARCH WEB   {} / {} MODE   ESC HIDE",
-                            state.prev_mode_shortcut.to_ascii_uppercase(),
-                            state.next_mode_shortcut.to_ascii_uppercase()
-                        ),
-                        SearchMode::Ai => format!(
-                            "ENTER ASK AI   {} / {} MODE   ESC HIDE",
-                            state.prev_mode_shortcut.to_ascii_uppercase(),
-                            state.next_mode_shortcut.to_ascii_uppercase()
-                        ),
-                    };
-                    ui.label(
-                        RichText::new(footer_hint)
-                            .font(FontId::new(10.5, mono_family()))
-                            .color(palette.closing_muted),
-                    );
-                }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(state.hotkey_badge.to_ascii_uppercase())
-                            .font(FontId::new(10.5, mono_medium_family()))
-                            .color(palette.closing_ink),
-                    );
-                    if state.active_mode == SearchMode::Default && !state.results.is_empty() {
-                        ui.add_space(14.0);
+    let footer_rect = egui::Rect::from_min_size(
+        egui::pos2(panel_rect.left(), panel_rect.bottom() - footer_h),
+        Vec2::new(panel_rect.width(), footer_h),
+    );
+    let footer_inner_w = (footer_rect.width() - 48.0).max(220.0);
+    ui.painter()
+        .rect_filled(footer_rect, CornerRadius::ZERO, palette.closing_bg);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(footer_rect), |ui| {
+        egui::Frame::new()
+            .corner_radius(CornerRadius::ZERO)
+            .inner_margin(Margin::symmetric(24, 12))
+            .show(ui, |ui| {
+                ui.set_width(footer_inner_w);
+                ui.set_max_width(footer_inner_w);
+                ui.horizontal(|ui| {
+                    if let Some(banner) = state.status_banner {
                         ui.label(
-                            RichText::new(format!(
-                                "{} RESULTS ({:.1} MS)",
-                                state.results.len(),
-                                state.last_elapsed_ms
-                            ))
-                            .font(FontId::new(10.5, mono_family()))
-                            .color(palette.closing_muted),
+                            RichText::new(banner)
+                                .font(FontId::new(11.5, mono_medium_family()))
+                                .color(palette.closing_ink),
                         );
-                    } else if state.active_mode == SearchMode::Ai {
-                        ui.add_space(14.0);
+                    } else {
+                        let footer_hint = match state.active_mode {
+                            SearchMode::Default => format!(
+                                "UP/DOWN NAV   ENTER OPEN   {} / {} MODE   ESC HIDE",
+                                state.prev_mode_shortcut.to_ascii_uppercase(),
+                                state.next_mode_shortcut.to_ascii_uppercase()
+                            ),
+                            SearchMode::SearchEngine => format!(
+                                "ENTER SEARCH WEB   {} / {} MODE   ESC HIDE",
+                                state.prev_mode_shortcut.to_ascii_uppercase(),
+                                state.next_mode_shortcut.to_ascii_uppercase()
+                            ),
+                            SearchMode::Ai => format!(
+                                "ENTER ASK AI   {} / {} MODE   ESC HIDE",
+                                state.prev_mode_shortcut.to_ascii_uppercase(),
+                                state.next_mode_shortcut.to_ascii_uppercase()
+                            ),
+                            SearchMode::Clipboard => format!(
+                                "UP/DOWN NAV   ENTER PASTE   {} / {} MODE   ESC HIDE",
+                                state.prev_mode_shortcut.to_ascii_uppercase(),
+                                state.next_mode_shortcut.to_ascii_uppercase()
+                            ),
+                        };
                         ui.label(
-                            RichText::new(state.ai_provider.display_name().to_ascii_uppercase())
+                            RichText::new(footer_hint)
                                 .font(FontId::new(10.5, mono_family()))
                                 .color(palette.closing_muted),
                         );
                     }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !state.hotkey_badge.is_empty() {
+                            ui.label(
+                                RichText::new(state.hotkey_badge.to_ascii_uppercase())
+                                    .font(FontId::new(10.5, mono_medium_family()))
+                                    .color(palette.closing_ink),
+                            );
+                        }
+                        if state.active_mode == SearchMode::Default && !state.results.is_empty() {
+                            ui.add_space(14.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} RESULTS ({:.1} MS)",
+                                    state.results.len(),
+                                    state.last_elapsed_ms
+                                ))
+                                .font(FontId::new(10.5, mono_family()))
+                                .color(palette.closing_muted),
+                            );
+                        } else if state.active_mode == SearchMode::Ai {
+                            ui.add_space(14.0);
+                            ui.label(
+                                RichText::new(
+                                    state.ai_provider.display_name().to_ascii_uppercase(),
+                                )
+                                .font(FontId::new(10.5, mono_family()))
+                                .color(palette.closing_muted),
+                            );
+                        } else if state.active_mode == SearchMode::Clipboard {
+                            ui.add_space(14.0);
+                            ui.label(
+                                RichText::new(format!("{} CLIPS", state.clipboard.entries.len()))
+                                    .font(FontId::new(10.5, mono_family()))
+                                    .color(palette.closing_muted),
+                            );
+                        }
+                    });
                 });
             });
-        });
+    });
 
     cmds
+}
+
+fn format_mode_shortcut_hint(prev: &str, next: &str) -> String {
+    if prev.eq_ignore_ascii_case("Alt+Left") && next.eq_ignore_ascii_case("Alt+Right") {
+        "ALT + ← / →".to_string()
+    } else {
+        format!(
+            "{} / {}",
+            prev.to_ascii_uppercase(),
+            next.to_ascii_uppercase()
+        )
+    }
 }
 
 fn render_mode_switcher(
@@ -371,39 +473,49 @@ fn render_mode_switcher(
     state: &LauncherViewState<'_>,
     cmds: &mut Vec<LauncherUiCommand>,
 ) {
-    let dur = if state.reduced_motion { 0.0 } else { 0.22 };
-    let anim_pos = ui.ctx().animate_value_with_time(
-        egui::Id::unique("launcher_mode_slide"),
+    // Only the painted indicator moves; the switcher and surrounding layout
+    // keep fixed dimensions throughout the short transition.
+    let slide_duration = if state.reduced_motion { 0.0 } else { 0.18 };
+    let active_pos = ui.ctx().animate_value_with_time(
+        ui.make_persistent_id("launcher_mode_slide"),
         state.active_mode.index() as f32,
-        dur,
+        slide_duration,
     );
 
-    egui::Frame::new()
-        .fill(palette.capsule_alt_bg)
-        .stroke(palette.hairline_stroke())
-        .corner_radius(palette.capsule_radius)
-        .inner_margin(Margin::symmetric(3, 3))
-        .show(ui, |ui| {
-            let item_w = 88.0;
-            let item_h = 24.0;
-            let gap = 2.0;
-            let total_w = item_w * 3.0 + gap * 2.0;
+    let item_w = 82.0;
+    let item_h = 27.0;
+    let total_w = item_w * SearchMode::ALL.len() as f32;
+
+    ui.allocate_ui_with_layout(
+        Vec2::new(total_w, item_h + 15.0),
+        Layout::top_down(Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+
             let (track_rect, _) =
                 ui.allocate_exact_size(Vec2::new(total_w, item_h), egui::Sense::hover());
+            let painter = ui.painter_at(track_rect.expand(1.0));
 
-            // Smoothly sliding active mode pill indicator
-            let indicator_x = track_rect.left() + anim_pos * (item_w + gap);
+            painter.rect_filled(track_rect, palette.capsule_radius, palette.capsule_alt_bg);
+
+            // Active mode pill marks the selected segment.
+            let indicator_x = track_rect.left() + active_pos * item_w;
             let indicator_rect = egui::Rect::from_min_size(
                 egui::pos2(indicator_x, track_rect.top()),
                 Vec2::new(item_w, item_h),
             );
-            ui.painter()
-                .rect_filled(indicator_rect, palette.capsule_radius, palette.capsule_bg);
+            painter.rect_filled(indicator_rect, palette.capsule_radius, palette.capsule_bg);
+            painter.rect_stroke(
+                track_rect,
+                palette.capsule_radius,
+                palette.hairline_stroke(),
+                egui::StrokeKind::Inside,
+            );
 
             for mode in SearchMode::ALL {
                 let idx = mode.index() as f32;
                 let rect = egui::Rect::from_min_size(
-                    egui::pos2(track_rect.left() + idx * (item_w + gap), track_rect.top()),
+                    egui::pos2(track_rect.left() + idx * item_w, track_rect.top()),
                     Vec2::new(item_w, item_h),
                 );
                 let resp = ui.interact(
@@ -412,6 +524,15 @@ fn render_mode_switcher(
                     egui::Sense::click(),
                 );
                 let active = state.active_mode == mode;
+                resp.widget_info(|| {
+                    let mut info = egui::WidgetInfo::labeled(
+                        egui::accesskit::Role::RadioButton,
+                        ui.is_enabled(),
+                        mode.label(),
+                    );
+                    info.selected = Some(active);
+                    info
+                });
                 let text_col = if active {
                     palette.capsule_ink
                 } else if resp.hovered() {
@@ -419,7 +540,7 @@ fn render_mode_switcher(
                 } else {
                     palette.capsule_alt_ink
                 };
-                ui.painter().text(
+                painter.text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
                     mode.short_label(),
@@ -436,7 +557,16 @@ fn render_mode_switcher(
                     state.next_mode_shortcut
                 ));
             }
-        });
+
+            let shortcut_hint =
+                format_mode_shortcut_hint(state.prev_mode_shortcut, state.next_mode_shortcut);
+            ui.label(
+                RichText::new(shortcut_hint)
+                    .font(FontId::new(10.5, mono_family()))
+                    .color(palette.ink_muted),
+            );
+        },
+    );
 }
 
 fn render_ai_bar_controls(
@@ -530,7 +660,7 @@ fn render_ai_bar_controls(
     // Compact "Search the web" toggle pill (default Off)
     let web_on = state.ai_web_search;
     let (fill, fg, stroke) = if web_on {
-        (palette.terracotta, Color32::WHITE, Stroke::NONE)
+        (palette.terracotta, palette.capsule_ink, Stroke::NONE)
     } else {
         (
             palette.capsule_alt_bg,
@@ -540,7 +670,7 @@ fn render_ai_bar_controls(
     };
     let toggle_btn = egui::Button::new(
         RichText::new("SEARCH THE WEB")
-            .font(FontId::new(9.5, mono_medium_family()))
+            .font(FontId::new(10.5, mono_medium_family()))
             .color(fg),
     )
     .fill(fill)
@@ -553,6 +683,48 @@ fn render_ai_bar_controls(
         .clicked()
     {
         cmds.push(LauncherUiCommand::ToggleAiWebSearch(!web_on));
+    }
+}
+
+fn render_intelli_bar_control(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    state: &LauncherViewState<'_>,
+    cmds: &mut Vec<LauncherUiCommand>,
+) {
+    let on = state.intelli_search_enabled;
+    let (fill, fg, stroke) = if on {
+        (palette.terracotta, palette.capsule_ink, Stroke::NONE)
+    } else {
+        (
+            palette.capsule_alt_bg,
+            palette.capsule_alt_ink,
+            palette.hairline_stroke(),
+        )
+    };
+    let toggle_btn = egui::Button::new(
+        RichText::new(if on {
+            "INTELLI SEARCH  ON"
+        } else {
+            "INTELLI SEARCH"
+        })
+        .font(FontId::new(10.5, mono_medium_family()))
+        .color(fg),
+    )
+    .fill(fill)
+    .stroke(stroke)
+    .corner_radius(palette.capsule_radius)
+    .min_size(Vec2::new(118.0, 26.0));
+
+    if ui
+        .add(toggle_btn)
+        .on_hover_text(format!(
+            "Intelli Search ({}) — Search inside selected PDFs, images, and documents.",
+            state.intelli_shortcut
+        ))
+        .clicked()
+    {
+        cmds.push(LauncherUiCommand::ToggleIntelliSearch(!on));
     }
 }
 
@@ -573,9 +745,9 @@ fn render_default_mode_body(
                 .fill(palette.capsule_alt_bg)
                 .stroke(palette.hairline_stroke())
                 .corner_radius(palette.capsule_radius)
-                .inner_margin(Margin::symmetric(3, 3))
+                .inner_margin(Margin::ZERO)
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.spacing_mut().item_spacing.x = 0.0;
                     for &(tab, label) in TABS {
                         let active = state.active_tab == tab;
                         let fill = if active {
@@ -596,7 +768,7 @@ fn render_default_mode_body(
                         .fill(fill)
                         .stroke(Stroke::NONE)
                         .corner_radius(palette.capsule_radius)
-                        .min_size(Vec2::new(56.0, 26.0));
+                        .min_size(Vec2::new(58.0, 27.0));
                         if ui.add(btn).clicked() {
                             cmds.push(LauncherUiCommand::CategorySelected(tab));
                         }
@@ -605,8 +777,36 @@ fn render_default_mode_body(
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(24.0);
+                let intelli_failure_detail = state.intelli_stats.and_then(|stats| {
+                    matches!(stats.stage, aqiro_core::IntelliIndexingStage::Failed)
+                        .then(|| stats.status_detail.clone())
+                });
                 let index_label = if state.is_indexing {
                     "INDEXING".to_string()
+                } else if state.intelli_search_enabled {
+                    if let Some(stats) = state.intelli_stats {
+                        if stats.is_paused {
+                            format!("{} DOCS (PAUSED)", stats.total_indexed_documents)
+                        } else if !matches!(stats.stage, aqiro_core::IntelliIndexingStage::Idle) {
+                            format!(
+                                "{} DOCS ({})",
+                                stats.total_indexed_documents,
+                                stats.stage.label()
+                            )
+                        } else {
+                            format!(
+                                "{} APPS, {} FILES, {} INTELLI",
+                                state.discovered_apps_count,
+                                state.indexed_files_count,
+                                stats.total_indexed_documents
+                            )
+                        }
+                    } else {
+                        format!(
+                            "{} APPS, {} FILES (INTELLI)",
+                            state.discovered_apps_count, state.indexed_files_count
+                        )
+                    }
                 } else if state.is_watching {
                     format!(
                         "{} APPS, {} FILES (LIVE)",
@@ -618,11 +818,14 @@ fn render_default_mode_body(
                         state.discovered_apps_count, state.indexed_files_count
                     )
                 };
-                ui.label(
+                let index_status = ui.label(
                     RichText::new(index_label)
                         .font(FontId::new(11.0, broad_sans_family()))
                         .color(palette.ink_muted),
                 );
+                if let Some(detail) = intelli_failure_detail {
+                    index_status.on_hover_text(detail);
+                }
             });
         });
         ui.add_space(10.0);
@@ -788,7 +991,7 @@ fn render_search_engine_mode_body(
                                         ui.label(
                                             RichText::new("WEB SEARCH ENGINE")
                                                 .font(FontId::new(10.0, broad_sans_family()))
-                                                .color(palette.terracotta),
+                                                .color(palette.accent_ink),
                                         );
                                         ui.label(
                                             RichText::new(active_engine.display_name())
@@ -848,16 +1051,18 @@ fn render_search_engine_mode_body(
                     );
                     ui.add_space(8.0);
 
-                    // Equal-width provider cards aligned flush with hero card margins
+                    // Equal-width provider cards aligned flush and level on top baseline
                     let count = enabled_engines.len().max(1);
                     let cols = count.min(4);
                     let gap = 10.0;
-                    let card_outer_w =
-                        ((content_w - gap * (cols as f32 - 1.0)) / cols as f32).max(110.0);
+                    let card_outer_w = ((content_w - gap * (cols as f32 - 1.0)) / cols as f32)
+                        .floor()
+                        .max(110.0);
                     let card_inner_w = (card_outer_w - 26.0).max(84.0);
+                    let card_inner_h = 36.0;
 
                     for row_engines in enabled_engines.chunks(cols) {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
                             for &engine in row_engines {
                                 let is_sel = engine == active_engine;
@@ -875,53 +1080,74 @@ fn render_search_engine_mode_body(
                                     .fill(fill)
                                     .stroke(stroke)
                                     .corner_radius(CornerRadius::ZERO)
-                                    .inner_margin(Margin::symmetric(12, 12))
+                                    .inner_margin(Margin::symmetric(12, 10))
                                     .show(ui, |ui| {
-                                        ui.set_width(card_inner_w);
-                                        ui.set_max_width(card_inner_w);
-                                        ui.horizontal(|ui| {
-                                            if let Some(tex) =
-                                                state.brand_assets.search_engine_texture(&ctx, engine)
-                                            {
-                                                let (r, _) = ui.allocate_exact_size(
-                                                    Vec2::splat(22.0),
-                                                    egui::Sense::hover(),
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(card_inner_w, card_inner_h),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                if let Some(tex) = state
+                                                    .brand_assets
+                                                    .search_engine_texture(&ctx, engine)
+                                                {
+                                                    let (r, _) = ui.allocate_exact_size(
+                                                        Vec2::splat(22.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    ui.painter().image(
+                                                        tex.id(),
+                                                        r,
+                                                        egui::Rect::from_min_max(
+                                                            egui::Pos2::ZERO,
+                                                            egui::pos2(1.0, 1.0),
+                                                        ),
+                                                        Color32::WHITE,
+                                                    );
+                                                    ui.add_space(8.0);
+                                                }
+                                                let label_w = (card_inner_w - 30.0).max(48.0);
+                                                ui.allocate_ui_with_layout(
+                                                    Vec2::new(label_w, card_inner_h),
+                                                    Layout::top_down(Align::LEFT),
+                                                    |ui| {
+                                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                                        ui.add_space(2.0);
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(
+                                                                    engine.display_name(),
+                                                                )
+                                                                .font(FontId::new(
+                                                                    12.0,
+                                                                    mono_medium_family(),
+                                                                ))
+                                                                .color(palette.ink),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(if is_sel {
+                                                                    "ACTIVE"
+                                                                } else {
+                                                                    "SELECT"
+                                                                })
+                                                                .font(FontId::new(
+                                                                    10.5,
+                                                                    broad_sans_family(),
+                                                                ))
+                                                                .color(if is_sel {
+                                                                    palette.terracotta
+                                                                } else {
+                                                                    palette.ink_muted
+                                                                }),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    },
                                                 );
-                                                ui.painter().image(
-                                                    tex.id(),
-                                                    r,
-                                                    egui::Rect::from_min_max(
-                                                        egui::Pos2::ZERO,
-                                                        egui::pos2(1.0, 1.0),
-                                                    ),
-                                                    Color32::WHITE,
-                                                );
-                                                ui.add_space(8.0);
-                                            }
-                                            ui.vertical(|ui| {
-                                                ui.label(
-                                                    RichText::new(engine.display_name())
-                                                        .font(FontId::new(
-                                                            12.0,
-                                                            mono_medium_family(),
-                                                        ))
-                                                        .color(palette.ink),
-                                                );
-                                                ui.label(
-                                                    RichText::new(if is_sel {
-                                                        "ACTIVE"
-                                                    } else {
-                                                        "SELECT"
-                                                    })
-                                                    .font(FontId::new(9.5, broad_sans_family()))
-                                                    .color(if is_sel {
-                                                        palette.terracotta
-                                                    } else {
-                                                        palette.ink_muted
-                                                    }),
-                                                );
-                                            });
-                                        });
+                                            },
+                                        );
                                     })
                                     .response
                                     .interact(egui::Sense::click());
@@ -972,7 +1198,7 @@ fn render_ai_mode_body(
                     ui.label(
                         RichText::new("WEB GROUNDED (SERPAPI)")
                             .font(FontId::new(10.0, mono_medium_family()))
-                            .color(palette.terracotta),
+                            .color(palette.accent_ink),
                     );
                 }
 
@@ -1050,13 +1276,13 @@ fn render_ai_mode_body(
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 RichText::new(format!("TURN {:02}", idx + 1))
-                                                    .font(FontId::new(9.5, broad_sans_family()))
-                                                    .color(palette.terracotta),
+                                                    .font(FontId::new(10.5, broad_sans_family()))
+                                                    .color(palette.accent_ink),
                                             );
                                             ui.add_space(8.0);
                                             ui.label(
                                                 RichText::new(&turn.model)
-                                                    .font(FontId::new(9.5, mono_family()))
+                                                    .font(FontId::new(10.5, mono_family()))
                                                     .color(palette.ink_muted),
                                             );
                                             if turn.web_grounded {
@@ -1064,10 +1290,10 @@ fn render_ai_mode_body(
                                                 ui.label(
                                                     RichText::new("WEB SEARCH")
                                                         .font(FontId::new(
-                                                            9.5,
+                                                            10.5,
                                                             mono_medium_family(),
                                                         ))
-                                                        .color(palette.terracotta),
+                                                        .color(palette.accent_ink),
                                                 );
                                             }
                                             ui.with_layout(
@@ -1105,7 +1331,7 @@ fn render_ai_mode_body(
                                         egui::Label::new(
                                             RichText::new("Searching the web via SerpAPI...")
                                                 .font(FontId::new(12.0, mono_medium_family()))
-                                                .color(palette.terracotta),
+                                                .color(palette.accent_ink),
                                         )
                                         .wrap(),
                                     );
@@ -1219,7 +1445,7 @@ fn render_ai_mode_body(
                                         ui.label(
                                             RichText::new("Streaming...")
                                                 .font(FontId::new(10.5, mono_family()))
-                                                .color(palette.terracotta),
+                                                .color(palette.accent_ink),
                                         );
                                     }
                                 }
@@ -1390,6 +1616,12 @@ fn handle_keyboard_navigation(
         cmds.push(LauncherUiCommand::ModeSelected(state.active_mode.prev()));
         return false;
     }
+    if shortcut_matches_input(ctx, state.intelli_shortcut) {
+        cmds.push(LauncherUiCommand::ToggleIntelliSearch(
+            !state.intelli_search_enabled,
+        ));
+        return false;
+    }
 
     let mut down = false;
     let mut up = false;
@@ -1447,6 +1679,34 @@ fn handle_keyboard_navigation(
                         prompt,
                         web_search: state.ai_web_search,
                     });
+                }
+            }
+            return false;
+        }
+        SearchMode::Clipboard => {
+            let visible = filter_clipboard_indices(
+                state.clipboard.entries,
+                *state.clipboard.filter,
+                state.query,
+            );
+            if !visible.is_empty() {
+                if down {
+                    *state.clipboard.selected_index =
+                        (*state.clipboard.selected_index + 1) % visible.len();
+                }
+                if up {
+                    *state.clipboard.selected_index =
+                        (*state.clipboard.selected_index + visible.len() - 1) % visible.len();
+                }
+                let clamped = (*state.clipboard.selected_index).min(visible.len() - 1);
+                if let Some(&entry_idx) = visible.get(clamped)
+                    && let Some(entry) = state.clipboard.entries.get(entry_idx)
+                {
+                    if activate {
+                        cmds.push(LauncherUiCommand::ClipboardPasteItem(entry.id));
+                    } else if delete_selected {
+                        cmds.push(LauncherUiCommand::ClipboardDeleteItem(entry.id));
+                    }
                 }
             }
             return false;
@@ -1648,9 +1908,9 @@ fn render_result_row(
     scroll_to_me: bool,
 ) -> RowClick {
     let h = if density == LayoutDensity::Compact {
-        (row_height - 12.0).max(36.0)
+        (row_height - 12.0).clamp(32.0, 56.0)
     } else {
-        row_height.max(48.0)
+        row_height.clamp(38.0, 68.0)
     };
     let w = ui.available_width().max(200.0);
 
@@ -1664,8 +1924,8 @@ fn render_result_row(
             to_color32_opaque(palette.tokens.result.selected),
             to_color32_opaque(palette.tokens.result.title),
             to_color32_opaque(palette.tokens.result.description),
-            to_color32_opaque(palette.tokens.accent.primary),
-            to_color32_opaque(palette.tokens.accent.primary),
+            palette.accent_ink,
+            palette.accent_ink,
             true,
         )
     } else if resp.hovered() {
@@ -1674,7 +1934,7 @@ fn render_result_row(
             to_color32_opaque(palette.tokens.result.title),
             to_color32_opaque(palette.tokens.result.description),
             palette.ink,
-            palette.accent,
+            palette.accent_ink,
             false,
         )
     } else {
@@ -1683,13 +1943,15 @@ fn render_result_row(
             to_color32_opaque(palette.tokens.result.title),
             to_color32_opaque(palette.tokens.result.description),
             palette.ink_muted,
-            palette.accent,
+            palette.accent_ink,
             false,
         )
     };
 
+    let row_rounding =
+        CornerRadius::same((palette.tokens.effect.corner_radius * 0.5).clamp(0.0, 8.0) as u8);
     if bg != Color32::TRANSPARENT {
-        ui.painter().rect_filled(row_rect, CornerRadius::ZERO, bg);
+        ui.painter().rect_filled(row_rect, row_rounding, bg);
     }
     if selected_bar {
         ui.painter().rect_filled(
@@ -1708,7 +1970,7 @@ fn render_result_row(
         num_col,
     );
 
-    let icon_side = icon_size.clamp(18.0, 28.0);
+    let icon_side = icon_size.clamp(18.0, 32.0);
     let icon_rect = egui::Rect::from_center_size(
         egui::pos2(
             row_rect.left() + 50.0 + icon_side * 0.5,
@@ -1725,14 +1987,25 @@ fn render_result_row(
         app_icons,
     );
 
+    let primary_intelli_badge = item
+        .intelli_info
+        .as_ref()
+        .and_then(|info| info.badges.first())
+        .map(String::as_str);
+
     let text_left = icon_rect.right() + 12.0;
-    let right_limit = row_rect.right() - 48.0;
+    let badge_reserve = if primary_intelli_badge.is_some() {
+        118.0
+    } else {
+        64.0
+    };
+    let right_limit = row_rect.right() - badge_reserve;
     let clip_rect = egui::Rect::from_min_max(
         egui::pos2(text_left, row_rect.top()),
         egui::pos2(right_limit, row_rect.bottom()),
     );
 
-    let title_size = (palette.font_size + 6.0).clamp(17.0, 24.0);
+    let title_size = 18.0;
     let title_job = build_highlighted_job(
         &item.title,
         &item.title_match_indices,
@@ -1753,9 +2026,10 @@ fn render_result_row(
     );
 
     if density == LayoutDensity::Expanded {
+        let sub_size = 11.0;
         let sub_galley = ui.painter().layout_no_wrap(
             truncate_middle(&item.description, 64),
-            FontId::new(11.0, mono_family()),
+            FontId::new(sub_size, mono_family()),
             sub_col,
         );
         ui.painter().with_clip_rect(clip_rect).galley(
@@ -1766,11 +2040,28 @@ fn render_result_row(
     }
 
     if is_selected {
+        if let Some(badge) = primary_intelli_badge {
+            ui.painter().text(
+                egui::pos2(row_rect.right() - 44.0, row_rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                badge,
+                FontId::new(10.5, mono_medium_family()),
+                palette.accent_ink,
+            );
+        }
         paint_northeast_arrow(
             ui.painter(),
             egui::pos2(row_rect.right() - 26.0, row_rect.center().y),
             12.0,
             to_color32_opaque(palette.tokens.accent.primary),
+        );
+    } else if let Some(badge) = primary_intelli_badge {
+        ui.painter().text(
+            egui::pos2(row_rect.right() - 20.0, row_rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            badge,
+            FontId::new(10.5, mono_medium_family()),
+            palette.accent_ink,
         );
     } else {
         ui.painter().text(
@@ -1839,24 +2130,33 @@ fn render_preview_and_actions(
                                 Color32::WHITE,
                             );
                             ui.add_space(10.0);
-                            ui.label(
-                                RichText::new(&item.title)
-                                    .font(FontId::new(28.0, serif_family()))
-                                    .color(palette.ink),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&item.title)
+                                        .font(FontId::new(28.0, serif_family()))
+                                        .color(palette.ink),
+                                )
+                                .wrap(),
                             );
                         });
                     } else {
-                        ui.label(
-                            RichText::new(&item.title)
-                                .font(FontId::new(28.0, serif_family()))
-                                .color(palette.ink),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&item.title)
+                                    .font(FontId::new(28.0, serif_family()))
+                                    .color(palette.ink),
+                            )
+                            .wrap(),
                         );
                     }
                     ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(&item.uri_or_payload)
-                            .font(FontId::new(11.5, mono_family()))
-                            .color(palette.ink_muted),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&item.uri_or_payload)
+                                .font(FontId::new(11.5, mono_family()))
+                                .color(palette.ink_muted),
+                        )
+                        .wrap(),
                     );
                 });
             });
@@ -1884,9 +2184,19 @@ fn render_preview_and_actions(
                             .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
                             .unwrap_or_else(|| "Unknown".to_string());
 
+                        let loc_ref = item
+                            .intelli_info
+                            .as_ref()
+                            .and_then(|i| {
+                                i.page_number
+                                    .map(|p| format!("   Page {p}"))
+                                    .or_else(|| i.line_number.map(|l| format!("   Line {l}")))
+                            })
+                            .unwrap_or_default();
+
                         ui.label(
                             RichText::new(format!(
-                                "{kind}   {}   Modified {modified}",
+                                "{kind}   {}   Modified {modified}{loc_ref}",
                                 if info.is_dir {
                                     "Directory".to_string()
                                 } else {
@@ -1897,14 +2207,70 @@ fn render_preview_and_actions(
                             .color(palette.ink),
                         );
 
-                        if !info.is_dir && is_text_previewable(info.extension.as_deref()) {
+                        if let Some(intelli) = &item.intelli_info
+                            && !intelli.badges.is_empty()
+                        {
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for badge in &intelli.badges {
+                                    egui::Frame::new()
+                                        .fill(palette.capsule_alt_bg)
+                                        .stroke(palette.hairline_stroke())
+                                        .corner_radius(palette.capsule_radius)
+                                        .inner_margin(Margin::symmetric(8, 3))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(badge)
+                                                    .font(FontId::new(10.5, mono_medium_family()))
+                                                    .color(palette.accent_ink),
+                                            );
+                                        });
+                                }
+                            });
+                        }
+
+                        if !info.is_dir
+                            && (is_text_previewable(info.extension.as_deref())
+                                || item.category == ResultCategory::Image)
+                        {
                             let path_key = info.path.display().to_string();
                             if state.preview_cache_path.as_deref() != Some(path_key.as_str()) {
-                                *state.preview_cache_path = Some(path_key);
-                                *state.preview_cache_text = read_text_preview(&info.path);
+                                *state.preview_cache_path = Some(path_key.clone());
+                                *state.preview_cache_text =
+                                    if is_text_previewable(info.extension.as_deref()) {
+                                        read_text_preview(&info.path)
+                                    } else {
+                                        None
+                                    };
+                                *state.preview_cache_image = if item.category
+                                    == ResultCategory::Image
+                                {
+                                    load_image_thumbnail_texture(ui.ctx(), &info.path, &path_key)
+                                } else {
+                                    None
+                                };
                             }
-                            if let Some(snippet) = state.preview_cache_text.as_deref() {
-                                ui.add_space(10.0);
+                        }
+
+                        if item.category == ResultCategory::Image
+                            && let Some(tex) = state.preview_cache_image.as_ref()
+                        {
+                            ui.add_space(8.0);
+                            let avail = (ui.available_width() - 24.0).clamp(120.0, 280.0);
+                            let raw = tex.size_vec2();
+                            let scale = (avail / raw.x.max(1.0))
+                                .min(140.0 / raw.y.max(1.0))
+                                .min(1.0);
+                            ui.add(egui::Image::new((tex.id(), raw * scale)));
+                        }
+
+                        if let Some(intelli) = &item.intelli_info {
+                            let body = intelli
+                                .extracted_preview
+                                .as_deref()
+                                .unwrap_or(intelli.snippet.as_str());
+                            if !body.is_empty() {
+                                ui.add_space(8.0);
                                 egui::Frame::new()
                                     .fill(palette.canvas)
                                     .stroke(palette.hairline_stroke())
@@ -1913,12 +2279,30 @@ fn render_preview_and_actions(
                                     .show(ui, |ui| {
                                         ui.set_max_width((ui.available_width() - 20.0).max(140.0));
                                         ui.label(
-                                            RichText::new(snippet)
+                                            RichText::new(body)
                                                 .font(FontId::new(11.0, mono_family()))
                                                 .color(palette.ink),
                                         );
                                     });
                             }
+                        } else if !info.is_dir
+                            && is_text_previewable(info.extension.as_deref())
+                            && let Some(snippet) = state.preview_cache_text.as_deref()
+                        {
+                            ui.add_space(10.0);
+                            egui::Frame::new()
+                                .fill(palette.canvas)
+                                .stroke(palette.hairline_stroke())
+                                .corner_radius(CornerRadius::ZERO)
+                                .inner_margin(10.0)
+                                .show(ui, |ui| {
+                                    ui.set_max_width((ui.available_width() - 20.0).max(140.0));
+                                    ui.label(
+                                        RichText::new(snippet)
+                                            .font(FontId::new(11.0, mono_family()))
+                                            .color(palette.ink),
+                                    );
+                                });
                         }
                     });
                 });
@@ -1953,54 +2337,61 @@ fn render_preview_and_actions(
             });
             ui.add_space(8.0);
 
-            for (idx, action) in item.actions.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.add_space(20.0);
-                    let is_primary = idx == 0;
-                    let fill = if is_primary {
-                        palette.capsule_bg
-                    } else {
-                        palette.capsule_alt_bg
-                    };
-                    let text_col = if action.is_destructive {
-                        palette.danger
-                    } else if is_primary {
-                        palette.capsule_ink
-                    } else {
-                        palette.capsule_alt_ink
-                    };
-                    let stroke = if action.is_destructive {
-                        Stroke::new(1.0, palette.danger)
-                    } else if is_primary {
-                        Stroke::NONE
-                    } else {
-                        palette.hairline_stroke()
-                    };
+            let action_gap = 6.0;
+            // Keep the action column on the same inset as the detail content.
+            // Previously only the button width was reduced; the buttons still
+            // started at the panel edge, making the column visibly off-center.
+            let action_width = (ui.available_width() - 48.0).max(120.0);
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(0.0, action_gap);
+                    for (idx, action) in item.actions.iter().enumerate() {
+                        let is_primary = idx == 0;
+                        let fill = if is_primary {
+                            palette.capsule_bg
+                        } else {
+                            palette.capsule_alt_bg
+                        };
+                        let text_col = if action.is_destructive {
+                            palette.danger
+                        } else if is_primary {
+                            palette.capsule_ink
+                        } else {
+                            palette.capsule_alt_ink
+                        };
+                        let stroke = if action.is_destructive {
+                            Stroke::new(1.0, palette.danger)
+                        } else if is_primary {
+                            Stroke::NONE
+                        } else {
+                            palette.hairline_stroke()
+                        };
 
-                    let label = match &action.shortcut_hint {
-                        Some(h) => format!("{}  ({})", action.label.to_ascii_uppercase(), h),
-                        None => action.label.to_ascii_uppercase(),
-                    };
-                    let w = (ui.available_width() - 24.0).max(140.0);
-                    let btn = egui::Button::new(
-                        RichText::new(label)
-                            .font(FontId::new(11.0, mono_medium_family()))
-                            .color(text_col),
-                    )
-                    .fill(fill)
-                    .stroke(stroke)
-                    .corner_radius(palette.capsule_radius)
-                    .min_size(Vec2::new(w, 34.0));
+                        let label = match &action.shortcut_hint {
+                            Some(h) => format!("{}  ({})", action.label.to_ascii_uppercase(), h),
+                            None => action.label.to_ascii_uppercase(),
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(label)
+                                .font(FontId::new(11.0, mono_medium_family()))
+                                .color(text_col),
+                        )
+                        .wrap()
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(palette.capsule_radius)
+                        .min_size(Vec2::new(action_width, 42.0));
 
-                    if ui.add(btn).clicked() {
-                        cmds.push(LauncherUiCommand::TriggerAction {
-                            result: Box::new(item.clone()),
-                            action: Box::new(action.clone()),
-                        });
+                        if ui.add_sized(Vec2::new(action_width, 42.0), btn).clicked() {
+                            cmds.push(LauncherUiCommand::TriggerAction {
+                                result: Box::new(item.clone()),
+                                action: Box::new(action.clone()),
+                            });
+                        }
                     }
                 });
-                ui.add_space(4.0);
-            }
+            });
             ui.add_space(12.0);
         });
 }
@@ -2104,6 +2495,13 @@ fn render_capsule_button(
 
 fn render_close_button(ui: &mut egui::Ui, palette: &ThemePalette) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), egui::Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::accesskit::Role::Button,
+            ui.is_enabled(),
+            "Close launcher",
+        )
+    });
     let fill = if resp.hovered() {
         palette.canvas_hover
     } else {
@@ -2153,6 +2551,23 @@ fn paint_ai_spark_mark(ui: &mut egui::Ui, color: Color32, size: f32) {
         [egui::pos2(c.x + d, c.y - d), egui::pos2(c.x - d, c.y + d)],
         stroke,
     );
+}
+
+fn paint_clipboard_mark(ui: &mut egui::Ui, color: Color32, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+    let stroke = Stroke::new(1.4, color);
+    let board = rect.shrink2(Vec2::new(2.5, 1.5));
+    ui.painter().rect_stroke(
+        board,
+        CornerRadius::same(2),
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let clip = egui::Rect::from_center_size(
+        egui::pos2(rect.center().x, board.top()),
+        Vec2::new(size * 0.42, 3.5),
+    );
+    ui.painter().rect_filled(clip, CornerRadius::same(1), color);
 }
 
 fn paint_result_icon(
@@ -2377,4 +2792,45 @@ fn read_text_preview(path: &Path) -> Option<String> {
     } else {
         Some(preview)
     }
+}
+
+fn compute_cover_uv(image_size: Vec2, container_size: Vec2) -> egui::Rect {
+    let img_aspect = (image_size.x / image_size.y.max(1.0)).max(0.01);
+    let box_aspect = (container_size.x / container_size.y.max(1.0)).max(0.01);
+    let (u_span, v_span) = if box_aspect > img_aspect {
+        (1.0, img_aspect / box_aspect)
+    } else {
+        (box_aspect / img_aspect, 1.0)
+    };
+    let u_min = (1.0 - u_span) * 0.5;
+    let v_min = (1.0 - v_span) * 0.5;
+    egui::Rect::from_min_max(
+        egui::Pos2::new(u_min, v_min),
+        egui::Pos2::new(u_min + u_span, v_min + v_span),
+    )
+}
+
+fn load_image_thumbnail_texture(
+    ctx: &egui::Context,
+    path: &Path,
+    cache_key: &str,
+) -> Option<TextureHandle> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > 20 * 1024 * 1024 {
+        return None;
+    }
+    let reader = image::ImageReader::open(path).ok()?;
+    let dims = reader.into_dimensions().ok()?;
+    if dims.0 == 0 || dims.1 == 0 || dims.0 > 8192 || dims.1 > 8192 {
+        return None;
+    }
+    let img = image::open(path).ok()?;
+    let thumb = img.resize(320, 200, FilterType::Triangle).to_rgba8();
+    let size = [thumb.width() as usize, thumb.height() as usize];
+    let color = ColorImage::from_rgba_unmultiplied(size, thumb.as_raw());
+    Some(ctx.load_texture(
+        format!("intelli_preview:{cache_key}"),
+        color,
+        TextureOptions::LINEAR,
+    ))
 }

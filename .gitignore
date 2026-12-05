@@ -6,3 +6,6 @@
 *.log
 .DS_Store
 dist/
+.design-audit/
+.agents/
+.fast/

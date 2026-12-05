@@ -5,11 +5,15 @@ use crate::onboarding::{
     OnboardingCommand, OnboardingState, OnboardingStep, render_onboarding_view,
 };
 use crate::theme::ThemePalette;
+use crate::views::clipboard::{ClipboardFilter, ClipboardUiState};
 use crate::views::launcher::{LauncherUiCommand, LauncherViewState, render_launcher_view};
 use crate::views::settings::{
     SettingsCommand, SettingsTab, SettingsViewState, ShortcutTarget, render_settings_view,
 };
 use crate::views::theme_studio::{ThemeStudioCommand, ThemeStudioUiState};
+use crate::views::updates::{
+    UpdateDownloadState, UpdateUiAction, UpdateUiState, render_update_modals,
+};
 use aqiro_ai::{
     AiError, AiModelInfo, AiOrchestrator, AiProvider, AiRequest, AiStreamEvent, CancellationToken,
     ChatMessage, ChatRole, GroqProvider, ModelCache, OllamaProvider, SerpApiClient,
@@ -17,22 +21,30 @@ use aqiro_ai::{
 };
 use aqiro_core::{
     ActionKind, AdaptiveMode, AdaptiveSource, AdaptiveUpdateBehavior, AiProviderKind, AppConfig,
-    AppearanceConfig, CategoryFilter, IconHint, ResultAction, SearchMode, SearchResult, UsageStore,
-    WebSearchEngine,
+    AppearanceConfig, CategoryFilter, ClipboardEntry, ClipboardEntryKind, ClipboardStore, IconHint,
+    IntelliIndexingStage, ResultAction, SearchMode, SearchResult, UsageStore, WebSearchEngine,
 };
-use aqiro_indexer::{FileIndex, LiveFileWatcher};
+use aqiro_indexer::{FileIndex, IntelliWorkerHandle, LiveFileWatcher};
+use aqiro_ocr::OcrService;
 use aqiro_platform::{
-    HotkeyHandle, HotkeyStatus, IpcCommand, IpcListener, OsSecretStore, SecretId, SecretStore,
-    StartupRegistrationState, WallpaperDescriptor, WallpaperWatcherHandle,
-    apply_native_window_effects, available_wallpaper_monitors, build_wallpaper_source_key,
-    execute_action, install_desktop_shortcut_binding, mask_secret_preview, normalize_shortcut_spec,
-    parse_hotkey_string, prefers_reduced_motion, query_current_wallpaper, query_launch_at_login,
-    register_global_hotkey, set_launch_at_login, shortcuts_conflict, start_wallpaper_watcher,
+    ClipboardEvent, ClipboardServiceHandle, HotkeyHandle, HotkeyStatus, IpcCommand, IpcListener,
+    OsSecretStore, SecretId, SecretStore, StartupRegistrationState, WallpaperDescriptor,
+    WallpaperWatcherHandle, apply_native_window_effects, available_wallpaper_monitors,
+    build_wallpaper_source_key, execute_action, install_desktop_shortcut_binding,
+    mask_secret_preview, normalize_shortcut_spec, parse_hotkey_string, pick_directory_path,
+    pick_wallpaper_image_file, prefers_reduced_motion, query_current_wallpaper,
+    query_launch_at_login, register_global_hotkey, set_launch_at_login, shortcuts_conflict,
+    start_wallpaper_watcher, trim_process_memory,
 };
 use aqiro_providers::{AppProvider, provider_for_engine};
 use aqiro_search::{SearchEngine, SearchResponse};
 use aqiro_theme::{
     ExtractedWallpaperPalette, ThemeManager, ThemeRegistry, export_theme_json, import_theme_json,
+};
+use aqiro_updater::{
+    DownloadProgress, DownloadResult, GITHUB_OWNER, GITHUB_REPO, PackageDetector,
+    UpdateCheckOutcome, UpdateChecker, UpdateDownloader, UpdateNotification,
+    default_update_download_dir, validate_release_url, verify_downloaded_installer,
 };
 use eframe::egui;
 use egui::{
@@ -43,6 +55,7 @@ use raw_window_handle::HasWindowHandle;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
@@ -90,6 +103,78 @@ type PaletteExtractMsg = (
     bool,
 );
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingImageTarget {
+    AdaptivePalette,
+    LauncherBackground,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingPicker {
+    Folder { target: FolderPickerTarget },
+    Image(PendingImageTarget),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FolderPickerTarget {
+    SearchIndex,
+    IntelliSearch,
+    SearchExclusion,
+}
+
+struct PickerSendGuard<T> {
+    tx: Option<Sender<T>>,
+    fallback: Option<T>,
+    ctx: egui::Context,
+}
+
+impl<T> PickerSendGuard<T> {
+    fn new(tx: Sender<T>, fallback: T, ctx: egui::Context) -> Self {
+        Self {
+            tx: Some(tx),
+            fallback: Some(fallback),
+            ctx,
+        }
+    }
+
+    fn finish(mut self, value: T) {
+        if let Some(tx) = self.tx.take() {
+            self.fallback = None;
+            let _ = tx.send(value);
+            self.ctx.request_repaint();
+        }
+    }
+}
+
+impl<T> Drop for PickerSendGuard<T> {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take()
+            && let Some(fallback) = self.fallback.take()
+        {
+            let _ = tx.send(fallback);
+            self.ctx.request_repaint();
+        }
+    }
+}
+
+type OcrResultMsg = (i64, u64, Result<String, String>);
+
+enum UpdateEvent {
+    CheckCompleted {
+        manual: bool,
+        checked_at: i64,
+        res: Box<Result<UpdateCheckOutcome, String>>,
+    },
+    DownloadProgress {
+        version: String,
+        progress: DownloadProgress,
+    },
+    DownloadFinished {
+        version: String,
+        res: Result<DownloadResult, String>,
+    },
+}
+
 struct PendingConfirmation {
     result: SearchResult,
     action: ResultAction,
@@ -99,6 +184,7 @@ pub struct LauncherApp {
     config: AppConfig,
     usage_store: UsageStore,
     file_index: FileIndex,
+    intelli_worker: IntelliWorkerHandle,
     file_watcher: Option<Arc<LiveFileWatcher>>,
     app_provider: Arc<AppProvider>,
     search_engine: SearchEngine,
@@ -136,6 +222,12 @@ pub struct LauncherApp {
     wallpaper_watch_rx: Option<Receiver<WallpaperDescriptor>>,
     palette_extract_tx: Sender<PaletteExtractMsg>,
     palette_extract_rx: Receiver<PaletteExtractMsg>,
+    image_pick_tx: Sender<(PendingImageTarget, Option<PathBuf>)>,
+    image_pick_rx: Receiver<(PendingImageTarget, Option<PathBuf>)>,
+    folder_pick_tx: Sender<(FolderPickerTarget, Option<PathBuf>)>,
+    folder_pick_rx: Receiver<(FolderPickerTarget, Option<PathBuf>)>,
+    folder_browsing: bool,
+    background_wallpaper: Option<(PathBuf, TextureHandle)>,
     active_extracted_palette: Option<(String, String, ExtractedWallpaperPalette)>,
     theme_anim_active: bool,
     last_resolved_theme_key: Option<String>,
@@ -156,19 +248,43 @@ pub struct LauncherApp {
     debounce_deadline: Option<Instant>,
     last_theme_dark: Option<bool>,
     effects_applied: bool,
+    applied_index_snapshot: (Vec<PathBuf>, Vec<String>, Vec<PathBuf>, usize, bool),
+    applied_default_mode: SearchMode,
+    applied_web_grounding_default: bool,
+    applied_intelli_config: aqiro_core::IntelliSearchConfig,
+    ai_tab_autoloaded: bool,
     preview_cache_path: Option<String>,
     preview_cache_text: Option<String>,
+    preview_cache_image: Option<TextureHandle>,
     new_dir_input: String,
     new_excl_input: String,
+    new_intelli_dir_input: String,
+    new_intelli_ext_input: String,
+    confirm_rebuild_intelli: bool,
 
     brand_assets: BrandAssets,
     app_icons: HashMap<String, TextureHandle>,
     icon_requested: HashSet<String>,
     icon_req_tx: Sender<(String, PathBuf)>,
     icon_res_rx: Receiver<IconLoadResult>,
+    clipboard_store: ClipboardStore,
+    clipboard_service: ClipboardServiceHandle,
+    clipboard_rx: Receiver<ClipboardEvent>,
+    clipboard_entries: Vec<ClipboardEntry>,
+    clipboard_filter: ClipboardFilter,
+    clipboard_selected_index: usize,
+    clipboard_thumbnails: HashMap<i64, TextureHandle>,
+    ocr_busy_id: Option<i64>,
+    ocr_last_elapsed_ms: Option<(i64, u64)>,
+    ocr_tx: Sender<OcrResultMsg>,
+    ocr_rx: Receiver<OcrResultMsg>,
     onboarding_state: OnboardingState,
     startup_status_msg: Option<String>,
     reduced_motion_os: bool,
+    update_state: UpdateUiState,
+    update_tx: tokio_mpsc::UnboundedSender<UpdateEvent>,
+    update_rx: tokio_mpsc::UnboundedReceiver<UpdateEvent>,
+    update_download_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl LauncherApp {
@@ -178,6 +294,7 @@ impl LauncherApp {
         config: AppConfig,
         usage_store: UsageStore,
         file_index: FileIndex,
+        intelli_worker: IntelliWorkerHandle,
         app_provider: Arc<AppProvider>,
         search_engine: SearchEngine,
         runtime: Arc<Runtime>,
@@ -206,7 +323,17 @@ impl LauncherApp {
         let hotkey_handle = register_global_hotkey(&config.hotkeys.toggle_launcher);
         let reduced_motion_os = prefers_reduced_motion();
         let file_watcher = if !launch.start_in_onboarding && config.search.enable_file_provider {
-            LiveFileWatcher::start(file_index.clone(), config.search.clone())
+            let mut watch_cfg = config.search.clone();
+            for p in &config.intelli.indexed_directories {
+                if !watch_cfg.indexed_directories.contains(p) {
+                    watch_cfg.indexed_directories.push(p.clone());
+                }
+            }
+            LiveFileWatcher::start_with_intelli(
+                file_index.clone(),
+                watch_cfg,
+                Some(intelli_worker.clone()),
+            )
         } else {
             None
         };
@@ -235,6 +362,41 @@ impl LauncherApp {
         let theme_registry = ThemeRegistry::new(Some(AppConfig::custom_themes_dir()));
         let theme_manager = ThemeManager::new(theme_registry);
         let (palette_extract_tx, palette_extract_rx) = channel();
+        let (image_pick_tx, image_pick_rx) = channel();
+        let (folder_pick_tx, folder_pick_rx) = channel();
+        let (clipboard_tx, clipboard_rx) = channel();
+        let (ocr_tx, ocr_rx) = channel();
+        let (update_tx, update_rx) = tokio_mpsc::unbounded_channel();
+        let paths = AppConfig::paths();
+        let cached_update = UpdateChecker::load_cache(&paths.update_cache_path());
+        let update_state = UpdateUiState {
+            install_kind: PackageDetector::detect(),
+            latest_release: cached_update
+                .as_ref()
+                .and_then(|c| c.latest_release.clone()),
+            last_error: cached_update.and_then(|c| c.last_error),
+            ..Default::default()
+        };
+        let clipboard_store =
+            ClipboardStore::open(&paths.clipboard_db_path(), &paths.clipboard_images_dir())
+                .unwrap_or_else(|err| {
+                    tracing::error!(
+                        ?err,
+                        "failed opening clipboard.db; using in-memory fallback"
+                    );
+                    ClipboardStore::open_in_memory(&paths.clipboard_images_dir())
+                        .expect("in-memory clipboard store")
+                });
+        let clipboard_entries = clipboard_store
+            .list_recent(config.clipboard.max_history_items)
+            .unwrap_or_default();
+        let clipboard_service = ClipboardServiceHandle::start(
+            clipboard_store.clone(),
+            clipboard_tx,
+            config.clipboard.enabled,
+            config.clipboard.capture_images,
+            config.clipboard.max_history_items,
+        );
         let system_is_dark = cc.egui_ctx.system_theme() == Some(egui::Theme::Dark);
         let init_wp = query_current_wallpaper(
             ThemeManager::resolve_is_dark(&config.appearance, system_is_dark),
@@ -255,6 +417,14 @@ impl LauncherApp {
                 init_wp.status_detail.clone()
             },
             adaptive_extracting: false,
+            adaptive_browsing: false,
+            background_image_input: config
+                .appearance
+                .background_image_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            background_image_browsing: false,
             adaptive_source_label: init_wp.monitor_label.clone(),
             adaptive_auto_supported: init_wp.auto_detection_available,
             available_monitors: available_wallpaper_monitors(),
@@ -268,11 +438,22 @@ impl LauncherApp {
         let init_tokens = theme_manager.resolve_base_tokens(&config.appearance, system_is_dark);
         let palette = ThemePalette::from_tokens(init_tokens, config.appearance.font_size);
         palette.apply_to_ctx(&cc.egui_ctx);
+        let init_index_snapshot = (
+            config.search.indexed_directories.clone(),
+            config.search.excluded_directories.clone(),
+            config.search.excluded_paths.clone(),
+            config.search.max_index_depth,
+            config.search.enable_file_provider,
+        );
+        let init_default_mode = config.default_search_mode;
+        let init_web_grounding_default = config.ai.web_grounding.enabled_by_default;
+        let init_intelli_config = config.intelli.clone();
 
         let mut app = Self {
             config,
             usage_store,
             file_index,
+            intelli_worker,
             file_watcher,
             app_provider,
             search_engine,
@@ -310,6 +491,12 @@ impl LauncherApp {
             wallpaper_watch_rx: None,
             palette_extract_tx,
             palette_extract_rx,
+            image_pick_tx,
+            image_pick_rx,
+            folder_pick_tx,
+            folder_pick_rx,
+            folder_browsing: false,
+            background_wallpaper: None,
             active_extracted_palette: None,
             theme_anim_active: false,
             last_resolved_theme_key: None,
@@ -330,26 +517,60 @@ impl LauncherApp {
             debounce_deadline: None,
             last_theme_dark: Some(palette.is_dark),
             effects_applied: false,
+            applied_index_snapshot: init_index_snapshot,
+            applied_default_mode: init_default_mode,
+            applied_web_grounding_default: init_web_grounding_default,
+            applied_intelli_config: init_intelli_config,
+            ai_tab_autoloaded: false,
             preview_cache_path: None,
             preview_cache_text: None,
+            preview_cache_image: None,
             new_dir_input: String::new(),
             new_excl_input: String::new(),
+            new_intelli_dir_input: String::new(),
+            new_intelli_ext_input: String::new(),
+            confirm_rebuild_intelli: false,
             brand_assets: BrandAssets::default(),
             app_icons: HashMap::new(),
             icon_requested: HashSet::new(),
             icon_req_tx,
             icon_res_rx,
+            clipboard_store,
+            clipboard_service,
+            clipboard_rx,
+            clipboard_entries,
+            clipboard_filter: ClipboardFilter::All,
+            clipboard_selected_index: 0,
+            clipboard_thumbnails: HashMap::new(),
+            ocr_busy_id: None,
+            ocr_last_elapsed_ms: None,
+            ocr_tx,
+            ocr_rx,
             onboarding_state,
             startup_status_msg,
             reduced_motion_os,
+            update_state,
+            update_tx,
+            update_rx,
+            update_download_cancel: None,
         };
 
         app.sync_secrets_ui();
         app.sync_wallpaper_watcher(&cc.egui_ctx);
+        app.sync_background_wallpaper_texture(&cc.egui_ctx);
+        if let Some(bg) = &app.config.appearance.background_image_path {
+            app.theme_studio_ui.background_image_input = bg.display().to_string();
+        }
         if app.config.appearance.adaptive.enabled
             && app.config.appearance.adaptive.source != AdaptiveSource::Disabled
         {
             app.refresh_wallpaper_palette(&cc.egui_ctx, false);
+        }
+
+        if app.config.onboarding.onboarding_completed
+            && UpdateChecker::should_auto_check(&app.config.updates, chrono::Utc::now().timestamp())
+        {
+            app.spawn_update_check(false, Duration::from_secs(4));
         }
 
         if launch.start_visible && app.screen == ActiveScreen::Launcher {
@@ -372,7 +593,7 @@ impl LauncherApp {
             HotkeyStatus::Registered(spec) => format!("Hotkey: {spec}"),
             HotkeyStatus::WaylandPortal(spec) => format!("Portal: {spec}"),
             HotkeyStatus::UnavailableWayland(_) => "Wayland: bind `aqiro --toggle`".to_string(),
-            HotkeyStatus::Failed(_) => "Hotkey unavailable".to_string(),
+            HotkeyStatus::Failed(_) => String::new(),
         }
     }
 
@@ -402,6 +623,8 @@ impl LauncherApp {
         ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
         if visible {
             ctx.send_viewport_cmd(ViewportCommand::Focus);
+            self.clipboard_service.poll_now();
+            self.reload_clipboard_entries();
             if self.screen == ActiveScreen::Launcher {
                 self.request_focus_input = true;
                 if self.active_mode == SearchMode::Default {
@@ -417,7 +640,122 @@ impl LauncherApp {
         } else {
             self.pending_confirm = None;
             self.show_actions_drawer = false;
+            self.results.clear();
+            self.preview_cache_path = None;
+            self.preview_cache_text = None;
+            self.preview_cache_image = None;
+            self.clipboard_thumbnails.clear();
+            if self.app_icons.len() > 32 {
+                self.app_icons.clear();
+                self.icon_requested.clear();
+            }
+            if self.screen != ActiveScreen::Onboarding {
+                self.brand_assets.release_onboarding_bg();
+            }
+            trim_process_memory();
         }
+    }
+
+    fn restore_window_level_if_idle(&self, ctx: &egui::Context) {
+        if !self.folder_browsing
+            && !self.theme_studio_ui.adaptive_browsing
+            && !self.theme_studio_ui.background_image_browsing
+        {
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+            if self.is_visible {
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            }
+        }
+    }
+
+    fn begin_picker_launch(&mut self, ctx: &egui::Context, picker: PendingPicker) {
+        match picker {
+            PendingPicker::Folder { target } => {
+                if self.folder_browsing {
+                    return;
+                }
+                self.folder_browsing = true;
+                self.set_status("Opening folder picker...");
+                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+                ctx.request_repaint();
+                let guard =
+                    PickerSendGuard::new(self.folder_pick_tx.clone(), (target, None), ctx.clone());
+                if let Err(err) = std::thread::Builder::new()
+                    .name("aqiro-folder-picker".to_string())
+                    .spawn(move || {
+                        std::thread::sleep(Duration::from_millis(50));
+                        let title = match target {
+                            FolderPickerTarget::IntelliSearch => "Select Folder for Intelli Search",
+                            FolderPickerTarget::SearchIndex => "Select Folder to Index",
+                            FolderPickerTarget::SearchExclusion => "Select Folder to Exclude",
+                        };
+                        let picked = pick_directory_path(title);
+                        guard.finish((target, picked));
+                    })
+                {
+                    tracing::warn!(%err, "failed to spawn folder picker thread");
+                    self.folder_browsing = false;
+                    self.restore_window_level_if_idle(ctx);
+                    self.set_status("Could not open folder picker");
+                }
+            }
+            PendingPicker::Image(target) => {
+                match target {
+                    PendingImageTarget::AdaptivePalette => {
+                        if self.theme_studio_ui.adaptive_browsing {
+                            return;
+                        }
+                        self.theme_studio_ui.adaptive_browsing = true;
+                    }
+                    PendingImageTarget::LauncherBackground => {
+                        if self.theme_studio_ui.background_image_browsing {
+                            return;
+                        }
+                        self.theme_studio_ui.background_image_browsing = true;
+                    }
+                }
+                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+                ctx.request_repaint();
+                let guard =
+                    PickerSendGuard::new(self.image_pick_tx.clone(), (target, None), ctx.clone());
+                if let Err(err) = std::thread::Builder::new()
+                    .name("aqiro-image-picker".to_string())
+                    .spawn(move || {
+                        std::thread::sleep(Duration::from_millis(50));
+                        let picked = pick_wallpaper_image_file();
+                        guard.finish((target, picked));
+                    })
+                {
+                    tracing::warn!(%err, "failed to spawn image picker thread");
+                    match target {
+                        PendingImageTarget::AdaptivePalette => {
+                            self.theme_studio_ui.adaptive_browsing = false;
+                            self.theme_studio_ui.adaptive_status =
+                                "Could not open image picker".to_string();
+                        }
+                        PendingImageTarget::LauncherBackground => {
+                            self.theme_studio_ui.background_image_browsing = false;
+                            self.set_status("Could not open image picker");
+                        }
+                    }
+                    self.restore_window_level_if_idle(ctx);
+                }
+            }
+        }
+    }
+
+    fn spawn_folder_picker(&mut self, ctx: &egui::Context, target: FolderPickerTarget) {
+        self.begin_picker_launch(ctx, PendingPicker::Folder { target });
+    }
+
+    fn watch_search_config(&self) -> aqiro_core::SearchConfig {
+        let mut cfg = self.config.search.clone();
+        for p in &self.config.intelli.indexed_directories {
+            if !cfg.indexed_directories.contains(p) {
+                cfg.indexed_directories.push(p.clone());
+            }
+        }
+        cfg
     }
 
     fn effective_appearance_config(&self) -> AppearanceConfig {
@@ -565,8 +903,15 @@ impl LauncherApp {
                 if self.config.appearance.active_theme_id != id {
                     self.config.appearance.previous_theme_id =
                         Some(self.config.appearance.active_theme_id.clone());
-                    self.config.appearance.active_theme_id = id;
+                    self.config.appearance.active_theme_id = id.clone();
                 }
+                self.config.appearance.border_radius = self
+                    .theme_manager
+                    .registry
+                    .get(&id)
+                    .signature_tokens()
+                    .effect
+                    .corner_radius;
                 self.theme_studio_ui.preview_theme_id = None;
                 self.onboarding_state.preview_theme_id = None;
                 self.theme_manager.invalidate_derived_cache();
@@ -582,8 +927,15 @@ impl LauncherApp {
             ThemeStudioCommand::RestorePreviousTheme => {
                 if let Some(prev) = self.config.appearance.previous_theme_id.take() {
                     let cur = self.config.appearance.active_theme_id.clone();
-                    self.config.appearance.active_theme_id = prev;
+                    self.config.appearance.active_theme_id = prev.clone();
                     self.config.appearance.previous_theme_id = Some(cur);
+                    self.config.appearance.border_radius = self
+                        .theme_manager
+                        .registry
+                        .get(&prev)
+                        .signature_tokens()
+                        .effect
+                        .corner_radius;
                     self.theme_studio_ui.preview_theme_id = None;
                     self.theme_manager.invalidate_derived_cache();
                     self.effects_applied = false;
@@ -595,6 +947,8 @@ impl LauncherApp {
                 self.config.appearance = AppearanceConfig::default();
                 self.theme_studio_ui.preview_theme_id = None;
                 self.theme_studio_ui.pending_snapshot = None;
+                self.theme_studio_ui.background_image_input.clear();
+                self.background_wallpaper = None;
                 self.active_extracted_palette = None;
                 self.theme_manager.invalidate_derived_cache();
                 self.sync_wallpaper_watcher(ctx);
@@ -642,14 +996,60 @@ impl LauncherApp {
                 self.theme_manager.invalidate_derived_cache();
                 self.refresh_wallpaper_palette(ctx, false);
             }
-            ThemeStudioCommand::LoadManualWallpaper(raw_path) => {
-                let p = PathBuf::from(raw_path.trim());
+            ThemeStudioCommand::BrowseManualWallpaper => {
+                self.begin_picker_launch(
+                    ctx,
+                    PendingPicker::Image(PendingImageTarget::AdaptivePalette),
+                );
+            }
+            ThemeStudioCommand::BrowseBackgroundImage => {
+                self.begin_picker_launch(
+                    ctx,
+                    PendingPicker::Image(PendingImageTarget::LauncherBackground),
+                );
+            }
+            ThemeStudioCommand::SetBackgroundImage(raw_path) => {
+                let p = normalize_manual_image_path(&raw_path);
                 if !p.is_file() {
-                    self.theme_studio_ui.adaptive_status =
-                        format!("Wallpaper file not found: {}", p.display());
-                    self.theme_studio_ui.feedback =
-                        Some((false, "Manual wallpaper file does not exist.".to_string()));
+                    let msg = format!(
+                        "Background image not found: {} (check path or use Browse).",
+                        p.display()
+                    );
+                    self.theme_studio_ui.feedback = Some((false, msg.clone()));
+                    self.set_status(msg);
                 } else {
+                    self.theme_studio_ui.background_image_input = p.display().to_string();
+                    self.config.appearance.background_image_path = Some(p);
+                    self.sync_background_wallpaper_texture(ctx);
+                    let _ = self.config.save();
+                    if self.background_wallpaper.is_some() {
+                        self.set_status("Applied background wallpaper");
+                    } else {
+                        self.set_status("Could not decode image file");
+                    }
+                }
+            }
+            ThemeStudioCommand::ClearBackgroundImage => {
+                self.config.appearance.background_image_path = None;
+                self.theme_studio_ui.background_image_input.clear();
+                self.background_wallpaper = None;
+                let _ = self.config.save();
+                self.set_status("Cleared background wallpaper");
+            }
+            ThemeStudioCommand::BackgroundImageChanged => {
+                let _ = self.config.save();
+            }
+            ThemeStudioCommand::LoadManualWallpaper(raw_path) => {
+                let p = normalize_manual_image_path(&raw_path);
+                if !p.is_file() {
+                    let msg = format!(
+                        "Image file not found: {} (check path or use Browse).",
+                        p.display()
+                    );
+                    self.theme_studio_ui.adaptive_status = msg.clone();
+                    self.theme_studio_ui.feedback = Some((false, msg));
+                } else {
+                    self.theme_studio_ui.manual_image_input = p.display().to_string();
                     self.config.appearance.adaptive.source = AdaptiveSource::ManualImage;
                     self.config.appearance.adaptive.mode = AdaptiveMode::ManualWallpaper;
                     self.config.appearance.adaptive.manual_wallpaper_path = Some(p);
@@ -838,15 +1238,33 @@ impl LauncherApp {
         if models.is_empty() {
             return;
         }
+        let has_llama = provider == AiProviderKind::Groq
+            && models
+                .iter()
+                .any(|m| m.id.to_ascii_lowercase().contains("llama"));
         let selected = match provider {
             AiProviderKind::Groq => &mut self.config.ai.groq.preferred_model,
             AiProviderKind::Ollama => &mut self.config.ai.ollama.preferred_model,
         };
-        let still_exists = selected
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty() && models.iter().any(|m| m.id == s));
+        let is_legacy_allam = provider == AiProviderKind::Groq
+            && has_llama
+            && selected
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("allam-2-7b"));
+        let still_exists = !is_legacy_allam
+            && selected
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty() && models.iter().any(|m| m.id == s));
         if !still_exists {
-            *selected = Some(models[0].id.clone());
+            let preferred = if provider == AiProviderKind::Groq {
+                models
+                    .iter()
+                    .find(|m| m.id.to_ascii_lowercase().contains("llama"))
+                    .unwrap_or(&models[0])
+            } else {
+                &models[0]
+            };
+            *selected = Some(preferred.id.clone());
             let _ = self.config.save();
         }
     }
@@ -1307,6 +1725,17 @@ impl LauncherApp {
                 ),
             );
         }
+        if shortcuts_conflict(next_t, &self.config.hotkeys.toggle_intelli)
+            || shortcuts_conflict(prev_t, &self.config.hotkeys.toggle_intelli)
+        {
+            return (
+                false,
+                format!(
+                    "Mode shortcuts cannot conflict with the Intelli Search shortcut ({}).",
+                    self.config.hotkeys.toggle_intelli
+                ),
+            );
+        }
 
         let next_norm = normalize_shortcut_spec(next_t).unwrap_or_else(|_| next_t.to_string());
         let prev_norm = normalize_shortcut_spec(prev_t).unwrap_or_else(|_| prev_t.to_string());
@@ -1340,11 +1769,9 @@ impl LauncherApp {
         }
         if shortcuts_conflict(trimmed, &self.config.hotkeys.next_mode)
             || shortcuts_conflict(trimmed, &self.config.hotkeys.prev_mode)
+            || shortcuts_conflict(trimmed, &self.config.hotkeys.toggle_intelli)
         {
-            return (
-                false,
-                "Conflicts with an AQIRO mode-switching shortcut.".to_string(),
-            );
+            return (false, "Conflicts with another AQIRO shortcut.".to_string());
         }
 
         // Drop the previous hotkey registration before registering the new one so
@@ -1365,6 +1792,30 @@ impl LauncherApp {
                 (false, format!("Could not register \"{trimmed}\": {err}"))
             }
         }
+    }
+
+    fn apply_intelli_shortcut(&mut self, spec: &str) -> (bool, String) {
+        let trimmed = spec.trim();
+        if let Err(err) = parse_hotkey_string(trimmed) {
+            return (false, format!("Invalid Intelli Search shortcut: {err}"));
+        }
+        if [
+            &self.config.hotkeys.toggle_launcher,
+            &self.config.hotkeys.next_mode,
+            &self.config.hotkeys.prev_mode,
+        ]
+        .into_iter()
+        .any(|existing| shortcuts_conflict(trimmed, existing))
+        {
+            return (
+                false,
+                "Intelli Search shortcut conflicts with another AQIRO shortcut.".to_string(),
+            );
+        }
+        let normalized = normalize_shortcut_spec(trimmed).unwrap_or_else(|_| trimmed.to_string());
+        self.config.hotkeys.toggle_intelli = normalized.clone();
+        let _ = self.config.save();
+        (true, format!("Intelli Search shortcut set to {normalized}"))
     }
 
     fn finish_onboarding(&mut self, ctx: &egui::Context) {
@@ -1394,12 +1845,23 @@ impl LauncherApp {
         }
         if self.config.search.enable_file_provider {
             self.file_index.spawn_rebuild(self.config.search.clone());
+            let watch_cfg = self.watch_search_config();
             if let Some(w) = &self.file_watcher {
-                w.reconfigure(&self.config.search.indexed_directories);
+                w.reconfigure(&watch_cfg);
             } else {
-                self.file_watcher =
-                    LiveFileWatcher::start(self.file_index.clone(), self.config.search.clone());
+                self.file_watcher = LiveFileWatcher::start_with_intelli(
+                    self.file_index.clone(),
+                    watch_cfg,
+                    Some(self.intelli_worker.clone()),
+                );
             }
+        }
+        self.intelli_worker
+            .update_config(self.config.search.clone(), self.config.intelli.clone());
+        if self.config.intelli.background_indexing_enabled
+            && !self.config.intelli.indexed_directories.is_empty()
+        {
+            self.intelli_worker.request_scan();
         }
 
         self.brand_assets.release_onboarding_bg();
@@ -1413,6 +1875,14 @@ impl LauncherApp {
             self.config.layout.window_width,
             self.config.layout.window_height,
         )));
+        if self.config.updates.automatic_update_checks
+            && UpdateChecker::should_auto_check(
+                &self.config.updates,
+                chrono::Utc::now().timestamp(),
+            )
+        {
+            self.spawn_update_check(false, Duration::from_secs(3));
+        }
         if self.active_mode == SearchMode::Default {
             self.dispatch_search();
         } else if self.active_mode == SearchMode::Ai {
@@ -1639,7 +2109,241 @@ impl LauncherApp {
             theme_updated = true;
         }
 
+        let mut pending_manual_picks: Vec<(PendingImageTarget, PathBuf)> = Vec::new();
+        let mut image_picker_closed = false;
+        while let Ok((target, picked)) = self.image_pick_rx.try_recv() {
+            match target {
+                PendingImageTarget::AdaptivePalette => {
+                    self.theme_studio_ui.adaptive_browsing = false;
+                }
+                PendingImageTarget::LauncherBackground => {
+                    self.theme_studio_ui.background_image_browsing = false;
+                }
+            }
+            image_picker_closed = true;
+            theme_updated = true;
+            if let Some(p) = picked {
+                pending_manual_picks.push((target, p));
+            }
+        }
+        if image_picker_closed {
+            self.restore_window_level_if_idle(ctx);
+        }
+        for (target, p) in pending_manual_picks {
+            let cmd = match target {
+                PendingImageTarget::AdaptivePalette => {
+                    ThemeStudioCommand::LoadManualWallpaper(p.display().to_string())
+                }
+                PendingImageTarget::LauncherBackground => {
+                    ThemeStudioCommand::SetBackgroundImage(p.display().to_string())
+                }
+            };
+            self.handle_theme_studio_command(ctx, cmd);
+        }
+
+        let mut picked_folders = Vec::new();
+        let mut folder_picker_closed = false;
+        while let Ok((target, opt_path)) = self.folder_pick_rx.try_recv() {
+            self.folder_browsing = false;
+            folder_picker_closed = true;
+            if let Some(path) = opt_path {
+                picked_folders.push((target, path));
+            }
+            ctx.request_repaint();
+        }
+        if folder_picker_closed {
+            self.restore_window_level_if_idle(ctx);
+        }
+        if !picked_folders.is_empty() {
+            let mut added = false;
+            let mut added_to_intelli = false;
+            let mut added_to_exclusions = false;
+            let mut already_present = false;
+            let mut invalid = false;
+            for (target, path) in picked_folders {
+                if !path.is_dir() {
+                    invalid = true;
+                    continue;
+                }
+                match target {
+                    FolderPickerTarget::IntelliSearch => {
+                        if !self.config.intelli.indexed_directories.contains(&path) {
+                            self.config.intelli.indexed_directories.push(path);
+                            self.config.intelli.enabled = true;
+                            added = true;
+                            added_to_intelli = true;
+                        } else {
+                            already_present = true;
+                        }
+                    }
+                    FolderPickerTarget::SearchIndex => {
+                        if !self.config.search.indexed_directories.contains(&path) {
+                            self.config.search.indexed_directories.push(path);
+                            added = true;
+                        } else {
+                            already_present = true;
+                        }
+                    }
+                    FolderPickerTarget::SearchExclusion => {
+                        if !self.config.search.excluded_paths.contains(&path) {
+                            self.config.search.excluded_paths.push(path);
+                            added = true;
+                            added_to_exclusions = true;
+                        } else {
+                            already_present = true;
+                        }
+                    }
+                }
+            }
+            if added {
+                let _ = self.config.save();
+                self.sync_after_settings_edit(ctx);
+                self.set_status(if added_to_exclusions {
+                    "Added folder exclusion"
+                } else if added_to_intelli {
+                    "Added folder to Intelli Search"
+                } else {
+                    "Added folder to search index"
+                });
+            } else if already_present {
+                self.set_status("Folder is already indexed");
+            } else if invalid {
+                self.set_status("Selected path is not an accessible folder");
+            }
+        }
+
         if ai_updated || theme_updated {
+            ctx.request_repaint();
+        }
+
+        let mut clip_updated = false;
+        while let Ok(ev) = self.clipboard_rx.try_recv() {
+            clip_updated = true;
+            match ev {
+                ClipboardEvent::Captured(_) | ClipboardEvent::HistoryChanged => {
+                    self.reload_clipboard_entries();
+                }
+                ClipboardEvent::PasteCompleted { detail, .. } => {
+                    self.set_status(detail);
+                }
+                ClipboardEvent::Error(err) => {
+                    self.set_status(format!("Clipboard error: {err}"));
+                }
+            }
+        }
+        while let Ok((entry_id, elapsed_ms, res)) = self.ocr_rx.try_recv() {
+            clip_updated = true;
+            if self.ocr_busy_id == Some(entry_id) {
+                self.ocr_busy_id = None;
+            }
+            match res {
+                Ok(text) => {
+                    let _ = self.clipboard_store.set_extracted_text(entry_id, &text);
+                    self.reload_clipboard_entries();
+                    self.ocr_last_elapsed_ms = Some((entry_id, elapsed_ms));
+                    if text.trim().is_empty() {
+                        self.set_status(format!("OCR complete ({elapsed_ms} ms) — no text found"));
+                    } else {
+                        self.set_status(format!("Extracted text ({elapsed_ms} ms)"));
+                    }
+                }
+                Err(err) => {
+                    self.set_status(format!("OCR failed: {err}"));
+                }
+            }
+        }
+        if clip_updated {
+            ctx.request_repaint();
+        }
+
+        let mut update_events = Vec::new();
+        while let Ok(ev) = self.update_rx.try_recv() {
+            update_events.push(ev);
+        }
+        if !update_events.is_empty() {
+            for ev in update_events {
+                match ev {
+                    UpdateEvent::CheckCompleted {
+                        manual,
+                        checked_at,
+                        res,
+                    } => {
+                        self.update_state.checking = false;
+                        self.config.updates.last_update_check = Some(checked_at);
+                        match *res {
+                            Ok(outcome) => {
+                                self.config.updates.last_successful_update_check = Some(checked_at);
+                                self.update_state.last_error = None;
+                                if let Some(rel) = outcome.latest_release {
+                                    self.update_state.latest_release = Some(rel);
+                                }
+                                let _ = self.config.save();
+                                if let Some(notif) = outcome.notification {
+                                    let already_shown_session = !manual
+                                        && self.update_state.session_notified_version.as_deref()
+                                            == Some(notif.available_version.as_str());
+                                    if !already_shown_session {
+                                        self.update_state.session_notified_version =
+                                            Some(notif.available_version.clone());
+                                        self.update_state.active_notification = Some(notif.clone());
+                                        self.update_state.show_available_modal = !manual;
+                                        if self.config.updates.effective_automatic_downloads()
+                                            && notif.recommended_asset.is_some()
+                                            && matches!(
+                                                self.update_state.download_state,
+                                                UpdateDownloadState::Idle
+                                                    | UpdateDownloadState::Failed(_)
+                                            )
+                                        {
+                                            self.start_update_download(&notif);
+                                        }
+                                    }
+                                } else {
+                                    self.update_state.active_notification = None;
+                                    if manual {
+                                        self.set_status("AQIRO is up to date");
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let _ = self.config.save();
+                                self.update_state.last_error = Some(err.clone());
+                                if manual {
+                                    self.set_status(format!("Update check failed: {err}"));
+                                }
+                            }
+                        }
+                    }
+                    UpdateEvent::DownloadProgress { version, progress } => {
+                        self.update_state.download_state = UpdateDownloadState::Downloading {
+                            version,
+                            downloaded_bytes: progress.downloaded_bytes,
+                            total_bytes: progress.total_bytes,
+                        };
+                    }
+                    UpdateEvent::DownloadFinished { version, res } => {
+                        self.update_download_cancel = None;
+                        match res {
+                            Ok(dl) => {
+                                self.update_state.download_state =
+                                    UpdateDownloadState::ReadyToInstall {
+                                        version: version.clone(),
+                                        installer_path: dl.path,
+                                        sha256: dl.sha256,
+                                    };
+                                self.set_status(format!(
+                                    "AQIRO v{version} installer downloaded and checksum verified"
+                                ));
+                            }
+                            Err(err) => {
+                                self.update_state.download_state =
+                                    UpdateDownloadState::Failed(err.clone());
+                                self.set_status(format!("Update download failed: {err}"));
+                            }
+                        }
+                    }
+                }
+            }
             ctx.request_repaint();
         }
 
@@ -1730,6 +2434,134 @@ impl LauncherApp {
             }
         }
     }
+
+    fn sync_after_settings_edit(&mut self, _ctx: &egui::Context) {
+        let cur_snapshot = (
+            self.config.search.indexed_directories.clone(),
+            self.config.search.excluded_directories.clone(),
+            self.config.search.excluded_paths.clone(),
+            self.config.search.max_index_depth,
+            self.config.search.enable_file_provider,
+        );
+        if cur_snapshot != self.applied_index_snapshot {
+            self.applied_index_snapshot = cur_snapshot;
+            if self.config.search.enable_file_provider {
+                self.file_index.spawn_rebuild(self.config.search.clone());
+                let watch_cfg = self.watch_search_config();
+                if let Some(w) = &self.file_watcher {
+                    w.reconfigure(&watch_cfg);
+                } else {
+                    self.file_watcher = LiveFileWatcher::start_with_intelli(
+                        self.file_index.clone(),
+                        watch_cfg,
+                        Some(self.intelli_worker.clone()),
+                    );
+                }
+            } else {
+                self.file_watcher = None;
+            }
+            self.intelli_worker
+                .update_config(self.config.search.clone(), self.config.intelli.clone());
+        }
+        if self.config.intelli != self.applied_intelli_config {
+            self.applied_intelli_config = self.config.intelli.clone();
+            if self.config.search.enable_file_provider {
+                let watch_cfg = self.watch_search_config();
+                if let Some(w) = &self.file_watcher {
+                    w.reconfigure(&watch_cfg);
+                }
+            }
+            self.intelli_worker
+                .update_config(self.config.search.clone(), self.config.intelli.clone());
+        }
+        if self.config.search.enable_app_provider && self.app_provider.count() == 0 {
+            self.app_provider.spawn_refresh();
+        }
+        if self.config.default_search_mode != self.applied_default_mode {
+            self.applied_default_mode = self.config.default_search_mode;
+            self.active_mode = self.config.default_search_mode;
+        }
+        if self.config.ai.web_grounding.enabled_by_default != self.applied_web_grounding_default {
+            self.applied_web_grounding_default = self.config.ai.web_grounding.enabled_by_default;
+            self.ai_web_search = self.config.ai.web_grounding.enabled_by_default;
+        }
+        self.clipboard_service.update_config(
+            self.config.clipboard.enabled,
+            self.config.clipboard.capture_images,
+            self.config.clipboard.max_history_items,
+        );
+        self.active_engine = self.config.web_search.default_engine;
+        if self.active_mode == SearchMode::Default {
+            self.dispatch_search();
+        }
+    }
+
+    fn reload_clipboard_entries(&mut self) {
+        if let Ok(entries) = self
+            .clipboard_store
+            .list_recent(self.config.clipboard.max_history_items)
+        {
+            self.clipboard_entries = entries;
+        }
+    }
+
+    fn paste_clipboard_entry(&mut self, ctx: &egui::Context, id: i64) {
+        let Some(entry) = self.clipboard_entries.iter().find(|e| e.id == id).cloned() else {
+            return;
+        };
+        let _ = self.clipboard_store.mark_used(id);
+        self.reload_clipboard_entries();
+        let auto_paste = self.config.clipboard.auto_paste_on_select;
+        if auto_paste {
+            self.set_visible(ctx, false);
+        }
+        match entry.kind {
+            ClipboardEntryKind::Text => {
+                if let Some(txt) = entry.text_content {
+                    self.clipboard_service
+                        .paste_text_to_active_input(txt, auto_paste);
+                }
+            }
+            ClipboardEntryKind::Image => {
+                if let Some(path) = entry.image_path {
+                    self.clipboard_service
+                        .paste_image_to_active_input(path, auto_paste);
+                }
+            }
+        }
+    }
+
+    fn paste_text_to_active(&mut self, ctx: &egui::Context, text: String) {
+        let auto_paste = self.config.clipboard.auto_paste_on_select;
+        if auto_paste {
+            self.set_visible(ctx, false);
+        }
+        self.clipboard_service
+            .paste_text_to_active_input(text, auto_paste);
+    }
+
+    fn start_ocr_extraction(&mut self, id: i64) {
+        let Some(entry) = self.clipboard_entries.iter().find(|e| e.id == id).cloned() else {
+            return;
+        };
+        if entry.kind != ClipboardEntryKind::Image {
+            return;
+        }
+        let Some(path) = entry.image_path else {
+            self.set_status("Screenshot file missing on disk");
+            return;
+        };
+        self.ocr_busy_id = Some(id);
+        let tx = self.ocr_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("aqiro-ocr-extract".to_string())
+            .spawn(move || {
+                let res = OcrService::extract_text_from_path(&path);
+                let elapsed = res.as_ref().map(|o| o.elapsed_ms).unwrap_or(0);
+                let payload = res.map(|o| o.text);
+                let _ = tx.send((id, elapsed, payload));
+            });
+    }
 }
 
 impl eframe::App for LauncherApp {
@@ -1740,12 +2572,47 @@ impl eframe::App for LauncherApp {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_background_events(ctx);
 
+        // Support dragging a wallpaper image onto Settings -> Appearance
+        if self.screen == ActiveScreen::Settings && self.settings_tab == SettingsTab::Appearance {
+            let dropped_img = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path())
+                    .find(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.to_ascii_lowercase())
+                            .is_some_and(|e| {
+                                matches!(e.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp")
+                            })
+                    })
+                    .map(|p| p.to_path_buf())
+            });
+            if let Some(img_path) = dropped_img {
+                self.handle_theme_studio_command(
+                    ctx,
+                    ThemeStudioCommand::LoadManualWallpaper(img_path.display().to_string()),
+                );
+            }
+        }
+
         // Wake up periodically for hotkey/tray/IPC events even while window is hidden;
         // stream AI responses or animate theme transitions smoothly at ~60Hz while active.
-        if self.ai_state.is_streaming() || self.ai_state.models_loading || self.theme_anim_active {
+        if self.is_visible
+            && (self.ai_state.is_streaming()
+                || self.ai_state.models_loading
+                || self.theme_anim_active
+                || self.ocr_busy_id.is_some()
+                || self.update_state.checking
+                || matches!(
+                    self.update_state.download_state,
+                    UpdateDownloadState::Downloading { .. }
+                ))
+        {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else {
-            ctx.request_repaint_after(Duration::from_millis(100));
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
 
         if let Some(deadline) = self.debounce_deadline
@@ -1787,6 +2654,12 @@ impl eframe::App for LauncherApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if !self.is_visible {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |_| {});
+            return;
+        }
         let ctx = ui.ctx().clone();
         let system_is_dark = ctx.system_theme() == Some(egui::Theme::Dark);
         let palette = self.build_current_palette(&ctx);
@@ -1810,6 +2683,9 @@ impl eframe::App for LauncherApp {
                 if self.capturing_settings_shortcut.is_some() {
                     self.capturing_settings_shortcut = None;
                 } else {
+                    self.sync_after_settings_edit(&ctx);
+                    let _ = self.config.save();
+                    self.effects_applied = false;
                     self.screen = ActiveScreen::Launcher;
                     self.request_focus_input = true;
                 }
@@ -1843,21 +2719,12 @@ impl eframe::App for LauncherApp {
             self.config.layout.remembered_y = Some(outer.min.y);
         }
 
-        let open_anim = if self.config.appearance.show_animations {
-            ctx.animate_bool_responsive(egui::Id::unique("launcher_open_anim"), self.is_visible)
-        } else if self.is_visible {
-            1.0
-        } else {
-            0.0
-        };
-
-        let frame_bg = palette.canvas.gamma_multiply(open_anim.max(0.05));
         let shadow = Shadow::NONE;
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(frame_bg)
+                    .fill(palette.canvas)
                     .stroke(palette.hairline_stroke())
                     .corner_radius(palette.panel_radius)
                     .shadow(shadow)
@@ -1911,6 +2778,10 @@ impl eframe::App for LauncherApp {
                                     let feedback = self.apply_hotkey_setting(&spec);
                                     self.onboarding_state.shortcut_feedback = Some(feedback);
                                 }
+                                OnboardingCommand::ApplyIntelliShortcut(spec) => {
+                                    let feedback = self.apply_intelli_shortcut(&spec);
+                                    self.onboarding_state.mode_shortcut_feedback = Some(feedback);
+                                }
                                 OnboardingCommand::RestoreDefaultHotkey => {
                                     let feedback = self.apply_hotkey_setting("Alt+Space");
                                     self.onboarding_state.shortcut_feedback = Some(feedback);
@@ -1924,8 +2795,17 @@ impl eframe::App for LauncherApp {
                                     self.onboarding_state.mode_shortcut_feedback = Some(feedback);
                                 }
                                 OnboardingCommand::RestoreDefaultModeShortcuts => {
+                                    let intelli_feedback =
+                                        self.apply_intelli_shortcut("Ctrl+Shift+I");
                                     let feedback =
                                         self.apply_mode_shortcuts("Alt+Right", "Alt+Left");
+                                    let feedback = if feedback.0 && !intelli_feedback.0 {
+                                        intelli_feedback
+                                    } else if feedback.0 {
+                                        (true, "Restored default mode and Intelli shortcuts.".to_string())
+                                    } else {
+                                        feedback
+                                    };
                                     self.onboarding_state.mode_shortcut_feedback = Some(feedback);
                                 }
                                 OnboardingCommand::SaveGroqKey(val) => {
@@ -1953,6 +2833,15 @@ impl eframe::App for LauncherApp {
                                 }
                                 OnboardingCommand::OpenUrl(url) => {
                                     self.open_external_url(&ctx, url);
+                                }
+                                OnboardingCommand::BrowseIntelliFolder => {
+                                    self.spawn_folder_picker(&ctx, FolderPickerTarget::IntelliSearch);
+                                }
+                                OnboardingCommand::BrowseSearchFolder => {
+                                    self.spawn_folder_picker(&ctx, FolderPickerTarget::SearchIndex);
+                                }
+                                OnboardingCommand::BrowseExcludeFolder => {
+                                    self.spawn_folder_picker(&ctx, FolderPickerTarget::SearchExclusion);
                                 }
                                 OnboardingCommand::SelectTheme(id) => {
                                     self.handle_theme_studio_command(
@@ -1999,6 +2888,11 @@ impl eframe::App for LauncherApp {
                             .theme_manager
                             .active_definition(&self.config.appearance)
                             .default_pattern;
+                        let intelli_stats = if self.config.intelli.enabled {
+                            Some(self.intelli_worker.stats_snapshot())
+                        } else {
+                            None
+                        };
                         let mut view_state = LauncherViewState {
                             active_mode: self.active_mode,
                             active_engine: self.active_engine,
@@ -2012,6 +2906,7 @@ impl eframe::App for LauncherApp {
                             ai_state: &self.ai_state,
                             next_mode_shortcut: &self.config.hotkeys.next_mode,
                             prev_mode_shortcut: &self.config.hotkeys.prev_mode,
+                            intelli_shortcut: &self.config.hotkeys.toggle_intelli,
                             reduced_motion,
                             pattern_cfg: &self.config.appearance.pattern,
                             theme_default_pattern: theme_def_pattern,
@@ -2034,10 +2929,30 @@ impl eframe::App for LauncherApp {
                             hotkey_badge: &hotkey_badge,
                             status_banner: banner,
                             request_focus_input: &mut self.request_focus_input,
+                            intelli_search_enabled: self.config.intelli.enabled,
+                            intelli_stats: intelli_stats.as_ref(),
                             preview_cache_path: &mut self.preview_cache_path,
                             preview_cache_text: &mut self.preview_cache_text,
+                            preview_cache_image: &mut self.preview_cache_image,
                             app_icons: &self.app_icons,
                             brand_assets: &mut self.brand_assets,
+                            clipboard: ClipboardUiState {
+                                entries: &self.clipboard_entries,
+                                filter: &mut self.clipboard_filter,
+                                selected_index: &mut self.clipboard_selected_index,
+                                ocr_busy_id: self.ocr_busy_id,
+                                ocr_last_elapsed_ms: self.ocr_last_elapsed_ms,
+                                thumbnails: &mut self.clipboard_thumbnails,
+                            },
+                            update_state: &self.update_state,
+                            background_image: self
+                                .background_wallpaper
+                                .as_ref()
+                                .map(|(_, tex)| tex),
+                            background_image_opacity: self
+                                .config
+                                .appearance
+                                .background_image_opacity,
                         };
 
                         let cmds = render_launcher_view(ui, &palette, &mut view_state);
@@ -2070,6 +2985,10 @@ impl eframe::App for LauncherApp {
                                             let p = self.config.ai.provider;
                                             self.ensure_models_loaded(p, false);
                                         }
+                                        SearchMode::Clipboard => {
+                                            self.clipboard_service.poll_now();
+                                            self.reload_clipboard_entries();
+                                        }
                                     }
                                 }
                                 LauncherUiCommand::EngineSelected(engine) => {
@@ -2095,6 +3014,27 @@ impl eframe::App for LauncherApp {
                                 LauncherUiCommand::ToggleAiWebSearch(enabled) => {
                                     self.ai_web_search = enabled;
                                     self.request_focus_input = true;
+                                }
+                                LauncherUiCommand::ToggleIntelliSearch(enabled) => {
+                                    self.config.intelli.enabled = enabled;
+                                    self.applied_intelli_config = self.config.intelli.clone();
+                                    let _ = self.config.save();
+                                    self.selected_index = 0;
+                                    self.request_focus_input = true;
+                                    if enabled {
+                                        if self.config.intelli.indexed_directories.is_empty() {
+                                            self.set_status(
+                                                "Select Intelli folders in Settings -> Search",
+                                            );
+                                        } else if self.config.intelli.background_indexing_enabled {
+                                            let snap = self.intelli_worker.stats_snapshot();
+                                            if snap.total_indexed_documents == 0 && !snap.is_paused
+                                            {
+                                                self.intelli_worker.request_scan();
+                                            }
+                                        }
+                                    }
+                                    self.dispatch_search();
                                 }
                                 LauncherUiCommand::RefreshAiModels => {
                                     let p = self.config.ai.provider;
@@ -2123,8 +3063,57 @@ impl eframe::App for LauncherApp {
                                     self.request_focus_input = true;
                                     self.set_status("Cleared AI session");
                                 }
+                                LauncherUiCommand::ClipboardFilterSelected(filter) => {
+                                    self.clipboard_filter = filter;
+                                    self.clipboard_selected_index = 0;
+                                    self.request_focus_input = true;
+                                }
+                                LauncherUiCommand::ClipboardPasteItem(id) => {
+                                    self.paste_clipboard_entry(&ctx, id);
+                                }
+                                LauncherUiCommand::ClipboardPasteText(text) => {
+                                    self.paste_text_to_active(&ctx, text);
+                                }
+                                LauncherUiCommand::ClipboardExtractText(id) => {
+                                    self.start_ocr_extraction(id);
+                                }
+                                LauncherUiCommand::ClipboardTogglePin(id) => {
+                                    if let Some(cur) =
+                                        self.clipboard_entries.iter().find(|e| e.id == id)
+                                    {
+                                        let next_pin = !cur.pinned;
+                                        let _ = self.clipboard_store.set_pinned(id, next_pin);
+                                        self.reload_clipboard_entries();
+                                        self.set_status(if next_pin {
+                                            "Pinned clipboard item"
+                                        } else {
+                                            "Unpinned clipboard item"
+                                        });
+                                    }
+                                }
+                                LauncherUiCommand::ClipboardDeleteItem(id) => {
+                                    let _ = self.clipboard_store.delete(id);
+                                    self.clipboard_thumbnails.remove(&id);
+                                    self.reload_clipboard_entries();
+                                    self.set_status("Removed clipboard item");
+                                }
+                                LauncherUiCommand::ClipboardClearUnpinned => {
+                                    let _ = self.clipboard_store.clear_unpinned();
+                                    self.clipboard_thumbnails.clear();
+                                    self.clipboard_selected_index = 0;
+                                    self.reload_clipboard_entries();
+                                    self.set_status("Cleared unpinned clipboard history");
+                                }
+                                LauncherUiCommand::ClipboardAskAi(text) => {
+                                    self.active_mode = SearchMode::Ai;
+                                    self.query = text;
+                                    self.request_focus_input = true;
+                                    let p = self.config.ai.provider;
+                                    self.ensure_models_loaded(p, false);
+                                }
                                 LauncherUiCommand::CopyText(text) => {
-                                    ctx.copy_text(text);
+                                    ctx.copy_text(text.clone());
+                                    self.clipboard_service.set_text_only(text);
                                     self.set_status("Copied to clipboard");
                                 }
                                 LauncherUiCommand::OpenUrl(url) => {
@@ -2164,18 +3153,41 @@ impl eframe::App for LauncherApp {
                                         self.set_visible(&ctx, false);
                                     }
                                 }
+                                LauncherUiCommand::UpdateAction(act) => {
+                                    self.handle_update_action(&ctx, act);
+                                }
                             }
                         }
                     }
                     ActiveScreen::Settings => {
+                        if self.settings_tab == SettingsTab::Ai && !self.ai_tab_autoloaded {
+                            self.ai_tab_autoloaded = true;
+                            if self.secrets_ui.groq_key_present
+                                && self.ai_state.groq_models.is_empty()
+                            {
+                                self.ensure_models_loaded(AiProviderKind::Groq, false);
+                            }
+                            if self.config.ai.provider == AiProviderKind::Ollama
+                                && self.ai_state.ollama_models.is_empty()
+                            {
+                                self.ensure_models_loaded(AiProviderKind::Ollama, false);
+                            }
+                        }
                         let stats = self.file_index.stats();
+                        let intelli_stats = self.intelli_worker.stats_snapshot();
+                        let intelli_models_available = self.intelli_worker.models_available();
                         let detail = self.hotkey_detail();
                         let mut settings_state = SettingsViewState {
                             config: &mut self.config,
                             tab: &mut self.settings_tab,
                             new_dir_input: &mut self.new_dir_input,
                             new_excl_input: &mut self.new_excl_input,
+                            new_intelli_dir_input: &mut self.new_intelli_dir_input,
+                            new_intelli_ext_input: &mut self.new_intelli_ext_input,
+                            confirm_rebuild_intelli: &mut self.confirm_rebuild_intelli,
                             index_stats: &stats,
+                            intelli_stats: Some(&intelli_stats),
+                            intelli_models_available,
                             apps_count: self.app_provider.count(),
                             hotkey_status: &detail,
                             mode_shortcut_status: self.mode_shortcut_status.as_ref(),
@@ -2187,17 +3199,19 @@ impl eframe::App for LauncherApp {
                             theme_registry: &self.theme_manager.registry,
                             theme_studio: &mut self.theme_studio_ui,
                             system_is_dark,
+                            update_state: &self.update_state,
                         };
                         let cmds = render_settings_view(ui, &palette, &mut settings_state);
                         for cmd in cmds {
                             match cmd {
                                 SettingsCommand::Close => {
                                     self.capturing_settings_shortcut = None;
+                                    self.sync_after_settings_edit(&ctx);
                                     self.screen = ActiveScreen::Launcher;
                                     self.request_focus_input = true;
                                 }
                                 SettingsCommand::SaveConfig => {
-                                    self.active_engine = self.config.web_search.default_engine;
+                                    self.sync_after_settings_edit(&ctx);
                                     if let Err(err) = self.config.save() {
                                         self.set_status(format!("Failed to save config: {err}"));
                                     } else {
@@ -2207,10 +3221,27 @@ impl eframe::App for LauncherApp {
                                 }
                                 SettingsCommand::ResetDefaults => {
                                     self.config = AppConfig::default();
+                                    self.config.onboarding.onboarding_completed = true;
                                     self.active_mode = self.config.default_search_mode;
                                     self.active_engine = self.config.web_search.default_engine;
                                     self.ai_web_search =
                                         self.config.ai.web_grounding.enabled_by_default;
+                                    self.applied_default_mode = self.config.default_search_mode;
+                                    self.applied_web_grounding_default =
+                                        self.config.ai.web_grounding.enabled_by_default;
+                                    self.active_extracted_palette = None;
+                                    self.theme_studio_ui.pending_snapshot = None;
+                                    self.theme_studio_ui.preview_theme_id = None;
+                                    self.theme_studio_ui.manual_image_input.clear();
+                                    self.theme_studio_ui.adaptive_status.clear();
+                                    self.theme_manager.invalidate_derived_cache();
+                                    self.sync_wallpaper_watcher(&ctx);
+                                    let _ = self.apply_hotkey_setting("Alt+Space");
+                                    let _ = self.apply_mode_shortcuts("Alt+Right", "Alt+Left");
+                                    let _ = set_launch_at_login(false);
+                                    self.startup_status_msg = None;
+                                    self.mode_shortcut_status = None;
+                                    self.sync_after_settings_edit(&ctx);
                                     let _ = self.config.save();
                                     self.effects_applied = false;
                                     self.set_status("Restored default settings");
@@ -2218,21 +3249,26 @@ impl eframe::App for LauncherApp {
                                 SettingsCommand::RebuildIndex => {
                                     self.app_provider.spawn_refresh();
                                     self.file_index.spawn_rebuild(self.config.search.clone());
+                                    let watch_cfg = self.watch_search_config();
                                     if let Some(w) = &self.file_watcher {
-                                        w.reconfigure(&self.config.search.indexed_directories);
+                                        w.reconfigure(&watch_cfg);
                                     } else {
-                                        self.file_watcher = LiveFileWatcher::start(
+                                        self.file_watcher = LiveFileWatcher::start_with_intelli(
                                             self.file_index.clone(),
-                                            self.config.search.clone(),
+                                            watch_cfg,
+                                            Some(self.intelli_worker.clone()),
                                         );
                                     }
                                 }
-                                SettingsCommand::ReapplyHotkey => {
-                                    let spec = self.config.hotkeys.toggle_launcher.clone();
-                                    let (ok, msg) = self.apply_hotkey_setting(&spec);
-                                    if !ok {
-                                        self.set_status(msg);
-                                    }
+                                SettingsCommand::ApplyHotkey(spec) => {
+                                    let res = self.apply_hotkey_setting(&spec);
+                                    self.mode_shortcut_status = Some(res.clone());
+                                    self.set_status(res.1);
+                                }
+                                SettingsCommand::ApplyIntelliShortcut(spec) => {
+                                    let res = self.apply_intelli_shortcut(&spec);
+                                    self.mode_shortcut_status = Some(res.clone());
+                                    self.set_status(res.1);
                                 }
                                 SettingsCommand::ApplyModeShortcuts {
                                     next_mode,
@@ -2243,9 +3279,26 @@ impl eframe::App for LauncherApp {
                                     self.set_status(res.1);
                                 }
                                 SettingsCommand::RestoreDefaultShortcuts => {
-                                    let res = self.apply_mode_shortcuts("Alt+Right", "Alt+Left");
-                                    self.mode_shortcut_status = Some(res.clone());
-                                    self.set_status(res.1);
+                                    self.config.hotkeys.toggle_intelli = "Ctrl+Shift+I".to_string();
+                                    let _ = self.config.save();
+                                    let hk_res = self.apply_hotkey_setting("Alt+Space");
+                                    let mode_res = self.apply_mode_shortcuts("Alt+Right", "Alt+Left");
+                                    let intelli_res = self.apply_intelli_shortcut("Ctrl+Shift+I");
+                                    let combined = if hk_res.0 && mode_res.0 && intelli_res.0 {
+                                        (
+                                            true,
+                                            "Restored default shortcuts (Alt+Space, Alt+Left, Alt+Right, Ctrl+Shift+I)."
+                                                .to_string(),
+                                        )
+                                    } else if !hk_res.0 {
+                                        hk_res
+                                    } else if !mode_res.0 {
+                                        mode_res
+                                    } else {
+                                        intelli_res
+                                    };
+                                    self.mode_shortcut_status = Some(combined.clone());
+                                    self.set_status(combined.1);
                                 }
                                 SettingsCommand::InstallDesktopShortcut => {
                                     match install_desktop_shortcut_binding(
@@ -2320,11 +3373,58 @@ impl eframe::App for LauncherApp {
                                 SettingsCommand::ThemeStudio(sc) => {
                                     self.handle_theme_studio_command(&ctx, sc);
                                 }
+                                SettingsCommand::IntelliStartOrScan => {
+                                    self.intelli_worker.resume();
+                                    self.intelli_worker.request_scan();
+                                    self.set_status("Started Intelli Search background scan");
+                                }
+                                SettingsCommand::IntelliPause => {
+                                    self.intelli_worker.pause();
+                                    self.set_status("Paused Intelli Search indexing");
+                                }
+                                SettingsCommand::IntelliResume => {
+                                    self.intelli_worker.resume();
+                                    self.set_status("Resumed Intelli Search indexing");
+                                }
+                                SettingsCommand::IntelliRebuild => {
+                                    self.intelli_worker.rebuild();
+                                    self.set_status("Rebuilding Intelli Search index in background");
+                                }
+                                SettingsCommand::IntelliClearIndex => {
+                                    self.intelli_worker.clear_index();
+                                    self.set_status("Cleared Intelli Search index");
+                                }
+                                SettingsCommand::IntelliLoadModels => {
+                                    self.intelli_worker.load_models_now();
+                                    self.set_status("Loading local OCR & semantic models...");
+                                }
+                                SettingsCommand::IntelliUnloadModels => {
+                                    self.intelli_worker.unload_models_now();
+                                    trim_process_memory();
+                                    self.set_status("Unloaded local OCR & semantic models");
+                                }
+                                SettingsCommand::BrowseIntelliFolder => {
+                                    self.spawn_folder_picker(&ctx, FolderPickerTarget::IntelliSearch);
+                                }
+                                SettingsCommand::BrowseSearchFolder => {
+                                    self.spawn_folder_picker(&ctx, FolderPickerTarget::SearchIndex);
+                                }
+                                SettingsCommand::BrowseExcludeFolder => {
+                                    self.spawn_folder_picker(&ctx, FolderPickerTarget::SearchExclusion);
+                                }
+                                SettingsCommand::UpdateAction(act) => {
+                                    self.handle_update_action(&ctx, act);
+                                }
                             }
                         }
                     }
                 }
             });
+
+        let background_busy = self.is_important_background_task_active();
+        for act in render_update_modals(&ctx, &palette, &self.update_state, background_busy) {
+            self.handle_update_action(&ctx, act);
+        }
 
         // Confirmation overlay for destructive / elevated actions
         if let Some(pending) = &self.pending_confirm {
@@ -2407,4 +3507,277 @@ impl eframe::App for LauncherApp {
             }
         }
     }
+}
+
+impl LauncherApp {
+    fn sync_background_wallpaper_texture(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.config.appearance.background_image_path.clone() else {
+            self.background_wallpaper = None;
+            return;
+        };
+        if self
+            .background_wallpaper
+            .as_ref()
+            .is_some_and(|(cached, _)| cached == &target)
+        {
+            return;
+        }
+        self.background_wallpaper =
+            load_background_wallpaper_texture(ctx, &target).map(|tex| (target, tex));
+    }
+
+    fn is_important_background_task_active(&self) -> bool {
+        if self.ocr_busy_id.is_some() {
+            return true;
+        }
+        if self.config.intelli.enabled {
+            let stage = self.intelli_worker.stats_snapshot().stage;
+            return matches!(
+                stage,
+                IntelliIndexingStage::Discovering
+                    | IntelliIndexingStage::Extracting
+                    | IntelliIndexingStage::ProcessingOcr
+                    | IntelliIndexingStage::GeneratingEmbeddings
+                    | IntelliIndexingStage::UpdatingIndex
+            );
+        }
+        false
+    }
+
+    fn spawn_update_check(&mut self, manual: bool, delay: Duration) {
+        if self.update_state.checking {
+            return;
+        }
+        self.update_state.checking = true;
+        let prefs = self.config.updates.clone();
+        let cache_path = AppConfig::paths().update_cache_path();
+        let tx = self.update_tx.clone();
+        let now_unix = chrono::Utc::now().timestamp();
+
+        self.runtime.spawn(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let checker = UpdateChecker::new(env!("CARGO_PKG_VERSION"), GITHUB_OWNER, GITHUB_REPO);
+            let checked_at = chrono::Utc::now().timestamp().max(now_unix);
+            let res = checker
+                .check_for_updates(&prefs, manual, Some(&cache_path))
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(UpdateEvent::CheckCompleted {
+                manual,
+                checked_at,
+                res: Box::new(res),
+            });
+        });
+    }
+
+    fn start_update_download(&mut self, notif: &UpdateNotification) {
+        if !cfg!(windows) {
+            return;
+        }
+        let Some(asset) = notif.recommended_asset.clone() else {
+            return;
+        };
+        if matches!(
+            self.update_state.download_state,
+            UpdateDownloadState::Downloading { .. }
+        ) {
+            return;
+        }
+
+        let version = notif.available_version.clone();
+        let expected_sha = notif.expected_sha256.clone();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.update_download_cancel = Some(cancel_flag.clone());
+        self.update_state.download_state = UpdateDownloadState::Downloading {
+            version: version.clone(),
+            downloaded_bytes: 0,
+            total_bytes: (asset.size_bytes > 0).then_some(asset.size_bytes),
+        };
+
+        let tx = self.update_tx.clone();
+        let dest_dir = default_update_download_dir();
+        self.runtime.spawn(async move {
+            let downloader = UpdateDownloader::new();
+            let v_prog = version.clone();
+            let tx_prog = tx.clone();
+            let res = downloader
+                .download_verified(
+                    &asset,
+                    expected_sha.as_deref(),
+                    &dest_dir,
+                    &cancel_flag,
+                    move |progress| {
+                        let _ = tx_prog.send(UpdateEvent::DownloadProgress {
+                            version: v_prog.clone(),
+                            progress,
+                        });
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(UpdateEvent::DownloadFinished { version, res });
+        });
+    }
+
+    fn handle_update_action(&mut self, ctx: &egui::Context, action: UpdateUiAction) {
+        match action {
+            UpdateUiAction::CheckNow => {
+                self.spawn_update_check(true, Duration::ZERO);
+            }
+            UpdateUiAction::DownloadAndPromptInstall => {
+                if !cfg!(windows) {
+                    if let Some(notif) = &self.update_state.active_notification {
+                        let url = notif.release_page_url.clone();
+                        self.open_external_url(ctx, url);
+                    }
+                    return;
+                }
+                if matches!(
+                    self.update_state.download_state,
+                    UpdateDownloadState::ReadyToInstall { .. }
+                ) {
+                    self.update_state.confirm_install_modal = true;
+                    return;
+                }
+                if let Some(notif) = self.update_state.active_notification.clone() {
+                    if notif.recommended_asset.is_some() {
+                        self.start_update_download(&notif);
+                    } else {
+                        self.open_external_url(ctx, notif.release_page_url);
+                    }
+                }
+            }
+            UpdateUiAction::PromptLaunchDownloadedInstaller => {
+                if matches!(
+                    self.update_state.download_state,
+                    UpdateDownloadState::ReadyToInstall { .. }
+                ) {
+                    self.update_state.show_available_modal = false;
+                    self.update_state.confirm_install_modal = true;
+                }
+            }
+            UpdateUiAction::CancelDownload => {
+                if let Some(flag) = &self.update_download_cancel {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                self.update_download_cancel = None;
+                self.update_state.download_state = UpdateDownloadState::Idle;
+                self.set_status("Cancelled update download");
+            }
+            UpdateUiAction::ConfirmQuitAndLaunchInstaller => {
+                if let UpdateDownloadState::ReadyToInstall {
+                    installer_path,
+                    sha256,
+                    ..
+                } = &self.update_state.download_state
+                {
+                    if let Err(err) =
+                        verify_downloaded_installer(installer_path, None, Some(sha256), true)
+                    {
+                        self.update_state.confirm_install_modal = false;
+                        self.update_state.download_state =
+                            UpdateDownloadState::Failed(err.to_string());
+                        self.set_status(format!("Installer validation failed: {err}"));
+                        return;
+                    }
+                    let path = installer_path.clone();
+                    let _ = self.config.save();
+                    match execute_action(&ActionKind::OpenPath { path }) {
+                        Ok(_) => {
+                            self.update_state.confirm_install_modal = false;
+                            self.file_watcher = None;
+                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                        }
+                        Err(err) => {
+                            self.update_state.confirm_install_modal = false;
+                            self.set_status(format!("Failed to launch installer: {err}"));
+                        }
+                    }
+                }
+            }
+            UpdateUiAction::DismissInstallPrompt => {
+                self.update_state.confirm_install_modal = false;
+            }
+            UpdateUiAction::DismissUpdateNotice => {
+                self.update_state.show_available_modal = false;
+            }
+            UpdateUiAction::RemindLater => {
+                self.update_state.show_available_modal = false;
+                if let Some(notif) = self.update_state.active_notification.take() {
+                    self.config.updates.dismissed_update_version = Some(notif.available_version);
+                    let _ = self.config.save();
+                }
+            }
+            UpdateUiAction::ViewReleaseNotes => {
+                if self.update_state.latest_release.is_some() {
+                    self.update_state.show_release_notes_modal = true;
+                }
+            }
+            UpdateUiAction::CloseReleaseNotes => {
+                self.update_state.show_release_notes_modal = false;
+            }
+            UpdateUiAction::OpenUrl(url) => {
+                if validate_release_url(&url).is_ok() {
+                    self.open_external_url(ctx, url);
+                } else {
+                    self.set_status("Blocked untrusted release URL");
+                }
+            }
+            UpdateUiAction::ConfigChanged => {
+                let _ = self.config.save();
+            }
+        }
+    }
+}
+
+fn normalize_manual_image_path(raw: &str) -> PathBuf {
+    let mut s = raw.trim();
+    if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
+        || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
+    {
+        s = s[1..s.len() - 1].trim();
+    }
+    if let Some(rest) = s.strip_prefix("file:///") {
+        // On Windows `file:///C:/...` -> `C:/...`; on Unix keep leading `/`
+        if rest.as_bytes().get(1) == Some(&b':') {
+            return PathBuf::from(rest);
+        }
+        return PathBuf::from(format!("/{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix("file://") {
+        return PathBuf::from(rest);
+    }
+    if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\"))
+        && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(s)
+}
+
+fn load_background_wallpaper_texture(
+    ctx: &egui::Context,
+    path: &std::path::Path,
+) -> Option<TextureHandle> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > 40 * 1024 * 1024 {
+        return None;
+    }
+    let img = image::open(path).ok()?;
+    let max_dim = 1600u32;
+    let resized = if img.width() > max_dim || img.height() > max_dim {
+        img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let color = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    Some(ctx.load_texture(
+        format!("aqiro_bg_wallpaper::{}", path.display()),
+        color,
+        TextureOptions::LINEAR,
+    ))
 }

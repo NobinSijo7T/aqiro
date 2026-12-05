@@ -3,7 +3,7 @@
 ; Version is passed from Cargo.toml by CI/build scripts via /DAppVersion=x.y.z.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "1.1.3"
 #endif
 
 #ifndef StageDir
@@ -60,8 +60,8 @@ WizardImageFile={#WizardImage}
 #ifdef WizardSmallImage
 WizardSmallImageFile={#WizardSmallImage}
 #endif
-InfoBeforeFile=..\..\README.md
-CloseApplications=yes
+InfoBeforeFile=INSTALLER_INFO.txt
+CloseApplications=force
 CloseApplicationsFilter=*.exe,*.dll
 RestartApplications=no
 VersionInfoVersion={#NumericBase}.0
@@ -98,7 +98,7 @@ Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppEx
 Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppExeName}"; ValueType: string; ValueName: "Path"; ValueData: "{app}"
 
 [Run]
-Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait skipifsilent runasoriginaluser
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\assets"
@@ -145,17 +145,19 @@ begin
   if not CheckForMutexes(AQ_MUTEX_NAME) then
     Exit;
 
-  if (ExePath <> '') and FileExists(ExePath) then
-    Exec(ExePath, '--quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-
-  Wnd := FindWindowByWindowName('AQIRO');
-  if Wnd <> 0 then
-    PostMessage(Wnd, WM_CLOSE, 0, 0);
-
   for Attempts := 1 to 35 do
   begin
     if not CheckForMutexes(AQ_MUTEX_NAME) then
       Exit;
+    { The Windows IPC event is auto-reset, so signal repeatedly to reach each
+      running instance. Each instance handles --quit and saves its own state. }
+    if (ExePath <> '') and FileExists(ExePath) then
+      Exec(ExePath, '--quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
+    Wnd := FindWindowByWindowName('AQIRO');
+    if Wnd <> 0 then
+      PostMessage(Wnd, WM_CLOSE, 0, 0);
+
     Sleep(150);
   end;
 
@@ -183,12 +185,11 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ExePath: String;
 begin
-  Result := '';
   ExePath := FindInstalledExePath();
-  if not StopRunningAqiroGracefully(ExePath) then
-  begin
-    Result := 'AQIRO is currently running and could not be closed automatically. Please quit AQIRO from the system tray and retry.';
-  end;
+  StopRunningAqiroGracefully(ExePath);
+  { Let Restart Manager close any remaining AQIRO processes. CloseApplications=force
+    avoids asking the user to manually close each background instance. }
+  Result := '';
 end;
 
 function PromptRemoveUserDataDialog(): Boolean;

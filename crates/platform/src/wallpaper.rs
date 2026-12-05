@@ -101,3 +101,34 @@ pub fn start_wallpaper_watcher(
         None
     }
 }
+
+pub fn pick_wallpaper_image_file() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        crate::windows_impl::pick_image_file()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::pick_image_file()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        None
+    }
+}
+
+pub fn pick_directory_path(title: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        crate::windows_impl::pick_folder(title)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::pick_folder(title)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = title;
+        None
+    }
+}

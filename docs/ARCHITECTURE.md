@@ -31,3 +31,16 @@ Core principles:
 - `crates/search` (`findanything-search`): Concurrent async `SearchEngine`, `nucleo-matcher` fuzzy ranking, usage boost fusion, and cancellation.
 - `crates/ui` (`findanything-ui`): Floating rounded Spotlight/Raycast-inspired UI, dark/light themes, character match highlighting, category filter pills, preview/action drawer, and live Settings view.
 - `crates/app` (`findanything`): Binary entry point, CLI flags (`--toggle`, `--show`, `--hidden`, `--settings`), Tokio runtime orchestration, hotkey/tray event loop.
+
+## IntelliSearch process boundary
+
+The launcher starts a hidden `--intelli-worker` child process for OCR, document
+embedding, queue management, and index writes. The child is the sole writer for
+`intelli.db` and `intelli_tantivy/`; the UI opens SQLite read-only and Tantivy
+without a writer. SQLite WAL allows the UI to read committed rows while the
+worker continues writing, and the UI reloads Tantivy's reader to see committed
+segments. The UI and child exchange worker commands and status snapshots over
+newline-delimited JSON on the child's standard input/output. Semantic query
+embedding requests use the same channel and run in the worker process, keeping
+native inference out of the UI process. The files remain in the user's local
+AQIRO data directory and are available to the UI immediately after commit.

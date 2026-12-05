@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
 VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/ s/^version = "\([^"]*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)"
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-1.1.3}"
 DEB_ARCH="amd64"
 
 mkdir -p "$DIST_DIR"
@@ -30,10 +30,20 @@ mkdir -p \
   "$DATA_DIR/usr/share/applications" \
   "$DATA_DIR/usr/share/pixmaps" \
   "$DATA_DIR/usr/share/doc/aqiro" \
+  "$DATA_DIR/usr/share/aqiro/assets/models" \
   "$CTRL_DIR"
 
 install -m 0755 "$OUT_BIN" "$DATA_DIR/usr/bin/aqiro"
 install -m 0644 "$ROOT_DIR/assets/logo/logo.png" "$DATA_DIR/usr/share/pixmaps/aqiro.png"
+if [ -d "$ROOT_DIR/assets/models/ocr" ]; then
+  cp -a "$ROOT_DIR/assets/models/ocr" "$DATA_DIR/usr/share/aqiro/assets/models/"
+fi
+if [ -d "$ROOT_DIR/assets/models/semantic" ]; then
+  cp -a "$ROOT_DIR/assets/models/semantic" "$DATA_DIR/usr/share/aqiro/assets/models/"
+fi
+if [ -f "$ROOT_DIR/THIRD_PARTY_NOTICES.md" ]; then
+  install -m 0644 "$ROOT_DIR/THIRD_PARTY_NOTICES.md" "$DATA_DIR/usr/share/doc/aqiro/THIRD_PARTY_NOTICES.md"
+fi
 cat > "$DATA_DIR/usr/share/applications/aqiro.desktop" <<'EOF'
 [Desktop Entry]
 Name=AQIRO

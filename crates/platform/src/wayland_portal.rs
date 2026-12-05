@@ -1,7 +1,11 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, MatchRule, MessageStream, proxy};
+
+static PORTAL_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[proxy(
     interface = "org.freedesktop.portal.GlobalShortcuts",
@@ -16,6 +20,20 @@ trait GlobalShortcuts {
         session_handle: &OwnedObjectPath,
         shortcuts: Vec<(&str, HashMap<&str, Value<'_>>)>,
         parent_window: &str,
+        options: HashMap<&str, Value<'_>>,
+    ) -> zbus::Result<OwnedObjectPath>;
+}
+
+#[proxy(
+    interface = "org.freedesktop.portal.FileChooser",
+    default_service = "org.freedesktop.portal.Desktop",
+    default_path = "/org/freedesktop/portal/desktop"
+)]
+trait FileChooser {
+    fn open_file(
+        &self,
+        parent_window: &str,
+        title: &str,
         options: HashMap<&str, Value<'_>>,
     ) -> zbus::Result<OwnedObjectPath>;
 }
@@ -190,6 +208,107 @@ async fn run_portal_loop(
     Ok(())
 }
 
+pub enum PortalFilePick {
+    Selected(PathBuf),
+    Cancelled,
+    Unavailable,
+}
+
+pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let trimmed = uri.trim();
+    let raw_path = trimmed
+        .strip_prefix("file://localhost")
+        .or_else(|| trimmed.strip_prefix("file://"))?;
+    let bytes = raw_path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            decoded.push(val);
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let path_str = String::from_utf8(decoded).ok()?;
+    if path_str.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(path_str))
+    }
+}
+
+pub fn pick_path_via_portal(title: &str, directory: bool) -> PortalFilePick {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return PortalFilePick::Unavailable;
+    };
+    rt.block_on(async move { run_file_chooser_portal(title, directory).await })
+        .unwrap_or(PortalFilePick::Unavailable)
+}
+
+async fn run_file_chooser_portal(title: &str, directory: bool) -> zbus::Result<PortalFilePick> {
+    let conn = Connection::session().await?;
+    let proxy = FileChooserProxy::new(&conn).await?;
+
+    let rule = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface("org.freedesktop.portal.Request")?
+        .member("Response")?
+        .build();
+    let mut stream = MessageStream::for_match_rule(rule, &conn, None).await?;
+
+    let seq = PORTAL_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    let token = format!("aqiro_pick_{}_{seq}", std::process::id());
+    let mut options: HashMap<&str, Value<'_>> = HashMap::new();
+    options.insert("handle_token", Value::from(token));
+    options.insert("modal", Value::from(true));
+    if directory {
+        options.insert("directory", Value::from(true));
+    }
+
+    let request_path = proxy.open_file("", title, options).await?;
+
+    use futures_util_or_tokio::StreamExt;
+    while let Some(msg) = stream.next().await {
+        let Ok(msg) = msg else { continue };
+        let matches_request = msg
+            .header()
+            .path()
+            .is_some_and(|p| p.as_str() == request_path.as_str());
+        if !matches_request {
+            continue;
+        }
+        if let Ok((response, results)) = msg
+            .body()
+            .deserialize::<(u32, HashMap<String, OwnedValue>)>()
+        {
+            if response != 0 {
+                return Ok(PortalFilePick::Cancelled);
+            }
+            if let Some(uris_val) = results.get("uris")
+                && let Ok(uris) = Vec::<String>::try_from(uris_val.clone())
+            {
+                for uri in uris {
+                    if let Some(path) = file_uri_to_path(&uri) {
+                        return Ok(PortalFilePick::Selected(path));
+                    }
+                }
+            }
+            return Ok(PortalFilePick::Cancelled);
+        }
+    }
+
+    Ok(PortalFilePick::Unavailable)
+}
+
 mod futures_util_or_tokio {
     pub use std::pin::Pin;
     pub use std::task::{Context, Poll};
@@ -214,5 +333,25 @@ mod futures_util_or_tokio {
         fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
             Pin::new(&mut *self.stream).poll_next(cx)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_uri_to_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn decodes_portal_file_uris_cleanly() {
+        assert_eq!(
+            file_uri_to_path("file:///home/user/My%20Documents/Notes"),
+            Some(PathBuf::from("/home/user/My Documents/Notes"))
+        );
+        assert_eq!(
+            file_uri_to_path("file://localhost/tmp/project%2Balpha"),
+            Some(PathBuf::from("/tmp/project+alpha"))
+        );
+        assert_eq!(file_uri_to_path("https://example.com/foo"), None);
+        assert_eq!(file_uri_to_path("file://"), None);
     }
 }

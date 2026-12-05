@@ -4,12 +4,12 @@ use aqiro_core::{
     AppConfig, CategoryFilter, DEFAULT_MAX_LOG_BYTES, DEFAULT_MAX_LOG_FILES, LogSinkWriter,
     RotatingLogFile, UsageStore, install_panic_hook,
 };
-use aqiro_indexer::FileIndex;
+use aqiro_indexer::{FileIndex, IntelliStore, IntelliWorkerHandle};
 use aqiro_platform::{
     IpcCommand, acquire_single_instance_lock, send_ipc_command, set_app_user_model_id,
     show_fatal_error_dialog, sync_launch_at_login_if_enabled,
 };
-use aqiro_providers::{AppProvider, FileProvider, SearchProvider};
+use aqiro_providers::{AppProvider, FileProvider, IntelliSearchProvider, SearchProvider};
 use aqiro_search::SearchEngine;
 use aqiro_ui::{LauncherApp, LauncherLaunchArgs};
 use std::sync::Arc;
@@ -47,9 +47,14 @@ fn init_logging() -> Arc<RotatingLogFile> {
 
     let logs_dir = AppConfig::logs_dir();
     let also_stderr = cfg!(not(windows)) || cfg!(feature = "dev-console");
+    let log_name = if std::env::var_os("AQIRO_INTELLI_WORKER_CHILD").is_some() {
+        "intelli-worker.log"
+    } else {
+        "aqiro.log"
+    };
     let sink = Arc::new(RotatingLogFile::new(
         &logs_dir,
-        "aqiro.log",
+        log_name,
         DEFAULT_MAX_LOG_BYTES,
         DEFAULT_MAX_LOG_FILES,
         also_stderr,
@@ -86,6 +91,19 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    if args.iter().any(|a| a == "--intelli-worker") {
+        init_logging();
+        if let Err(err) = AppConfig::ensure_data_dirs() {
+            eprintln!("failed to initialize AQIRO data directories: {err}");
+            std::process::exit(1);
+        }
+        if let Err(err) = aqiro_indexer::run_worker_process() {
+            eprintln!("IntelliSearch worker stopped: {err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     set_app_user_model_id("AQIRO.DesktopLauncher");
     let log_sink = init_logging();
 
@@ -119,10 +137,35 @@ fn main() -> eframe::Result<()> {
 
     let index_dir = AppConfig::index_dir();
     let file_index = FileIndex::with_index_dir(Some(&index_dir));
+    let paths = AppConfig::paths();
+    let intelli_store = if args.iter().any(|a| a == "--check-headless") {
+        IntelliStore::open(&paths.intelli_db_path(), &paths.intelli_tantivy_dir())
+    } else {
+        // Create the on-disk schema before opening a read-only UI connection.
+        // The writer is dropped here; the child process becomes the only writer.
+        IntelliStore::open(&paths.intelli_db_path(), &paths.intelli_tantivy_dir()).and_then(
+            |store| {
+                drop(store);
+                IntelliStore::open_read_only(&paths.intelli_db_path(), &paths.intelli_tantivy_dir())
+            },
+        )
+    }
+    .unwrap_or_else(|err| {
+        tracing::warn!(
+            ?err,
+            "failed to open IntelliSearch index; using in-memory store"
+        );
+        IntelliStore::open_in_memory().expect("in-memory IntelliSearch store")
+    });
     let app_provider = Arc::new(AppProvider::new());
     let file_provider = Arc::new(FileProvider::new(file_index.clone()));
+    let intelli_provider = Arc::new(IntelliSearchProvider::new(intelli_store.clone()));
 
-    let providers: Vec<Arc<dyn SearchProvider>> = vec![app_provider.clone(), file_provider];
+    let providers: Vec<Arc<dyn SearchProvider>> = vec![
+        app_provider.clone(),
+        file_provider.clone(),
+        intelli_provider,
+    ];
     let search_engine = SearchEngine::new(providers, usage_store.clone());
 
     let runtime = Arc::new(
@@ -149,6 +192,21 @@ fn main() -> eframe::Result<()> {
 
     let _instance_lock = acquire_single_instance_lock();
 
+    let intelli_worker = IntelliWorkerHandle::start(
+        intelli_store.clone(),
+        file_index.clone(),
+        config.search.clone(),
+        config.intelli.clone(),
+    );
+    // Runtime searches delegate embedding inference to the worker process.
+    let intelli_provider = Arc::new(IntelliSearchProvider::with_worker(
+        intelli_store,
+        intelli_worker.clone(),
+    ));
+    let providers: Vec<Arc<dyn SearchProvider>> =
+        vec![app_provider.clone(), file_provider, intelli_provider];
+    let search_engine = SearchEngine::new(providers, usage_store.clone());
+
     let start_hidden = args.iter().any(|a| a == "--hidden");
     let start_in_settings = args.iter().any(|a| a == "--settings");
     let force_onboarding = args.iter().any(|a| a == "--onboarding");
@@ -167,6 +225,11 @@ fn main() -> eframe::Result<()> {
         }
         if config.search.enable_file_provider {
             file_index.spawn_rebuild(config.search.clone());
+        }
+        if config.intelli.background_indexing_enabled
+            && !config.intelli.indexed_directories.is_empty()
+        {
+            intelli_worker.request_scan();
         }
     }
 
@@ -222,6 +285,7 @@ fn main() -> eframe::Result<()> {
                 config,
                 usage_store,
                 file_index,
+                intelli_worker,
                 app_provider,
                 search_engine,
                 runtime,
