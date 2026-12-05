@@ -13,7 +13,6 @@ use egui::{
     Align, Color32, CornerRadius, FontId, Key, Layout, Margin, Pos2, Rect, RichText, Stroke,
     TextureHandle, Vec2,
 };
-use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnboardingStep {
@@ -123,6 +122,8 @@ pub enum OnboardingCommand {
     TestSerpApiConnection,
     OpenUrl(String),
     BrowseIntelliFolder,
+    BrowseSearchFolder,
+    BrowseExcludeFolder,
     SelectTheme(String),
     PreviewTheme(Option<String>),
     ToggleAdaptive(bool),
@@ -1106,27 +1107,29 @@ fn render_search_scope_screen(
                 }
                 cols[1].add_space(6.0);
                 cols[1].horizontal(|ui| {
-                    ui.add(
+                    let path_resp = ui.add(
                         egui::TextEdit::singleline(&mut state.custom_folder_input)
                             .hint_text("Add custom folder path...")
                             .font(FontId::new(11.5, mono_family()))
                             .desired_width(210.0),
                     );
-                    if render_small_capsule(ui, palette, "ADD").clicked() {
-                        let p = PathBuf::from(state.custom_folder_input.trim());
-                        if !state.custom_folder_input.trim().is_empty()
-                            && !config.search.indexed_directories.contains(&p)
-                        {
-                            config.search.indexed_directories.push(p);
+                    let enter_add = path_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if enter_add {
+                        if let Some(path) = aqiro_core::normalize_folder_input(&state.custom_folder_input) {
+                            if !config.search.indexed_directories.contains(&path) {
+                                config.search.indexed_directories.push(path);
+                            }
                             state.custom_folder_input.clear();
                             cmds.push(OnboardingCommand::SaveProgress);
                         }
+                    } else if render_small_capsule(ui, palette, "ADD").clicked() {
+                        cmds.push(OnboardingCommand::BrowseSearchFolder);
                     }
                 });
 
                 cols[1].add_space(10.0);
                 cols[1].label(
-                    RichText::new("EXCLUDED FOLDER NAMES")
+                    RichText::new("EXCLUDED FOLDER NAMES & LOCATIONS")
                         .font(FontId::new(10.5, broad_sans_family()))
                         .color(palette.ink_muted),
                 );
@@ -1143,15 +1146,36 @@ fn render_search_scope_screen(
                         cmds.push(OnboardingCommand::SaveProgress);
                     }
                 });
+                let mut rm_excluded_path = None;
+                for (idx, path) in config.search.excluded_paths.iter().enumerate() {
+                    cols[1].horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(path.display().to_string())
+                                    .font(FontId::new(10.5, mono_family()))
+                                    .color(palette.ink),
+                            )
+                            .wrap(),
+                        );
+                        if render_small_capsule(ui, palette, "REMOVE").clicked() {
+                            rm_excluded_path = Some(idx);
+                        }
+                    });
+                }
+                if let Some(idx) = rm_excluded_path {
+                    config.search.excluded_paths.remove(idx);
+                    cmds.push(OnboardingCommand::SaveProgress);
+                }
                 cols[1].add_space(4.0);
                 cols[1].horizontal(|ui| {
-                    ui.add(
+                    let name_resp = ui.add(
                         egui::TextEdit::singleline(&mut state.exclude_folder_input)
                             .hint_text("Exclude folder name...")
                             .font(FontId::new(11.5, mono_family()))
                             .desired_width(180.0),
                     );
-                    if render_small_capsule(ui, palette, "EXCLUDE").clicked() {
+                    let enter_exclude = name_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if enter_exclude {
                         let trimmed = state.exclude_folder_input.trim().to_string();
                         if !trimmed.is_empty()
                             && !config.search.excluded_directories.contains(&trimmed)
@@ -1160,6 +1184,9 @@ fn render_search_scope_screen(
                             state.exclude_folder_input.clear();
                             cmds.push(OnboardingCommand::SaveProgress);
                         }
+                    }
+                    if render_small_capsule(ui, palette, "EXCLUDE").clicked() {
+                        cmds.push(OnboardingCommand::BrowseExcludeFolder);
                     }
                 });
             });

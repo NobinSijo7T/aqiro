@@ -777,6 +777,10 @@ fn render_default_mode_body(
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(24.0);
+                let intelli_failure_detail = state.intelli_stats.and_then(|stats| {
+                    matches!(stats.stage, aqiro_core::IntelliIndexingStage::Failed)
+                        .then(|| stats.status_detail.clone())
+                });
                 let index_label = if state.is_indexing {
                     "INDEXING".to_string()
                 } else if state.intelli_search_enabled {
@@ -814,11 +818,14 @@ fn render_default_mode_body(
                         state.discovered_apps_count, state.indexed_files_count
                     )
                 };
-                ui.label(
+                let index_status = ui.label(
                     RichText::new(index_label)
                         .font(FontId::new(11.0, broad_sans_family()))
                         .color(palette.ink_muted),
                 );
+                if let Some(detail) = intelli_failure_detail {
+                    index_status.on_hover_text(detail);
+                }
             });
         });
         ui.add_space(10.0);
@@ -2338,51 +2345,51 @@ fn render_preview_and_actions(
             ui.horizontal(|ui| {
                 ui.add_space(24.0);
                 ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(0.0, action_gap);
-                for (idx, action) in item.actions.iter().enumerate() {
-                    let is_primary = idx == 0;
-                    let fill = if is_primary {
-                        palette.capsule_bg
-                    } else {
-                        palette.capsule_alt_bg
-                    };
-                    let text_col = if action.is_destructive {
-                        palette.danger
-                    } else if is_primary {
-                        palette.capsule_ink
-                    } else {
-                        palette.capsule_alt_ink
-                    };
-                    let stroke = if action.is_destructive {
-                        Stroke::new(1.0, palette.danger)
-                    } else if is_primary {
-                        Stroke::NONE
-                    } else {
-                        palette.hairline_stroke()
-                    };
+                    ui.spacing_mut().item_spacing = Vec2::new(0.0, action_gap);
+                    for (idx, action) in item.actions.iter().enumerate() {
+                        let is_primary = idx == 0;
+                        let fill = if is_primary {
+                            palette.capsule_bg
+                        } else {
+                            palette.capsule_alt_bg
+                        };
+                        let text_col = if action.is_destructive {
+                            palette.danger
+                        } else if is_primary {
+                            palette.capsule_ink
+                        } else {
+                            palette.capsule_alt_ink
+                        };
+                        let stroke = if action.is_destructive {
+                            Stroke::new(1.0, palette.danger)
+                        } else if is_primary {
+                            Stroke::NONE
+                        } else {
+                            palette.hairline_stroke()
+                        };
 
-                    let label = match &action.shortcut_hint {
-                        Some(h) => format!("{}  ({})", action.label.to_ascii_uppercase(), h),
-                        None => action.label.to_ascii_uppercase(),
-                    };
-                    let btn = egui::Button::new(
-                        RichText::new(label)
-                            .font(FontId::new(11.0, mono_medium_family()))
-                            .color(text_col),
-                    )
-                    .wrap()
-                    .fill(fill)
-                    .stroke(stroke)
-                    .corner_radius(palette.capsule_radius)
-                    .min_size(Vec2::new(action_width, 42.0));
+                        let label = match &action.shortcut_hint {
+                            Some(h) => format!("{}  ({})", action.label.to_ascii_uppercase(), h),
+                            None => action.label.to_ascii_uppercase(),
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(label)
+                                .font(FontId::new(11.0, mono_medium_family()))
+                                .color(text_col),
+                        )
+                        .wrap()
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(palette.capsule_radius)
+                        .min_size(Vec2::new(action_width, 42.0));
 
-                    if ui.add_sized(Vec2::new(action_width, 42.0), btn).clicked() {
-                        cmds.push(LauncherUiCommand::TriggerAction {
-                            result: Box::new(item.clone()),
-                            action: Box::new(action.clone()),
-                        });
+                        if ui.add_sized(Vec2::new(action_width, 42.0), btn).clicked() {
+                            cmds.push(LauncherUiCommand::TriggerAction {
+                                result: Box::new(item.clone()),
+                                action: Box::new(action.clone()),
+                            });
+                        }
                     }
-                }
                 });
             });
             ui.add_space(12.0);

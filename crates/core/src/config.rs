@@ -148,6 +148,7 @@ impl Default for BehaviorConfig {
 pub struct SearchConfig {
     pub indexed_directories: Vec<PathBuf>,
     pub excluded_directories: Vec<String>,
+    pub excluded_paths: Vec<PathBuf>,
     pub max_index_depth: usize,
     pub max_indexed_files: usize,
     pub enable_app_provider: bool,
@@ -195,6 +196,7 @@ impl Default for SearchConfig {
                 "Windows".to_string(),
                 "AppData".to_string(),
             ],
+            excluded_paths: Vec::new(),
             max_index_depth: 6,
             max_indexed_files: 120_000,
             enable_app_provider: true,

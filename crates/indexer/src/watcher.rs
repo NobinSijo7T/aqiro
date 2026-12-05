@@ -4,12 +4,13 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{RecvTimeoutError, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub struct LiveFileWatcher {
     watcher: Mutex<RecommendedWatcher>,
     stop_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    exclusions: Arc<RwLock<(Vec<String>, Vec<PathBuf>)>>,
 }
 
 impl LiveFileWatcher {
@@ -52,6 +53,8 @@ impl LiveFileWatcher {
             .iter()
             .map(|s| s.to_ascii_lowercase())
             .collect();
+        let exclusions = Arc::new(RwLock::new((excluded_lower, config.excluded_paths.clone())));
+        let thread_exclusions = exclusions.clone();
 
         std::thread::Builder::new()
             .name("aqiro-fs-watcher".to_string())
@@ -74,8 +77,12 @@ impl LiveFileWatcher {
                     match ev_rx.recv_timeout(timeout) {
                         Ok(Ok(event)) => {
                             let is_remove = matches!(event.kind, EventKind::Remove(_));
+                            let (excluded_lower, excluded_paths) = thread_exclusions
+                                .read()
+                                .map(|exclusions| exclusions.clone())
+                                .unwrap_or_default();
                             for path in event.paths {
-                                if is_path_excluded(&path, &excluded_lower) {
+                                if is_path_excluded(&path, &excluded_lower, &excluded_paths) {
                                     continue;
                                 }
                                 if is_remove || !path.exists() {
@@ -121,14 +128,23 @@ impl LiveFileWatcher {
         Some(Arc::new(Self {
             watcher: Mutex::new(watcher),
             stop_tx: Mutex::new(Some(stop_tx)),
+            exclusions,
         }))
     }
 
-    pub fn reconfigure(&self, dirs: &[PathBuf]) {
+    pub fn reconfigure(&self, config: &SearchConfig) {
+        let excluded_lower = config
+            .excluded_directories
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        if let Ok(mut exclusions) = self.exclusions.write() {
+            *exclusions = (excluded_lower, config.excluded_paths.clone());
+        }
         let Ok(mut w) = self.watcher.lock() else {
             return;
         };
-        for dir in dirs {
+        for dir in &config.indexed_directories {
             if dir.exists() {
                 let _ = w.watch(dir, RecursiveMode::Recursive);
             }
@@ -146,7 +162,13 @@ impl Drop for LiveFileWatcher {
     }
 }
 
-fn is_path_excluded(path: &Path, excluded_lower: &[String]) -> bool {
+fn is_path_excluded(path: &Path, excluded_lower: &[String], excluded_paths: &[PathBuf]) -> bool {
+    if excluded_paths
+        .iter()
+        .any(|excluded| super::path_is_within(path, excluded))
+    {
+        return true;
+    }
     for comp in path.components() {
         let s = comp.as_os_str().to_string_lossy().to_ascii_lowercase();
         if s.starts_with('.') && s != ".env" {

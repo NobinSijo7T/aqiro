@@ -11,15 +11,16 @@ use aqiro_core::{
 use aqiro_ocr::OcrService;
 use aqiro_platform::SystemResourceState;
 use aqiro_semantic::{SEMANTIC_MODEL_VERSION, SemanticService, TextSegmentInput, chunk_segments};
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use walkdir::WalkDir;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WorkerCmd {
     ScanFileIndex,
     NotifyPathsChanged {
@@ -38,7 +39,22 @@ pub enum WorkerCmd {
         load_ocr: bool,
         load_semantic: bool,
     },
+    UnloadModels,
+    EmbedQuery {
+        request_id: u64,
+        query: String,
+    },
     Shutdown,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
+enum WorkerIpcMessage {
+    Status(IntelliStatsSnapshot),
+    QueryEmbedding {
+        request_id: u64,
+        result: Result<Vec<f32>, String>,
+    },
 }
 
 #[derive(Clone)]
@@ -50,6 +66,12 @@ pub struct IntelliWorkerHandle {
     keep_ocr_loaded: Arc<AtomicBool>,
     live_state: Arc<RwLock<WorkerLiveState>>,
     cached_db_stats: Arc<RwLock<crate::intelli_store::DbAggregateStats>>,
+    remote_stats: Arc<RwLock<Option<IntelliStatsSnapshot>>>,
+    lifetime: Arc<()>,
+    next_query_id: Arc<std::sync::atomic::AtomicU64>,
+    pending_queries: Arc<
+        Mutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<Result<Vec<f32>, String>>>>,
+    >,
 }
 
 struct WorkerLiveState {
@@ -77,6 +99,25 @@ impl IntelliWorkerHandle {
         search_cfg: SearchConfig,
         intelli_cfg: IntelliSearchConfig,
     ) -> Self {
+        Self::start_with_mode(store, file_index, search_cfg, intelli_cfg, true)
+    }
+
+    fn start_local(
+        store: IntelliStore,
+        file_index: FileIndex,
+        search_cfg: SearchConfig,
+        intelli_cfg: IntelliSearchConfig,
+    ) -> Self {
+        Self::start_with_mode(store, file_index, search_cfg, intelli_cfg, false)
+    }
+
+    fn start_with_mode(
+        store: IntelliStore,
+        file_index: FileIndex,
+        search_cfg: SearchConfig,
+        intelli_cfg: IntelliSearchConfig,
+        process_backed: bool,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = channel::<WorkerCmd>();
         let paused = Arc::new(AtomicBool::new(!intelli_cfg.background_indexing_enabled));
         let background_indexing_enabled =
@@ -84,6 +125,128 @@ impl IntelliWorkerHandle {
         let keep_ocr_loaded = Arc::new(AtomicBool::new(true));
         let live_state = Arc::new(RwLock::new(WorkerLiveState::default()));
         let cached_db_stats = Arc::new(RwLock::new(store.stats()));
+        let remote_stats = Arc::new(RwLock::new(None));
+        let lifetime = Arc::new(());
+        let next_query_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let worker_error = Arc::new(Mutex::new(None::<String>));
+        let pending_queries: Arc<
+            Mutex<
+                std::collections::HashMap<u64, std::sync::mpsc::Sender<Result<Vec<f32>, String>>>,
+            >,
+        > = Arc::new(Mutex::new(std::collections::HashMap::new()));
+
+        // In the UI process, index work runs in a child process. The child is
+        // the sole SQLite/Tantivy writer; the UI talks to it over a compact
+        // line-oriented JSON protocol on stdin/stdout.
+        if process_backed {
+            match spawn_indexer_process() {
+                Ok((mut child, mut child_stdin, child_stdout, child_stderr)) => {
+                    let status = remote_stats.clone();
+                    let pending = pending_queries.clone();
+                    let exit_status = remote_stats.clone();
+                    let stderr_detail = worker_error.clone();
+                    std::thread::Builder::new()
+                        .name("aqiro-intelli-ipc-errors".into())
+                        .spawn(move || {
+                            use std::io::{BufRead, BufReader};
+                            for line in BufReader::new(child_stderr).lines().flatten() {
+                                tracing::error!(worker_stderr = %line, "IntelliSearch worker reported an error");
+                                if let Ok(mut detail) = stderr_detail.lock() {
+                                    *detail = Some(line);
+                                }
+                            }
+                        })
+                        .ok();
+                    std::thread::Builder::new()
+                        .name("aqiro-intelli-ipc-status".into())
+                        .spawn(move || {
+                            use std::io::{BufRead, BufReader};
+                            for line in BufReader::new(child_stdout).lines().flatten() {
+                                if let Ok(message) = serde_json::from_str::<WorkerIpcMessage>(&line)
+                                {
+                                    match message {
+                                        WorkerIpcMessage::Status(snapshot) => {
+                                            if let Ok(mut slot) = status.write() {
+                                                *slot = Some(snapshot);
+                                            }
+                                        }
+                                        WorkerIpcMessage::QueryEmbedding { request_id, result } => {
+                                            if let Ok(mut requests) = pending.lock()
+                                                && let Some(tx) = requests.remove(&request_id)
+                                            {
+                                                let _ = tx.send(result);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let result = child.wait();
+                            if let Ok(status) = result
+                                && !status.success()
+                                && let Ok(mut slot) = exit_status.write()
+                            {
+                                let detail = worker_error
+                                    .lock()
+                                    .ok()
+                                    .and_then(|detail| detail.clone())
+                                    .map(|detail| format!(": {detail}"))
+                                    .unwrap_or_default();
+                                *slot = Some(IntelliStatsSnapshot {
+                                    stage: IntelliIndexingStage::Failed,
+                                    status_detail: format!(
+                                        "Indexer process exited with {status}{detail}"
+                                    ),
+                                    ..IntelliStatsSnapshot::default()
+                                });
+                            }
+                        })
+                        .ok();
+
+                    std::thread::Builder::new()
+                        .name("aqiro-intelli-ipc-command".into())
+                        .spawn(move || {
+                            use std::io::Write;
+                            while let Ok(command) = cmd_rx.recv() {
+                                let shutdown = matches!(command, WorkerCmd::Shutdown);
+                                if serde_json::to_writer(&mut child_stdin, &command).is_err()
+                                    || child_stdin.write_all(b"\n").is_err()
+                                    || child_stdin.flush().is_err()
+                                {
+                                    break;
+                                }
+                                if shutdown {
+                                    break;
+                                }
+                            }
+                        })
+                        .ok();
+                }
+                Err(err) => {
+                    tracing::error!(%err, "failed to start IntelliSearch worker process");
+                    if let Ok(mut slot) = remote_stats.write() {
+                        *slot = Some(IntelliStatsSnapshot {
+                            stage: IntelliIndexingStage::Failed,
+                            status_detail: format!("Indexer process failed to start: {err}"),
+                            ..IntelliStatsSnapshot::default()
+                        });
+                    }
+                }
+            }
+
+            return Self {
+                store,
+                cmd_tx,
+                paused,
+                background_indexing_enabled,
+                keep_ocr_loaded,
+                live_state,
+                cached_db_stats,
+                remote_stats,
+                lifetime,
+                next_query_id,
+                pending_queries,
+            };
+        }
 
         let store_bg = store.clone();
         let paused_bg = paused.clone();
@@ -119,6 +282,10 @@ impl IntelliWorkerHandle {
             keep_ocr_loaded,
             live_state,
             cached_db_stats,
+            remote_stats,
+            lifetime,
+            next_query_id,
+            pending_queries,
         }
     }
 
@@ -182,8 +349,41 @@ impl IntelliWorkerHandle {
 
     pub fn unload_models_now(&self) {
         self.keep_ocr_loaded.store(false, Ordering::SeqCst);
-        OcrService::unload_now();
-        SemanticService::unload_now();
+        let _ = self.cmd_tx.send(WorkerCmd::UnloadModels);
+    }
+
+    /// Runs query embedding in the worker process so inference cannot occupy
+    /// the UI process or its async search runtime.
+    pub fn embed_query_sync(&self, query: &str) -> Result<Vec<f32>, String> {
+        let request_id = self.next_query_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_queries
+            .lock()
+            .map_err(|_| "query queue poisoned")?
+            .insert(request_id, tx);
+        if self
+            .cmd_tx
+            .send(WorkerCmd::EmbedQuery {
+                request_id,
+                query: query.to_string(),
+            })
+            .is_err()
+        {
+            self.pending_queries
+                .lock()
+                .ok()
+                .map(|mut q| q.remove(&request_id));
+            return Err("IntelliSearch worker is unavailable".into());
+        }
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(result) => result,
+            Err(_) => {
+                if let Ok(mut pending) = self.pending_queries.lock() {
+                    pending.remove(&request_id);
+                }
+                Err("IntelliSearch worker query timed out".to_string())
+            }
+        }
     }
 
     pub fn models_available(&self) -> (bool, bool) {
@@ -191,6 +391,9 @@ impl IntelliWorkerHandle {
     }
 
     pub fn stats_snapshot(&self) -> IntelliStatsSnapshot {
+        if let Some(snapshot) = self.remote_stats.read().ok().and_then(|s| s.clone()) {
+            return snapshot;
+        }
         let db = if let Some(fresh) = self.store.try_stats() {
             if let Ok(mut cached) = self.cached_db_stats.write() {
                 *cached = fresh.clone();
@@ -231,9 +434,123 @@ impl IntelliWorkerHandle {
     }
 }
 
+fn spawn_indexer_process() -> Result<
+    (
+        std::process::Child,
+        std::process::ChildStdin,
+        std::process::ChildStdout,
+        std::process::ChildStderr,
+    ),
+    String,
+> {
+    use std::process::{Command, Stdio};
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut child = Command::new(exe)
+        .arg("--intelli-worker")
+        .env("AQIRO_INTELLI_WORKER_CHILD", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "worker stdin unavailable".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "worker stdout unavailable".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "worker stderr unavailable".to_string())?;
+    Ok((child, stdin, stdout, stderr))
+}
+
+/// Entry point for the hidden `--intelli-worker` child process.
+pub fn run_worker_process() -> Result<(), String> {
+    use std::io::{BufRead, Write};
+    let config = aqiro_core::AppConfig::load_or_default();
+    let paths = aqiro_core::AppConfig::paths();
+    let store = IntelliStore::open(&paths.intelli_db_path(), &paths.intelli_tantivy_dir())?;
+    // FileIndex is not used for discovery by the Intelli worker; its selected
+    // folders are walked directly. Avoid opening the UI's filename Tantivy index.
+    let file_index = FileIndex::new();
+    let handle = IntelliWorkerHandle::start_local(
+        store,
+        file_index,
+        config.search.clone(),
+        config.intelli.clone(),
+    );
+
+    let (shutdown_tx, shutdown_rx) = channel::<()>();
+    let status_handle = handle.clone();
+    let stdout = std::sync::Arc::new(Mutex::new(std::io::stdout()));
+    let status_out = stdout.clone();
+    let status_thread = std::thread::Builder::new()
+        .name("aqiro-intelli-ipc-publish".into())
+        .spawn(move || {
+            loop {
+                if shutdown_rx.recv_timeout(Duration::from_millis(500)).is_ok() {
+                    break;
+                }
+                let snapshot = status_handle.stats_snapshot();
+                let Ok(mut out) = status_out.lock() else {
+                    break;
+                };
+                if serde_json::to_writer(&mut *out, &WorkerIpcMessage::Status(snapshot)).is_err()
+                    || out.write_all(b"\n").is_err()
+                    || out.flush().is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+
+    for line in std::io::stdin().lock().lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        let command: WorkerCmd = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+        match command {
+            WorkerCmd::EmbedQuery { request_id, query } => {
+                let query_out = stdout.clone();
+                std::thread::Builder::new()
+                    .name("aqiro-intelli-query-embedding".into())
+                    .spawn(move || {
+                        let result = SemanticService::embed_query(&query);
+                        if let Ok(mut out) = query_out.lock()
+                            && serde_json::to_writer(
+                                &mut *out,
+                                &WorkerIpcMessage::QueryEmbedding { request_id, result },
+                            )
+                            .is_ok()
+                        {
+                            let _ = out.write_all(b"\n");
+                            let _ = out.flush();
+                        }
+                    })
+                    .map_err(|e| e.to_string())?;
+            }
+            command => {
+                let shutdown = matches!(command, WorkerCmd::Shutdown);
+                handle.cmd_tx.send(command).map_err(|e| e.to_string())?;
+                if shutdown {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = shutdown_tx.send(());
+    let _ = status_thread.join();
+    Ok(())
+}
+
 impl Drop for IntelliWorkerHandle {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.send(WorkerCmd::Shutdown);
+        if Arc::strong_count(&self.lifetime) == 1 {
+            let _ = self.cmd_tx.send(WorkerCmd::Shutdown);
+        }
     }
 }
 
@@ -326,8 +643,16 @@ fn run_worker_loop(
                     load_ocr,
                     load_semantic,
                 } => {
+                    keep_ocr_loaded.store(load_ocr, Ordering::SeqCst);
                     handle_load_models(load_ocr, load_semantic);
                 }
+                WorkerCmd::UnloadModels => {
+                    keep_ocr_loaded.store(false, Ordering::SeqCst);
+                    OcrService::unload_now();
+                    SemanticService::unload_now();
+                    aqiro_platform::trim_process_memory();
+                }
+                WorkerCmd::EmbedQuery { .. } => {}
             }
         }
 
@@ -427,8 +752,16 @@ fn run_worker_loop(
                         load_ocr,
                         load_semantic,
                     } => {
+                        keep_ocr_loaded.store(load_ocr, Ordering::SeqCst);
                         handle_load_models(load_ocr, load_semantic);
                     }
+                    WorkerCmd::UnloadModels => {
+                        keep_ocr_loaded.store(false, Ordering::SeqCst);
+                        OcrService::unload_now();
+                        SemanticService::unload_now();
+                        aqiro_platform::trim_process_memory();
+                    }
+                    WorkerCmd::EmbedQuery { .. } => {}
                     WorkerCmd::Shutdown => return,
                 },
                 Err(_) => {}
@@ -536,6 +869,19 @@ fn run_worker_loop(
                         WorkerCmd::UpdateConfig { search, intelli } => {
                             search_cfg = *search;
                             intelli_cfg = *intelli;
+                        }
+                        WorkerCmd::LoadModels {
+                            load_ocr,
+                            load_semantic,
+                        } => {
+                            keep_ocr_loaded.store(load_ocr, Ordering::SeqCst);
+                            handle_load_models(load_ocr, load_semantic);
+                        }
+                        WorkerCmd::UnloadModels => {
+                            keep_ocr_loaded.store(false, Ordering::SeqCst);
+                            OcrService::unload_now();
+                            SemanticService::unload_now();
+                            aqiro_platform::trim_process_memory();
                         }
                         _ => {}
                     };
@@ -925,6 +1271,13 @@ pub fn is_path_eligible(
     search_cfg: &SearchConfig,
     intelli_cfg: &IntelliSearchConfig,
 ) -> bool {
+    if search_cfg
+        .excluded_paths
+        .iter()
+        .any(|excluded| crate::path_is_within(path, excluded))
+    {
+        return false;
+    }
     if intelli_cfg.indexed_directories.is_empty()
         || !intelli_cfg
             .indexed_directories

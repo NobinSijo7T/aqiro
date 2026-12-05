@@ -433,13 +433,20 @@ pub fn render_updates_settings_tab(
                 .map(|total| (*downloaded_bytes as f32 / total as f32).clamp(0.0, 1.0))
                 .unwrap_or(0.0);
             let label = total_bytes.map_or_else(
-                || format!("Downloading AQIRO v{version}: {}", format_bytes(*downloaded_bytes)),
-                |total| format!(
-                    "Downloading AQIRO v{version}: {} / {} ({:.0}%)",
-                    format_bytes(*downloaded_bytes),
-                    format_bytes(total),
-                    fraction * 100.0
-                ),
+                || {
+                    format!(
+                        "Downloading AQIRO v{version}: {}",
+                        format_bytes(*downloaded_bytes)
+                    )
+                },
+                |total| {
+                    format!(
+                        "Downloading AQIRO v{version}: {} / {} ({:.0}%)",
+                        format_bytes(*downloaded_bytes),
+                        format_bytes(total),
+                        fraction * 100.0
+                    )
+                },
             );
             ui.add(egui::ProgressBar::new(fraction).text(label));
             if update_capsule(ui, palette, "CANCEL DOWNLOAD", false).clicked() {
@@ -588,9 +595,12 @@ pub fn render_update_modals(
                         ui.set_width(500.0);
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(format!("AQIRO v{} is available", notif.available_version))
-                                    .font(FontId::new(21.0, serif_family()))
-                                    .color(palette.ink),
+                                RichText::new(format!(
+                                    "AQIRO v{} is available",
+                                    notif.available_version
+                                ))
+                                .font(FontId::new(21.0, serif_family()))
+                                .color(palette.ink),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if update_capsule(ui, palette, "CLOSE", false).clicked() {
@@ -609,14 +619,32 @@ pub fn render_update_modals(
                         );
 
                         match &state.download_state {
-                            UpdateDownloadState::Downloading { version, downloaded_bytes, total_bytes } => {
+                            UpdateDownloadState::Downloading {
+                                version,
+                                downloaded_bytes,
+                                total_bytes,
+                            } => {
                                 let fraction = total_bytes
                                     .filter(|total| *total > 0)
-                                    .map(|total| (*downloaded_bytes as f32 / total as f32).clamp(0.0, 1.0))
+                                    .map(|total| {
+                                        (*downloaded_bytes as f32 / total as f32).clamp(0.0, 1.0)
+                                    })
                                     .unwrap_or(0.0);
                                 let label = total_bytes.map_or_else(
-                                    || format!("Downloading v{version}: {}", format_bytes(*downloaded_bytes)),
-                                    |total| format!("Downloading v{version}: {} / {} ({:.0}%)", format_bytes(*downloaded_bytes), format_bytes(total), fraction * 100.0),
+                                    || {
+                                        format!(
+                                            "Downloading v{version}: {}",
+                                            format_bytes(*downloaded_bytes)
+                                        )
+                                    },
+                                    |total| {
+                                        format!(
+                                            "Downloading v{version}: {} / {} ({:.0}%)",
+                                            format_bytes(*downloaded_bytes),
+                                            format_bytes(total),
+                                            fraction * 100.0
+                                        )
+                                    },
                                 );
                                 ui.add_space(10.0);
                                 ui.add(egui::ProgressBar::new(fraction).text(label));
@@ -636,13 +664,16 @@ pub fn render_update_modals(
                         ui.horizontal_wrapped(|ui| {
                             match &state.download_state {
                                 UpdateDownloadState::Downloading { .. } => {
-                                    if update_capsule(ui, palette, "CANCEL DOWNLOAD", false).clicked() {
+                                    if update_capsule(ui, palette, "CANCEL DOWNLOAD", false)
+                                        .clicked()
+                                    {
                                         actions.push(UpdateUiAction::CancelDownload);
                                     }
                                 }
                                 UpdateDownloadState::ReadyToInstall { .. } => {
                                     if update_capsule(ui, palette, "INSTALL NOW", true).clicked() {
-                                        actions.push(UpdateUiAction::PromptLaunchDownloadedInstaller);
+                                        actions
+                                            .push(UpdateUiAction::PromptLaunchDownloadedInstaller);
                                     }
                                 }
                                 _ if cfg!(windows) && notif.recommended_asset.is_some() => {
@@ -651,8 +682,12 @@ pub fn render_update_modals(
                                     }
                                 }
                                 _ => {
-                                    if update_capsule(ui, palette, "OPEN RELEASE PAGE", true).clicked() {
-                                        actions.push(UpdateUiAction::OpenUrl(notif.release_page_url.clone()));
+                                    if update_capsule(ui, palette, "OPEN RELEASE PAGE", true)
+                                        .clicked()
+                                    {
+                                        actions.push(UpdateUiAction::OpenUrl(
+                                            notif.release_page_url.clone(),
+                                        ));
                                     }
                                 }
                             }

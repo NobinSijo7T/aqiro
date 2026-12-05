@@ -213,7 +213,7 @@ pub struct IntelliFailureRecord {
     pub epoch_secs: i64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IntelliStatsSnapshot {
     pub stage: IntelliIndexingStage,
     pub is_paused: bool,

@@ -71,6 +71,7 @@ pub enum SettingsCommand {
     IntelliUnloadModels,
     BrowseIntelliFolder,
     BrowseSearchFolder,
+    BrowseExcludeFolder,
     UpdateAction(UpdateUiAction),
 }
 
@@ -624,7 +625,7 @@ fn render_search_tab(
 
     ui.add_space(14.0);
     ui.label(
-        RichText::new("EXCLUDED FOLDER NAMES")
+        RichText::new("EXCLUDED FOLDER NAMES & LOCATIONS")
             .font(FontId::new(11.0, broad_sans_family()))
             .color(palette.ink_muted),
     );
@@ -640,6 +641,25 @@ fn render_search_tab(
             config.search.excluded_directories.remove(idx);
         }
     });
+    let mut remove_excluded_path = None;
+    for (idx, path) in config.search.excluded_paths.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(path.display().to_string())
+                        .font(FontId::new(11.0, mono_family()))
+                        .color(palette.ink),
+                )
+                .wrap(),
+            );
+            if render_capsule(ui, palette, "REMOVE", false).clicked() {
+                remove_excluded_path = Some(idx);
+            }
+        });
+    }
+    if let Some(idx) = remove_excluded_path {
+        config.search.excluded_paths.remove(idx);
+    }
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         let excl_resp = underlined_input(
@@ -651,12 +671,14 @@ fn render_search_tab(
         );
         let enter_excl = excl_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         ui.add_space(8.0);
-        if enter_excl || render_capsule(ui, palette, "EXCLUDE", false).clicked() {
+        if enter_excl {
             let trimmed = new_excl_input.trim().to_string();
             if !trimmed.is_empty() && !config.search.excluded_directories.contains(&trimmed) {
                 config.search.excluded_directories.push(trimmed);
                 new_excl_input.clear();
             }
+        } else if render_capsule(ui, palette, "EXCLUDE", false).clicked() {
+            cmds.push(SettingsCommand::BrowseExcludeFolder);
         }
     });
 

@@ -2,7 +2,7 @@ use crate::extractor::ContentSourceKind;
 use aqiro_core::storage::now_epoch_secs;
 use aqiro_core::{IntelliFailureRecord, IntelliSearchConfig};
 use aqiro_semantic::{SEMANTIC_MODEL_VERSION, decode_f16_le_dot, encode_f16_le};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,7 +67,7 @@ pub struct IntelliStore {
 
 struct ContentTantivy {
     reader: IndexReader,
-    writer: Mutex<IndexWriter>,
+    writer: Option<Mutex<IndexWriter>>,
     f_path: tantivy::schema::Field,
     f_file_name: tantivy::schema::Field,
     f_file_kind: tantivy::schema::Field,
@@ -78,7 +78,7 @@ struct ContentTantivy {
 }
 
 impl ContentTantivy {
-    fn open_or_ram(dir: Option<&Path>) -> tantivy::Result<Self> {
+    fn open_or_ram(dir: Option<&Path>, read_only: bool) -> tantivy::Result<Self> {
         let mut sb = Schema::builder();
         let f_path = sb.add_text_field("path", STRING | STORED);
         let f_file_name = sb.add_text_field("file_name", TEXT | STORED);
@@ -89,15 +89,29 @@ impl ContentTantivy {
         let f_content = sb.add_text_field("content_text", TEXT | STORED);
         let schema = sb.build();
 
-        let index = match dir {
-            Some(d) if std::fs::create_dir_all(d).is_ok() => {
-                Index::open_or_create(tantivy::directory::MmapDirectory::open(d)?, schema.clone())
-                    .unwrap_or_else(|_| Index::create_in_ram(schema.clone()))
+        let index = if read_only {
+            let d = dir.ok_or_else(|| {
+                tantivy::TantivyError::InvalidArgument(
+                    "read-only Intelli index path is missing".into(),
+                )
+            })?;
+            Index::open(tantivy::directory::MmapDirectory::open(d)?)?
+        } else {
+            match dir {
+                Some(d) if std::fs::create_dir_all(d).is_ok() => Index::open_or_create(
+                    tantivy::directory::MmapDirectory::open(d)?,
+                    schema.clone(),
+                )
+                .unwrap_or_else(|_| Index::create_in_ram(schema.clone())),
+                _ => Index::create_in_ram(schema.clone()),
             }
-            _ => Index::create_in_ram(schema.clone()),
         };
 
-        let writer = index.writer_with_num_threads(1, 15_000_000)?;
+        let writer = if read_only {
+            None
+        } else {
+            Some(Mutex::new(index.writer_with_num_threads(1, 15_000_000)?))
+        };
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
@@ -105,7 +119,7 @@ impl ContentTantivy {
 
         Ok(Self {
             reader,
-            writer: Mutex::new(writer),
+            writer,
             f_path,
             f_file_name,
             f_file_kind,
@@ -123,7 +137,14 @@ impl ContentTantivy {
         file_kind: &str,
         chunks: &[ChunkToPersist],
     ) -> tantivy::Result<()> {
-        let mut writer = self.writer.lock().expect("intelli tantivy writer lock");
+        let mut writer = self
+            .writer
+            .as_ref()
+            .ok_or_else(|| {
+                tantivy::TantivyError::InvalidArgument("read-only Intelli index".into())
+            })?
+            .lock()
+            .expect("intelli tantivy writer lock");
         writer.delete_term(Term::from_field_text(self.f_path, path));
         for ch in chunks {
             let mut doc = TantivyDocument::default();
@@ -145,7 +166,14 @@ impl ContentTantivy {
         if paths.is_empty() {
             return Ok(());
         }
-        let mut writer = self.writer.lock().expect("intelli tantivy writer lock");
+        let mut writer = self
+            .writer
+            .as_ref()
+            .ok_or_else(|| {
+                tantivy::TantivyError::InvalidArgument("read-only Intelli index".into())
+            })?
+            .lock()
+            .expect("intelli tantivy writer lock");
         for p in paths {
             writer.delete_term(Term::from_field_text(self.f_path, p));
         }
@@ -155,7 +183,14 @@ impl ContentTantivy {
     }
 
     fn clear_all(&self) -> tantivy::Result<()> {
-        let mut writer = self.writer.lock().expect("intelli tantivy writer lock");
+        let mut writer = self
+            .writer
+            .as_ref()
+            .ok_or_else(|| {
+                tantivy::TantivyError::InvalidArgument("read-only Intelli index".into())
+            })?
+            .lock()
+            .expect("intelli tantivy writer lock");
         writer.delete_all_documents()?;
         writer.commit()?;
         self.reader.reload()?;
@@ -167,6 +202,7 @@ impl ContentTantivy {
         if trimmed.is_empty() {
             return Vec::new();
         }
+        let _ = self.reader.reload();
         let searcher = self.reader.searcher();
         let mut qp = TantivyQP::for_index(searcher.index(), vec![self.f_content, self.f_file_name]);
         qp.set_conjunction_by_default();
@@ -255,7 +291,8 @@ impl IntelliStore {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
-        let tantivy = ContentTantivy::open_or_ram(Some(tantivy_dir)).map_err(|e| e.to_string())?;
+        let tantivy =
+            ContentTantivy::open_or_ram(Some(tantivy_dir), false).map_err(|e| e.to_string())?;
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
             tantivy: Arc::new(tantivy),
@@ -268,9 +305,29 @@ impl IntelliStore {
         Ok(store)
     }
 
+    /// Opens the shared IntelliSearch indexes without acquiring write access.
+    pub fn open_read_only(db_path: &Path, tantivy_dir: &Path) -> Result<Self, String> {
+        let conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| e.to_string())?;
+        let tantivy =
+            ContentTantivy::open_or_ram(Some(tantivy_dir), true).map_err(|e| e.to_string())?;
+        let store = Self {
+            conn: Arc::new(Mutex::new(conn)),
+            tantivy: Arc::new(tantivy),
+            db_path: Some(db_path.to_path_buf()),
+            tantivy_dir: Some(tantivy_dir.to_path_buf()),
+            cached_storage_bytes: Arc::new(AtomicU64::new(0)),
+        };
+        store.refresh_storage_bytes();
+        Ok(store)
+    }
+
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
-        let tantivy = ContentTantivy::open_or_ram(None).map_err(|e| e.to_string())?;
+        let tantivy = ContentTantivy::open_or_ram(None, false).map_err(|e| e.to_string())?;
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
             tantivy: Arc::new(tantivy),

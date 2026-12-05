@@ -47,9 +47,14 @@ fn init_logging() -> Arc<RotatingLogFile> {
 
     let logs_dir = AppConfig::logs_dir();
     let also_stderr = cfg!(not(windows)) || cfg!(feature = "dev-console");
+    let log_name = if std::env::var_os("AQIRO_INTELLI_WORKER_CHILD").is_some() {
+        "intelli-worker.log"
+    } else {
+        "aqiro.log"
+    };
     let sink = Arc::new(RotatingLogFile::new(
         &logs_dir,
-        "aqiro.log",
+        log_name,
         DEFAULT_MAX_LOG_BYTES,
         DEFAULT_MAX_LOG_FILES,
         also_stderr,
@@ -83,6 +88,19 @@ fn main() -> eframe::Result<()> {
     }
     if args.iter().any(|a| a == "--quit") {
         let _ = send_ipc_command(IpcCommand::Quit);
+        return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--intelli-worker") {
+        init_logging();
+        if let Err(err) = AppConfig::ensure_data_dirs() {
+            eprintln!("failed to initialize AQIRO data directories: {err}");
+            std::process::exit(1);
+        }
+        if let Err(err) = aqiro_indexer::run_worker_process() {
+            eprintln!("IntelliSearch worker stopped: {err}");
+            std::process::exit(1);
+        }
         return Ok(());
     }
 
@@ -120,20 +138,34 @@ fn main() -> eframe::Result<()> {
     let index_dir = AppConfig::index_dir();
     let file_index = FileIndex::with_index_dir(Some(&index_dir));
     let paths = AppConfig::paths();
-    let intelli_store = IntelliStore::open(&paths.intelli_db_path(), &paths.intelli_tantivy_dir())
-        .unwrap_or_else(|err| {
-            tracing::warn!(
-                ?err,
-                "failed to open intelli index db; using in-memory store"
-            );
-            IntelliStore::open_in_memory().expect("in-memory intelli store")
-        });
+    let intelli_store = if args.iter().any(|a| a == "--check-headless") {
+        IntelliStore::open(&paths.intelli_db_path(), &paths.intelli_tantivy_dir())
+    } else {
+        // Create the on-disk schema before opening a read-only UI connection.
+        // The writer is dropped here; the child process becomes the only writer.
+        IntelliStore::open(&paths.intelli_db_path(), &paths.intelli_tantivy_dir()).and_then(
+            |store| {
+                drop(store);
+                IntelliStore::open_read_only(&paths.intelli_db_path(), &paths.intelli_tantivy_dir())
+            },
+        )
+    }
+    .unwrap_or_else(|err| {
+        tracing::warn!(
+            ?err,
+            "failed to open IntelliSearch index; using in-memory store"
+        );
+        IntelliStore::open_in_memory().expect("in-memory IntelliSearch store")
+    });
     let app_provider = Arc::new(AppProvider::new());
     let file_provider = Arc::new(FileProvider::new(file_index.clone()));
     let intelli_provider = Arc::new(IntelliSearchProvider::new(intelli_store.clone()));
 
-    let providers: Vec<Arc<dyn SearchProvider>> =
-        vec![app_provider.clone(), file_provider, intelli_provider];
+    let providers: Vec<Arc<dyn SearchProvider>> = vec![
+        app_provider.clone(),
+        file_provider.clone(),
+        intelli_provider,
+    ];
     let search_engine = SearchEngine::new(providers, usage_store.clone());
 
     let runtime = Arc::new(
@@ -160,6 +192,21 @@ fn main() -> eframe::Result<()> {
 
     let _instance_lock = acquire_single_instance_lock();
 
+    let intelli_worker = IntelliWorkerHandle::start(
+        intelli_store.clone(),
+        file_index.clone(),
+        config.search.clone(),
+        config.intelli.clone(),
+    );
+    // Runtime searches delegate embedding inference to the worker process.
+    let intelli_provider = Arc::new(IntelliSearchProvider::with_worker(
+        intelli_store,
+        intelli_worker.clone(),
+    ));
+    let providers: Vec<Arc<dyn SearchProvider>> =
+        vec![app_provider.clone(), file_provider, intelli_provider];
+    let search_engine = SearchEngine::new(providers, usage_store.clone());
+
     let start_hidden = args.iter().any(|a| a == "--hidden");
     let start_in_settings = args.iter().any(|a| a == "--settings");
     let force_onboarding = args.iter().any(|a| a == "--onboarding");
@@ -170,13 +217,6 @@ fn main() -> eframe::Result<()> {
             && !start_in_settings
             && !force_launcher
             && !start_hidden);
-
-    let intelli_worker = IntelliWorkerHandle::start(
-        intelli_store,
-        file_index.clone(),
-        config.search.clone(),
-        config.intelli.clone(),
-    );
 
     // Defer background indexing until first-run onboarding finishes so users choose scope first
     if !start_in_onboarding {
