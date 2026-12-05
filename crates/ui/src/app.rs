@@ -24,7 +24,7 @@ use aqiro_core::{
     AppearanceConfig, CategoryFilter, ClipboardEntry, ClipboardEntryKind, ClipboardStore, IconHint,
     IntelliIndexingStage, ResultAction, SearchMode, SearchResult, UsageStore, WebSearchEngine,
 };
-use aqiro_indexer::{FileIndex, IntelliWorkerHandle, LiveFileWatcher};
+use aqiro_indexer::{FileIndex, IntelliProgressDetails, IntelliWorkerHandle, LiveFileWatcher};
 use aqiro_ocr::OcrService;
 use aqiro_platform::{
     ClipboardEvent, ClipboardServiceHandle, HotkeyHandle, HotkeyStatus, IpcCommand, IpcListener,
@@ -242,6 +242,11 @@ pub struct LauncherApp {
     selected_index: usize,
     last_elapsed_ms: f64,
     show_actions_drawer: bool,
+    show_intelli_progress_details: bool,
+    intelli_progress_details: Option<IntelliProgressDetails>,
+    intelli_progress_page: usize,
+    intelli_progress_tab: usize,
+    intelli_progress_sort_by_extension: bool,
     request_focus_input: bool,
     pending_confirm: Option<PendingConfirmation>,
     status_banner: Option<(String, Instant)>,
@@ -288,6 +293,15 @@ pub struct LauncherApp {
 }
 
 impl LauncherApp {
+    fn refresh_intelli_progress_details(&mut self) {
+        let offset = self.intelli_progress_page.saturating_mul(64);
+        let mut details = self.intelli_worker.progress_details(offset);
+        if self.intelli_progress_sort_by_extension {
+            details.sort_by_extension();
+        }
+        self.intelli_progress_details = Some(details);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         cc: &eframe::CreationContext<'_>,
@@ -511,6 +525,11 @@ impl LauncherApp {
             selected_index: 0,
             last_elapsed_ms: 0.0,
             show_actions_drawer: false,
+            show_intelli_progress_details: false,
+            intelli_progress_details: None,
+            intelli_progress_page: 0,
+            intelli_progress_tab: 0,
+            intelli_progress_sort_by_extension: false,
             request_focus_input: launch.start_visible && initial_screen == ActiveScreen::Launcher,
             pending_confirm: None,
             status_banner: None,
@@ -2931,6 +2950,10 @@ impl eframe::App for LauncherApp {
                             request_focus_input: &mut self.request_focus_input,
                             intelli_search_enabled: self.config.intelli.enabled,
                             intelli_stats: intelli_stats.as_ref(),
+                            show_intelli_progress_details: self.show_intelli_progress_details,
+                            intelli_progress_details: self.intelli_progress_details.as_ref(),
+                            intelli_progress_tab: self.intelli_progress_tab,
+                            intelli_progress_sort_by_extension: self.intelli_progress_sort_by_extension,
                             preview_cache_path: &mut self.preview_cache_path,
                             preview_cache_text: &mut self.preview_cache_text,
                             preview_cache_image: &mut self.preview_cache_image,
@@ -3017,6 +3040,10 @@ impl eframe::App for LauncherApp {
                                 }
                                 LauncherUiCommand::ToggleIntelliSearch(enabled) => {
                                     self.config.intelli.enabled = enabled;
+                                    if !enabled {
+                                        self.show_intelli_progress_details = false;
+                                        self.intelli_progress_details = None;
+                                    }
                                     self.applied_intelli_config = self.config.intelli.clone();
                                     let _ = self.config.save();
                                     self.selected_index = 0;
@@ -3035,6 +3062,34 @@ impl eframe::App for LauncherApp {
                                         }
                                     }
                                     self.dispatch_search();
+                                }
+                                LauncherUiCommand::ToggleIntelliProgressDetails => {
+                                    self.show_intelli_progress_details =
+                                        !self.show_intelli_progress_details;
+                                    if self.show_intelli_progress_details {
+                                        self.intelli_progress_page = 0;
+                                        self.intelli_progress_tab = 0;
+                                        self.refresh_intelli_progress_details();
+                                    }
+                                }
+                                LauncherUiCommand::RefreshIntelliProgressDetails => {
+                                    self.refresh_intelli_progress_details();
+                                }
+                                LauncherUiCommand::IntelliPendingPage(page) => {
+                                    self.intelli_progress_page = page;
+                                    self.refresh_intelli_progress_details();
+                                }
+                                LauncherUiCommand::IntelliProgressTab(tab) => {
+                                    self.intelli_progress_tab = tab.min(2);
+                                }
+                                LauncherUiCommand::ToggleIntelliProgressSort => {
+                                    self.intelli_progress_sort_by_extension =
+                                        !self.intelli_progress_sort_by_extension;
+                                    self.refresh_intelli_progress_details();
+                                }
+                                LauncherUiCommand::RetryIntelliWorker => {
+                                    self.intelli_worker.retry_worker();
+                                    self.set_status("Restarting IntelliSearch worker...");
                                 }
                                 LauncherUiCommand::RefreshAiModels => {
                                     let p = self.config.ai.provider;

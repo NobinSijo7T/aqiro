@@ -12,7 +12,9 @@ pub use extractor::{
     ContentSourceKind, ExtractedSegment, ExtractionOutcome, SupportedFileKind,
     classify_supported_extension, extract_file_content,
 };
-pub use intelli_store::{ChunkToPersist, IntelliChunkHit, IntelliStore, QueuedJob};
+pub use intelli_store::{
+    ChunkToPersist, IntelliChunkHit, IntelliProgressDetails, IntelliStore, QueuedJob,
+};
 pub use intelli_worker::{IntelliWorkerHandle, process_job_sync, run_worker_process};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

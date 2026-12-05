@@ -44,6 +44,30 @@ pub struct QueuedJob {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct IntelliProgressDetails {
+    pub pending_files: Vec<PathBuf>,
+    pub pending_total: usize,
+    pub pending_offset: usize,
+    pub pending_page_size: usize,
+    pub recently_completed_files: Vec<PathBuf>,
+}
+
+impl IntelliProgressDetails {
+    pub fn sort_by_extension(&mut self) {
+        fn key(path: &PathBuf) -> (String, String) {
+            (
+                path.extension()
+                    .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default(),
+                path.to_string_lossy().to_ascii_lowercase(),
+            )
+        }
+        self.pending_files.sort_by_cached_key(key);
+        self.recently_completed_files.sort_by_cached_key(key);
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct DbAggregateStats {
     pub total_indexed_documents: usize,
     pub images_processed: usize,
@@ -1034,6 +1058,49 @@ impl IntelliStore {
 
     pub fn storage_bytes(&self) -> u64 {
         self.cached_storage_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Small, on-demand view of the queue and recent completions. Called only
+    /// when the user opens IntelliSearch progress details.
+    pub fn progress_details(
+        &self,
+        pending_offset: usize,
+        pending_limit: usize,
+        completed_limit: usize,
+    ) -> IntelliProgressDetails {
+        let conn = self.conn.lock().expect("intelli db lock");
+        let pending_total = conn
+            .query_row("SELECT COUNT(*) FROM indexing_queue", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap_or(0)
+            .max(0) as usize;
+        let pending_page_size = pending_limit.clamp(1, 64);
+        let pending_offset = if pending_total == 0 {
+            0
+        } else {
+            pending_offset.min(((pending_total - 1) / pending_page_size) * pending_page_size)
+        };
+        let mut pending_files = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT path FROM indexing_queue ORDER BY enqueued_epoch ASC, path ASC LIMIT ?1 OFFSET ?2",
+        ) && let Ok(rows) = stmt.query_map([pending_page_size as i64, pending_offset as i64], |row| row.get::<_, String>(0)) {
+            pending_files.extend(rows.flatten().map(PathBuf::from));
+        }
+
+        let mut recently_completed_files = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT path FROM indexed_documents WHERE status = 'completed' ORDER BY updated_epoch DESC LIMIT ?1",
+        ) && let Ok(rows) = stmt.query_map([completed_limit.min(20) as i64], |row| row.get::<_, String>(0)) {
+            recently_completed_files.extend(rows.flatten().map(PathBuf::from));
+        }
+        IntelliProgressDetails {
+            pending_files,
+            pending_total,
+            pending_offset,
+            pending_page_size,
+            recently_completed_files,
+        }
     }
 
     pub fn refresh_storage_bytes(&self) {
