@@ -24,7 +24,7 @@ use aqiro_core::{
     AppearanceConfig, CategoryFilter, ClipboardEntry, ClipboardEntryKind, ClipboardStore, IconHint,
     IntelliIndexingStage, ResultAction, SearchMode, SearchResult, UsageStore, WebSearchEngine,
 };
-use aqiro_indexer::{FileIndex, IntelliWorkerHandle, LiveFileWatcher};
+use aqiro_indexer::{FileIndex, IntelliProgressDetails, IntelliWorkerHandle, LiveFileWatcher};
 use aqiro_ocr::OcrService;
 use aqiro_platform::{
     ClipboardEvent, ClipboardServiceHandle, HotkeyHandle, HotkeyStatus, IpcCommand, IpcListener,
@@ -111,8 +111,15 @@ enum PendingImageTarget {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingPicker {
-    Folder { from_onboarding: bool },
+    Folder { target: FolderPickerTarget },
     Image(PendingImageTarget),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FolderPickerTarget {
+    SearchIndex,
+    IntelliSearch,
+    SearchExclusion,
 }
 
 struct PickerSendGuard<T> {
@@ -217,8 +224,8 @@ pub struct LauncherApp {
     palette_extract_rx: Receiver<PaletteExtractMsg>,
     image_pick_tx: Sender<(PendingImageTarget, Option<PathBuf>)>,
     image_pick_rx: Receiver<(PendingImageTarget, Option<PathBuf>)>,
-    folder_pick_tx: Sender<(bool, Option<PathBuf>)>,
-    folder_pick_rx: Receiver<(bool, Option<PathBuf>)>,
+    folder_pick_tx: Sender<(FolderPickerTarget, Option<PathBuf>)>,
+    folder_pick_rx: Receiver<(FolderPickerTarget, Option<PathBuf>)>,
     folder_browsing: bool,
     background_wallpaper: Option<(PathBuf, TextureHandle)>,
     active_extracted_palette: Option<(String, String, ExtractedWallpaperPalette)>,
@@ -235,13 +242,18 @@ pub struct LauncherApp {
     selected_index: usize,
     last_elapsed_ms: f64,
     show_actions_drawer: bool,
+    show_intelli_progress_details: bool,
+    intelli_progress_details: Option<IntelliProgressDetails>,
+    intelli_progress_page: usize,
+    intelli_progress_tab: usize,
+    intelli_progress_sort_by_extension: bool,
     request_focus_input: bool,
     pending_confirm: Option<PendingConfirmation>,
     status_banner: Option<(String, Instant)>,
     debounce_deadline: Option<Instant>,
     last_theme_dark: Option<bool>,
     effects_applied: bool,
-    applied_index_snapshot: (Vec<PathBuf>, Vec<String>, usize, bool),
+    applied_index_snapshot: (Vec<PathBuf>, Vec<String>, Vec<PathBuf>, usize, bool),
     applied_default_mode: SearchMode,
     applied_web_grounding_default: bool,
     applied_intelli_config: aqiro_core::IntelliSearchConfig,
@@ -281,6 +293,15 @@ pub struct LauncherApp {
 }
 
 impl LauncherApp {
+    fn refresh_intelli_progress_details(&mut self) {
+        let offset = self.intelli_progress_page.saturating_mul(64);
+        let mut details = self.intelli_worker.progress_details(offset);
+        if self.intelli_progress_sort_by_extension {
+            details.sort_by_extension();
+        }
+        self.intelli_progress_details = Some(details);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         cc: &eframe::CreationContext<'_>,
@@ -434,6 +455,7 @@ impl LauncherApp {
         let init_index_snapshot = (
             config.search.indexed_directories.clone(),
             config.search.excluded_directories.clone(),
+            config.search.excluded_paths.clone(),
             config.search.max_index_depth,
             config.search.enable_file_provider,
         );
@@ -503,6 +525,11 @@ impl LauncherApp {
             selected_index: 0,
             last_elapsed_ms: 0.0,
             show_actions_drawer: false,
+            show_intelli_progress_details: false,
+            intelli_progress_details: None,
+            intelli_progress_page: 0,
+            intelli_progress_tab: 0,
+            intelli_progress_sort_by_extension: false,
             request_focus_input: launch.start_visible && initial_screen == ActiveScreen::Launcher,
             pending_confirm: None,
             status_banner: None,
@@ -662,7 +689,7 @@ impl LauncherApp {
 
     fn begin_picker_launch(&mut self, ctx: &egui::Context, picker: PendingPicker) {
         match picker {
-            PendingPicker::Folder { from_onboarding } => {
+            PendingPicker::Folder { target } => {
                 if self.folder_browsing {
                     return;
                 }
@@ -670,17 +697,19 @@ impl LauncherApp {
                 self.set_status("Opening folder picker...");
                 ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
                 ctx.request_repaint();
-                let guard = PickerSendGuard::new(
-                    self.folder_pick_tx.clone(),
-                    (from_onboarding, None),
-                    ctx.clone(),
-                );
+                let guard =
+                    PickerSendGuard::new(self.folder_pick_tx.clone(), (target, None), ctx.clone());
                 if let Err(err) = std::thread::Builder::new()
                     .name("aqiro-folder-picker".to_string())
                     .spawn(move || {
                         std::thread::sleep(Duration::from_millis(50));
-                        let picked = pick_directory_path("Select Folder for Intelli Search");
-                        guard.finish((from_onboarding, picked));
+                        let title = match target {
+                            FolderPickerTarget::IntelliSearch => "Select Folder for Intelli Search",
+                            FolderPickerTarget::SearchIndex => "Select Folder to Index",
+                            FolderPickerTarget::SearchExclusion => "Select Folder to Exclude",
+                        };
+                        let picked = pick_directory_path(title);
+                        guard.finish((target, picked));
                     })
                 {
                     tracing::warn!(%err, "failed to spawn folder picker thread");
@@ -734,8 +763,8 @@ impl LauncherApp {
         }
     }
 
-    fn spawn_folder_picker(&mut self, ctx: &egui::Context, from_onboarding: bool) {
-        self.begin_picker_launch(ctx, PendingPicker::Folder { from_onboarding });
+    fn spawn_folder_picker(&mut self, ctx: &egui::Context, target: FolderPickerTarget) {
+        self.begin_picker_launch(ctx, PendingPicker::Folder { target });
     }
 
     fn watch_search_config(&self) -> aqiro_core::SearchConfig {
@@ -1837,7 +1866,7 @@ impl LauncherApp {
             self.file_index.spawn_rebuild(self.config.search.clone());
             let watch_cfg = self.watch_search_config();
             if let Some(w) = &self.file_watcher {
-                w.reconfigure(&watch_cfg.indexed_directories);
+                w.reconfigure(&watch_cfg);
             } else {
                 self.file_watcher = LiveFileWatcher::start_with_intelli(
                     self.file_index.clone(),
@@ -2133,11 +2162,11 @@ impl LauncherApp {
 
         let mut picked_folders = Vec::new();
         let mut folder_picker_closed = false;
-        while let Ok((_from_onboarding, opt_path)) = self.folder_pick_rx.try_recv() {
+        while let Ok((target, opt_path)) = self.folder_pick_rx.try_recv() {
             self.folder_browsing = false;
             folder_picker_closed = true;
             if let Some(path) = opt_path {
-                picked_folders.push(path);
+                picked_folders.push((target, path));
             }
             ctx.request_repaint();
         }
@@ -2146,27 +2175,57 @@ impl LauncherApp {
         }
         if !picked_folders.is_empty() {
             let mut added = false;
+            let mut added_to_intelli = false;
+            let mut added_to_exclusions = false;
             let mut already_present = false;
             let mut invalid = false;
-            for path in picked_folders {
+            for (target, path) in picked_folders {
                 if !path.is_dir() {
                     invalid = true;
                     continue;
                 }
-                if !self.config.intelli.indexed_directories.contains(&path) {
-                    self.config.intelli.indexed_directories.push(path);
-                    self.config.intelli.enabled = true;
-                    added = true;
-                } else {
-                    already_present = true;
+                match target {
+                    FolderPickerTarget::IntelliSearch => {
+                        if !self.config.intelli.indexed_directories.contains(&path) {
+                            self.config.intelli.indexed_directories.push(path);
+                            self.config.intelli.enabled = true;
+                            added = true;
+                            added_to_intelli = true;
+                        } else {
+                            already_present = true;
+                        }
+                    }
+                    FolderPickerTarget::SearchIndex => {
+                        if !self.config.search.indexed_directories.contains(&path) {
+                            self.config.search.indexed_directories.push(path);
+                            added = true;
+                        } else {
+                            already_present = true;
+                        }
+                    }
+                    FolderPickerTarget::SearchExclusion => {
+                        if !self.config.search.excluded_paths.contains(&path) {
+                            self.config.search.excluded_paths.push(path);
+                            added = true;
+                            added_to_exclusions = true;
+                        } else {
+                            already_present = true;
+                        }
+                    }
                 }
             }
             if added {
                 let _ = self.config.save();
                 self.sync_after_settings_edit(ctx);
-                self.set_status("Added folder to Intelli Search");
+                self.set_status(if added_to_exclusions {
+                    "Added folder exclusion"
+                } else if added_to_intelli {
+                    "Added folder to Intelli Search"
+                } else {
+                    "Added folder to search index"
+                });
             } else if already_present {
-                self.set_status("Folder already indexed for Intelli Search");
+                self.set_status("Folder is already indexed");
             } else if invalid {
                 self.set_status("Selected path is not an accessible folder");
             }
@@ -2246,6 +2305,7 @@ impl LauncherApp {
                                         self.update_state.session_notified_version =
                                             Some(notif.available_version.clone());
                                         self.update_state.active_notification = Some(notif.clone());
+                                        self.update_state.show_available_modal = !manual;
                                         if self.config.updates.effective_automatic_downloads()
                                             && notif.recommended_asset.is_some()
                                             && matches!(
@@ -2398,6 +2458,7 @@ impl LauncherApp {
         let cur_snapshot = (
             self.config.search.indexed_directories.clone(),
             self.config.search.excluded_directories.clone(),
+            self.config.search.excluded_paths.clone(),
             self.config.search.max_index_depth,
             self.config.search.enable_file_provider,
         );
@@ -2407,7 +2468,7 @@ impl LauncherApp {
                 self.file_index.spawn_rebuild(self.config.search.clone());
                 let watch_cfg = self.watch_search_config();
                 if let Some(w) = &self.file_watcher {
-                    w.reconfigure(&watch_cfg.indexed_directories);
+                    w.reconfigure(&watch_cfg);
                 } else {
                     self.file_watcher = LiveFileWatcher::start_with_intelli(
                         self.file_index.clone(),
@@ -2426,7 +2487,7 @@ impl LauncherApp {
             if self.config.search.enable_file_provider {
                 let watch_cfg = self.watch_search_config();
                 if let Some(w) = &self.file_watcher {
-                    w.reconfigure(&watch_cfg.indexed_directories);
+                    w.reconfigure(&watch_cfg);
                 }
             }
             self.intelli_worker
@@ -2677,21 +2738,12 @@ impl eframe::App for LauncherApp {
             self.config.layout.remembered_y = Some(outer.min.y);
         }
 
-        let open_anim = if self.config.appearance.show_animations {
-            ctx.animate_bool_responsive(egui::Id::unique("launcher_open_anim"), self.is_visible)
-        } else if self.is_visible {
-            1.0
-        } else {
-            0.0
-        };
-
-        let frame_bg = palette.canvas.gamma_multiply(open_anim.max(0.05));
         let shadow = Shadow::NONE;
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(frame_bg)
+                    .fill(palette.canvas)
                     .stroke(palette.hairline_stroke())
                     .corner_radius(palette.panel_radius)
                     .shadow(shadow)
@@ -2802,7 +2854,13 @@ impl eframe::App for LauncherApp {
                                     self.open_external_url(&ctx, url);
                                 }
                                 OnboardingCommand::BrowseIntelliFolder => {
-                                    self.spawn_folder_picker(&ctx, true);
+                                    self.spawn_folder_picker(&ctx, FolderPickerTarget::IntelliSearch);
+                                }
+                                OnboardingCommand::BrowseSearchFolder => {
+                                    self.spawn_folder_picker(&ctx, FolderPickerTarget::SearchIndex);
+                                }
+                                OnboardingCommand::BrowseExcludeFolder => {
+                                    self.spawn_folder_picker(&ctx, FolderPickerTarget::SearchExclusion);
                                 }
                                 OnboardingCommand::SelectTheme(id) => {
                                     self.handle_theme_studio_command(
@@ -2892,6 +2950,10 @@ impl eframe::App for LauncherApp {
                             request_focus_input: &mut self.request_focus_input,
                             intelli_search_enabled: self.config.intelli.enabled,
                             intelli_stats: intelli_stats.as_ref(),
+                            show_intelli_progress_details: self.show_intelli_progress_details,
+                            intelli_progress_details: self.intelli_progress_details.as_ref(),
+                            intelli_progress_tab: self.intelli_progress_tab,
+                            intelli_progress_sort_by_extension: self.intelli_progress_sort_by_extension,
                             preview_cache_path: &mut self.preview_cache_path,
                             preview_cache_text: &mut self.preview_cache_text,
                             preview_cache_image: &mut self.preview_cache_image,
@@ -2978,6 +3040,10 @@ impl eframe::App for LauncherApp {
                                 }
                                 LauncherUiCommand::ToggleIntelliSearch(enabled) => {
                                     self.config.intelli.enabled = enabled;
+                                    if !enabled {
+                                        self.show_intelli_progress_details = false;
+                                        self.intelli_progress_details = None;
+                                    }
                                     self.applied_intelli_config = self.config.intelli.clone();
                                     let _ = self.config.save();
                                     self.selected_index = 0;
@@ -2996,6 +3062,34 @@ impl eframe::App for LauncherApp {
                                         }
                                     }
                                     self.dispatch_search();
+                                }
+                                LauncherUiCommand::ToggleIntelliProgressDetails => {
+                                    self.show_intelli_progress_details =
+                                        !self.show_intelli_progress_details;
+                                    if self.show_intelli_progress_details {
+                                        self.intelli_progress_page = 0;
+                                        self.intelli_progress_tab = 0;
+                                        self.refresh_intelli_progress_details();
+                                    }
+                                }
+                                LauncherUiCommand::RefreshIntelliProgressDetails => {
+                                    self.refresh_intelli_progress_details();
+                                }
+                                LauncherUiCommand::IntelliPendingPage(page) => {
+                                    self.intelli_progress_page = page;
+                                    self.refresh_intelli_progress_details();
+                                }
+                                LauncherUiCommand::IntelliProgressTab(tab) => {
+                                    self.intelli_progress_tab = tab.min(2);
+                                }
+                                LauncherUiCommand::ToggleIntelliProgressSort => {
+                                    self.intelli_progress_sort_by_extension =
+                                        !self.intelli_progress_sort_by_extension;
+                                    self.refresh_intelli_progress_details();
+                                }
+                                LauncherUiCommand::RetryIntelliWorker => {
+                                    self.intelli_worker.retry_worker();
+                                    self.set_status("Restarting IntelliSearch worker...");
                                 }
                                 LauncherUiCommand::RefreshAiModels => {
                                     let p = self.config.ai.provider;
@@ -3212,7 +3306,7 @@ impl eframe::App for LauncherApp {
                                     self.file_index.spawn_rebuild(self.config.search.clone());
                                     let watch_cfg = self.watch_search_config();
                                     if let Some(w) = &self.file_watcher {
-                                        w.reconfigure(&watch_cfg.indexed_directories);
+                                        w.reconfigure(&watch_cfg);
                                     } else {
                                         self.file_watcher = LiveFileWatcher::start_with_intelli(
                                             self.file_index.clone(),
@@ -3365,7 +3459,13 @@ impl eframe::App for LauncherApp {
                                     self.set_status("Unloaded local OCR & semantic models");
                                 }
                                 SettingsCommand::BrowseIntelliFolder => {
-                                    self.spawn_folder_picker(&ctx, false);
+                                    self.spawn_folder_picker(&ctx, FolderPickerTarget::IntelliSearch);
+                                }
+                                SettingsCommand::BrowseSearchFolder => {
+                                    self.spawn_folder_picker(&ctx, FolderPickerTarget::SearchIndex);
+                                }
+                                SettingsCommand::BrowseExcludeFolder => {
+                                    self.spawn_folder_picker(&ctx, FolderPickerTarget::SearchExclusion);
                                 }
                                 SettingsCommand::UpdateAction(act) => {
                                     self.handle_update_action(&ctx, act);
@@ -3609,6 +3709,7 @@ impl LauncherApp {
                     self.update_state.download_state,
                     UpdateDownloadState::ReadyToInstall { .. }
                 ) {
+                    self.update_state.show_available_modal = false;
                     self.update_state.confirm_install_modal = true;
                 }
             }
@@ -3654,7 +3755,11 @@ impl LauncherApp {
             UpdateUiAction::DismissInstallPrompt => {
                 self.update_state.confirm_install_modal = false;
             }
+            UpdateUiAction::DismissUpdateNotice => {
+                self.update_state.show_available_modal = false;
+            }
             UpdateUiAction::RemindLater => {
+                self.update_state.show_available_modal = false;
                 if let Some(notif) = self.update_state.active_notification.take() {
                     self.config.updates.dismissed_update_version = Some(notif.available_version);
                     let _ = self.config.save();

@@ -4,7 +4,9 @@ use aqiro_core::{
     CategoryFilter, FilePreviewInfo, IconHint, IndexedEntry, IntelliMatchInfo, ProviderDescriptor,
     ResultCategory, SearchQuery, SearchResult,
 };
-use aqiro_indexer::{ContentSourceKind, IntelliChunkHit, IntelliStore, build_entry_from_path};
+use aqiro_indexer::{
+    ContentSourceKind, IntelliChunkHit, IntelliStore, IntelliWorkerHandle, build_entry_from_path,
+};
 use aqiro_semantic::SemanticService;
 use std::collections::HashMap;
 use std::future::Future;
@@ -42,6 +44,7 @@ impl Default for HybridRankingWeights {
 pub struct IntelliSearchProvider {
     store: IntelliStore,
     weights: HybridRankingWeights,
+    worker: Option<IntelliWorkerHandle>,
 }
 
 impl IntelliSearchProvider {
@@ -49,6 +52,15 @@ impl IntelliSearchProvider {
         Self {
             store,
             weights: HybridRankingWeights::default(),
+            worker: None,
+        }
+    }
+
+    pub fn with_worker(store: IntelliStore, worker: IntelliWorkerHandle) -> Self {
+        Self {
+            store,
+            weights: HybridRankingWeights::default(),
+            worker: Some(worker),
         }
     }
 }
@@ -111,7 +123,29 @@ impl SearchProvider for IntelliSearchProvider {
             }
 
             // Semantic query embedding (1 inference, cached in LRU); falls back cleanly if unavailable.
-            let semantic_hits = match SemanticService::embed_query(&search_text) {
+            // ONNX inference is synchronous. Keep it off Tokio's async worker
+            // threads so one query cannot stall unrelated search providers or
+            // other runtime work while the model is running.
+            let worker = self.worker.clone();
+            let query_for_embedding = search_text.clone();
+            let active_generation = ctx.active_generation.clone();
+            let generation = ctx.generation;
+            let query_embedding = tokio::task::spawn_blocking(move || {
+                if active_generation.load(std::sync::atomic::Ordering::Relaxed) != generation {
+                    return Err("search request was superseded".to_string());
+                }
+                if let Some(worker) = worker {
+                    worker.embed_query_sync(&query_for_embedding)
+                } else {
+                    SemanticService::embed_query(&query_for_embedding)
+                }
+            })
+            .await
+            .unwrap_or_else(|err| Err(format!("query embedding task failed: {err}")));
+            if ctx.is_cancelled() {
+                return Vec::new();
+            }
+            let semantic_hits = match query_embedding {
                 Ok(q_vec) => self.store.search_semantic(
                     &q_vec,
                     cand_limit,

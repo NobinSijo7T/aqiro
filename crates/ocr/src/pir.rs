@@ -1507,10 +1507,9 @@ fn sgemm_row_major(
 ) {
     let ops = m * k * n;
     if allow_mt && ops >= 1_500_000 && m >= 8 {
-        let threads = std::thread::available_parallelism()
-            .map(|p| p.get())
-            .unwrap_or(4)
-            .min(8);
+        // OCR runs in the background; keep one compute thread available for
+        // the interactive UI even on small machines.
+        let threads = 1;
         let chunk_rows = m.div_ceil(threads).max(4);
         std::thread::scope(|s| {
             for (chunk_idx, c_chunk) in c.chunks_mut(chunk_rows * n).enumerate() {

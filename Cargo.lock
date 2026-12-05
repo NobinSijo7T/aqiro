@@ -244,6 +244,8 @@ dependencies = [
  "image",
  "notify",
  "rusqlite",
+ "serde",
+ "serde_json",
  "tantivy",
  "tracing",
  "walkdir",
@@ -286,6 +288,7 @@ dependencies = [
  "aqiro-platform",
  "aqiro-semantic",
  "nucleo-matcher",
+ "tokio",
  "tracing",
 ]
 

@@ -12,8 +12,10 @@ pub use extractor::{
     ContentSourceKind, ExtractedSegment, ExtractionOutcome, SupportedFileKind,
     classify_supported_extension, extract_file_content,
 };
-pub use intelli_store::{ChunkToPersist, IntelliChunkHit, IntelliStore, QueuedJob};
-pub use intelli_worker::{IntelliWorkerHandle, process_job_sync};
+pub use intelli_store::{
+    ChunkToPersist, IntelliChunkHit, IntelliProgressDetails, IntelliStore, QueuedJob,
+};
+pub use intelli_worker::{IntelliWorkerHandle, process_job_sync, run_worker_process};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -211,6 +213,7 @@ pub fn scan_directories(config: &SearchConfig) -> Vec<IndexedEntry> {
         .iter()
         .map(|s| s.to_ascii_lowercase())
         .collect();
+    let excluded_paths = &config.excluded_paths;
 
     let mut out = Vec::new();
     let max_files = config.max_indexed_files.max(1);
@@ -223,7 +226,7 @@ pub fn scan_directories(config: &SearchConfig) -> Vec<IndexedEntry> {
             .follow_links(false)
             .max_depth(config.max_index_depth.max(1))
             .into_iter()
-            .filter_entry(|e| !is_excluded_entry(e, &excluded_lower));
+            .filter_entry(|e| !is_excluded_entry(e, &excluded_lower, excluded_paths));
 
         for entry in walker.flatten() {
             if entry.depth() == 0 {
@@ -241,7 +244,11 @@ pub fn scan_directories(config: &SearchConfig) -> Vec<IndexedEntry> {
     out
 }
 
-fn is_excluded_entry(entry: &DirEntry, excluded_lower: &[String]) -> bool {
+fn is_excluded_entry(
+    entry: &DirEntry,
+    excluded_lower: &[String],
+    excluded_paths: &[PathBuf],
+) -> bool {
     if entry.depth() == 0 {
         return false;
     }
@@ -250,6 +257,26 @@ fn is_excluded_entry(entry: &DirEntry, excluded_lower: &[String]) -> bool {
         return true;
     }
     excluded_lower.iter().any(|ex| ex == &name)
+        || excluded_paths
+            .iter()
+            .any(|excluded| path_is_within(entry.path(), excluded))
+}
+
+pub(crate) fn path_is_within(path: &Path, parent: &Path) -> bool {
+    let normalize = |path: &Path| {
+        let value = path.to_string_lossy().replace('\\', "/");
+        if cfg!(windows) {
+            value.to_ascii_lowercase()
+        } else {
+            value
+        }
+    };
+    let path = normalize(path);
+    let parent = normalize(parent).trim_end_matches('/').to_string();
+    path == parent
+        || path
+            .strip_prefix(&parent)
+            .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
 fn build_indexed_entry(entry: &DirEntry) -> Option<IndexedEntry> {

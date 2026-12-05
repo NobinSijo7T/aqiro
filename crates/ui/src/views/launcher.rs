@@ -17,6 +17,7 @@ use aqiro_core::{
     PatternStyle, ResultAction, ResultCategory, SearchMode, SearchResult, WebSearchEngine,
     WebSearchModeConfig,
 };
+use aqiro_indexer::IntelliProgressDetails;
 use aqiro_providers::files::format_bytes;
 use aqiro_providers::provider_for_engine;
 use chrono::{Local, TimeZone};
@@ -41,6 +42,12 @@ pub enum LauncherUiCommand {
     AiProviderModelSelected(String),
     ToggleAiWebSearch(bool),
     ToggleIntelliSearch(bool),
+    ToggleIntelliProgressDetails,
+    RefreshIntelliProgressDetails,
+    IntelliPendingPage(usize),
+    IntelliProgressTab(usize),
+    ToggleIntelliProgressSort,
+    RetryIntelliWorker,
     RefreshAiModels,
     SubmitAiPrompt {
         prompt: String,
@@ -109,6 +116,10 @@ pub struct LauncherViewState<'a> {
     pub request_focus_input: &'a mut bool,
     pub intelli_search_enabled: bool,
     pub intelli_stats: Option<&'a IntelliStatsSnapshot>,
+    pub show_intelli_progress_details: bool,
+    pub intelli_progress_details: Option<&'a IntelliProgressDetails>,
+    pub intelli_progress_tab: usize,
+    pub intelli_progress_sort_by_extension: bool,
     pub preview_cache_path: &'a mut Option<String>,
     pub preview_cache_text: &'a mut Option<String>,
     pub preview_cache_image: &'a mut Option<TextureHandle>,
@@ -218,14 +229,7 @@ pub fn render_launcher_view(
     ui.add_space(10.0);
     draw_hairline(ui, palette.rule);
 
-    // Search Input Row with smooth mode-adaptive right-side controls
-    let anim_dur = if state.reduced_motion { 0.0 } else { 0.18 };
-    let web_vis = ui.ctx().animate_bool_with_time(
-        egui::Id::unique("mode_web_vis"),
-        state.active_mode == SearchMode::Ai,
-        anim_dur,
-    );
-
+    // Search Input Row with mode-adaptive right-side controls
     ui.add_space(10.0);
     ui.horizontal(|ui| {
         ui.add_space(24.0);
@@ -263,7 +267,7 @@ pub fn render_launcher_view(
         let reserved_right = match state.active_mode {
             SearchMode::Default => 152.0,
             SearchMode::SearchEngine => 32.0,
-            SearchMode::Ai => (310.0 * web_vis.max(0.85)).max(280.0),
+            SearchMode::Ai => 310.0,
             SearchMode::Clipboard => 256.0,
         };
         let input_w = (ui.available_width() - reserved_right).max(160.0);
@@ -480,11 +484,13 @@ fn render_mode_switcher(
     state: &LauncherViewState<'_>,
     cmds: &mut Vec<LauncherUiCommand>,
 ) {
-    let dur = if state.reduced_motion { 0.0 } else { 0.22 };
-    let anim_pos = ui.ctx().animate_value_with_time(
-        egui::Id::unique("launcher_mode_slide"),
+    // Only the painted indicator moves; the switcher and surrounding layout
+    // keep fixed dimensions throughout the short transition.
+    let slide_duration = if state.reduced_motion { 0.0 } else { 0.18 };
+    let active_pos = ui.ctx().animate_value_with_time(
+        ui.make_persistent_id("launcher_mode_slide"),
         state.active_mode.index() as f32,
-        dur,
+        slide_duration,
     );
 
     let item_w = 82.0;
@@ -503,8 +509,8 @@ fn render_mode_switcher(
 
             painter.rect_filled(track_rect, palette.capsule_radius, palette.capsule_alt_bg);
 
-            // Smoothly sliding active mode pill fills the selected segment cleanly
-            let indicator_x = track_rect.left() + anim_pos * item_w;
+            // Active mode pill marks the selected segment.
+            let indicator_x = track_rect.left() + active_pos * item_w;
             let indicator_rect = egui::Rect::from_min_size(
                 egui::pos2(indicator_x, track_rect.top()),
                 Vec2::new(item_w, item_h),
@@ -782,6 +788,10 @@ fn render_default_mode_body(
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(24.0);
+                let intelli_failure_detail = state.intelli_stats.and_then(|stats| {
+                    matches!(stats.stage, aqiro_core::IntelliIndexingStage::Failed)
+                        .then(|| stats.status_detail.clone())
+                });
                 let index_label = if state.is_indexing {
                     "INDEXING".to_string()
                 } else if state.intelli_search_enabled {
@@ -819,13 +829,54 @@ fn render_default_mode_body(
                         state.discovered_apps_count, state.indexed_files_count
                     )
                 };
-                ui.label(
-                    RichText::new(index_label)
-                        .font(FontId::new(11.0, broad_sans_family()))
-                        .color(palette.ink_muted),
+                let index_status = ui.add(
+                    egui::Label::new(
+                        RichText::new(index_label)
+                            .font(FontId::new(11.0, broad_sans_family()))
+                            .color(palette.ink_muted),
+                    )
+                    .sense(egui::Sense::click()),
                 );
+                if index_status.clicked() && state.intelli_search_enabled {
+                    cmds.push(LauncherUiCommand::ToggleIntelliProgressDetails);
+                }
+                let status_hover = intelli_failure_detail.or_else(|| {
+                    state
+                        .intelli_search_enabled
+                        .then(|| "Click to view IntelliSearch indexing progress".to_string())
+                });
+                if let Some(detail) = status_hover {
+                    index_status.on_hover_text(detail);
+                }
+                if let Some(stats) = state.intelli_stats
+                    && stats.batch_total > 0
+                {
+                    let in_progress = usize::from(stats.active_file.is_some());
+                    let completed = stats.batch_completed.saturating_add(in_progress);
+                    let fraction = (completed as f32 / stats.batch_total as f32).clamp(0.0, 1.0);
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .desired_width(82.0)
+                            .desired_height(5.0),
+                    )
+                    .on_hover_text(format!(
+                        "{}: {completed} of {} queued files",
+                        stats.stage.label(),
+                        stats.batch_total
+                    ));
+                }
+                if let Some(stats) = state.intelli_stats
+                    && stats.stage == aqiro_core::IntelliIndexingStage::Failed
+                    && ui.small_button("RETRY").clicked()
+                {
+                    cmds.push(LauncherUiCommand::RetryIntelliWorker);
+                }
             });
         });
+        if state.show_intelli_progress_details {
+            render_intelli_progress_panel(ui, palette, state, cmds);
+            body_height = (body_height - 280.0).max(140.0);
+        }
         ui.add_space(10.0);
         draw_hairline(ui, palette.rule);
         body_height = (body_height - 54.0).max(140.0);
@@ -916,6 +967,241 @@ fn render_default_mode_body(
             },
         );
     }
+}
+
+fn render_intelli_progress_panel(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    state: &LauncherViewState<'_>,
+    cmds: &mut Vec<LauncherUiCommand>,
+) {
+    egui::Frame::new()
+        .fill(palette.capsule_alt_bg)
+        .stroke(palette.hairline_stroke())
+        .corner_radius(palette.capsule_radius)
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("INTELLI SEARCH PROGRESS")
+                        .font(FontId::new(10.5, broad_sans_family()))
+                        .color(palette.ink_muted),
+                );
+                if let Some(stats) = state.intelli_stats {
+                    ui.label(
+                        RichText::new(stats.stage.label().to_ascii_uppercase())
+                            .font(FontId::new(10.5, mono_medium_family()))
+                            .color(palette.accent_ink),
+                    );
+                    if !stats.status_detail.is_empty() {
+                        ui.label(
+                            RichText::new(&stats.status_detail)
+                                .font(FontId::new(10.0, mono_family()))
+                                .color(palette.ink_muted),
+                        );
+                    }
+                }
+                if ui.small_button("REFRESH").clicked() {
+                    cmds.push(LauncherUiCommand::RefreshIntelliProgressDetails);
+                }
+                if ui.small_button("CLOSE PANEL").clicked() {
+                    cmds.push(LauncherUiCommand::ToggleIntelliProgressDetails);
+                }
+            });
+
+            if let Some(stats) = state.intelli_stats {
+                if let Some(path) = &stats.active_file {
+                    ui.label(
+                        RichText::new(format!("CURRENT: {path}"))
+                            .font(FontId::new(10.0, mono_family()))
+                            .color(palette.ink),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "INDEXED: {} docs  •  QUEUED: {}  •  FILE: {}/{}",
+                            stats.total_indexed_documents,
+                            stats.queued_jobs,
+                            stats
+                                .batch_completed
+                                .saturating_add(usize::from(stats.active_file.is_some())),
+                            stats.batch_total
+                        ))
+                        .font(FontId::new(10.0, mono_family()))
+                        .color(palette.ink_muted),
+                    );
+                });
+            }
+
+            let Some(details) = state.intelli_progress_details else {
+                ui.label("Queue details are not available yet.");
+                return;
+            };
+            ui.horizontal(|ui| {
+                let completed_total = state
+                    .intelli_stats
+                    .map(|stats| stats.total_indexed_documents)
+                    .unwrap_or(details.recently_completed_files.len());
+                let failed_total = state
+                    .intelli_stats
+                    .map(|stats| stats.failures.len())
+                    .unwrap_or(0);
+                for (tab, label) in [
+                    (0, format!("PENDING ({})", details.pending_total)),
+                    (1, format!("COMPLETED ({completed_total})")),
+                    (2, format!("FAILED ({failed_total})")),
+                ] {
+                    if ui
+                        .selectable_label(state.intelli_progress_tab == tab, label)
+                        .clicked()
+                    {
+                        cmds.push(LauncherUiCommand::IntelliProgressTab(tab));
+                    }
+                }
+                if ui
+                    .small_button(if state.intelli_progress_sort_by_extension {
+                        "SORT: EXTENSION"
+                    } else {
+                        "SORT: QUEUE"
+                    })
+                    .clicked()
+                {
+                    cmds.push(LauncherUiCommand::ToggleIntelliProgressSort);
+                }
+            });
+
+            if state.intelli_progress_tab == 0 {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(if state.intelli_progress_sort_by_extension {
+                            "PENDING FILES · SORTED BY EXTENSION ON THIS PAGE"
+                        } else {
+                            "PENDING FILES · QUEUE ORDER"
+                        })
+                        .font(FontId::new(10.0, broad_sans_family()))
+                        .color(palette.ink_muted),
+                    );
+                    if details.pending_total > details.pending_page_size {
+                        let previous = details
+                            .pending_offset
+                            .saturating_sub(details.pending_page_size);
+                        if ui
+                            .add_enabled(details.pending_offset > 0, egui::Button::new("PREV"))
+                            .clicked()
+                        {
+                            cmds.push(LauncherUiCommand::IntelliPendingPage(
+                                previous / details.pending_page_size.max(1),
+                            ));
+                        }
+                        let page = details.pending_offset / details.pending_page_size.max(1) + 1;
+                        let pages = details
+                            .pending_total
+                            .div_ceil(details.pending_page_size.max(1));
+                        ui.label(format!("{page}/{pages}"));
+                        let next = details.pending_offset + details.pending_page_size;
+                        if ui
+                            .add_enabled(next < details.pending_total, egui::Button::new("NEXT"))
+                            .clicked()
+                        {
+                            cmds.push(LauncherUiCommand::IntelliPendingPage(
+                                next / details.pending_page_size.max(1),
+                            ));
+                        }
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .max_height(150.0)
+                    .show(ui, |ui| {
+                        if details.pending_files.is_empty() {
+                            ui.label("No files are waiting in the queue.");
+                        } else {
+                            for (idx, path) in details.pending_files.iter().enumerate() {
+                                let label = if details.pending_offset == 0 && idx == 0 {
+                                    format!(
+                                        "{}  {}",
+                                        if state.intelli_progress_sort_by_extension {
+                                            "FILE"
+                                        } else {
+                                            "NEXT"
+                                        },
+                                        path.display()
+                                    )
+                                } else {
+                                    format!("       {}", path.display())
+                                };
+                                ui.label(
+                                    RichText::new(label)
+                                        .font(FontId::new(10.0, mono_family()))
+                                        .color(palette.ink),
+                                );
+                            }
+                        }
+                    });
+            } else if state.intelli_progress_tab == 1 {
+                ui.label(
+                    RichText::new("RECENTLY COMPLETED · MOST RECENT 10")
+                        .font(FontId::new(10.0, broad_sans_family()))
+                        .color(palette.ink_muted),
+                );
+                egui::ScrollArea::vertical()
+                    .max_height(190.0)
+                    .show(ui, |ui| {
+                        if details.recently_completed_files.is_empty() {
+                            ui.label("No files completed yet.");
+                        } else {
+                            for path in &details.recently_completed_files {
+                                ui.label(
+                                    RichText::new(path.display().to_string())
+                                        .font(FontId::new(10.0, mono_family()))
+                                        .color(palette.ink),
+                                );
+                            }
+                        }
+                    });
+            } else {
+                let mut failures: Vec<_> = state
+                    .intelli_stats
+                    .map(|stats| stats.failures.iter().collect())
+                    .unwrap_or_default();
+                if state.intelli_progress_sort_by_extension {
+                    failures.sort_by_cached_key(|failure| {
+                        (
+                            Path::new(&failure.path)
+                                .extension()
+                                .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+                                .unwrap_or_default(),
+                            failure.path.to_ascii_lowercase(),
+                        )
+                    });
+                }
+                ui.label(
+                    RichText::new(format!("FAILED FILES · MOST RECENT {}", failures.len()))
+                        .font(FontId::new(10.0, broad_sans_family()))
+                        .color(palette.danger),
+                );
+                egui::ScrollArea::vertical()
+                    .max_height(190.0)
+                    .show(ui, |ui| {
+                        if failures.is_empty() {
+                            ui.label("No failed files.");
+                        } else {
+                            ui.label(
+                                RichText::new("PATH — REASON")
+                                    .font(FontId::new(10.0, mono_medium_family()))
+                                    .color(palette.ink_muted),
+                            );
+                            for failure in failures {
+                                ui.label(
+                                    RichText::new(format!("{} — {}", failure.path, failure.reason))
+                                        .font(FontId::new(10.0, mono_family()))
+                                        .color(palette.danger),
+                                );
+                            }
+                        }
+                    });
+            }
+        });
 }
 
 fn render_search_engine_mode_body(
@@ -2336,54 +2622,59 @@ fn render_preview_and_actions(
             ui.add_space(8.0);
 
             let action_gap = 6.0;
-            let action_width = (ui.available_width() - 40.0).max(120.0);
-            ui.vertical(|ui| {
-                ui.add_space(20.0);
-                ui.spacing_mut().item_spacing = Vec2::new(0.0, action_gap);
-                for (idx, action) in item.actions.iter().enumerate() {
-                    let is_primary = idx == 0;
-                    let fill = if is_primary {
-                        palette.capsule_bg
-                    } else {
-                        palette.capsule_alt_bg
-                    };
-                    let text_col = if action.is_destructive {
-                        palette.danger
-                    } else if is_primary {
-                        palette.capsule_ink
-                    } else {
-                        palette.capsule_alt_ink
-                    };
-                    let stroke = if action.is_destructive {
-                        Stroke::new(1.0, palette.danger)
-                    } else if is_primary {
-                        Stroke::NONE
-                    } else {
-                        palette.hairline_stroke()
-                    };
+            // Keep the action column on the same inset as the detail content.
+            // Previously only the button width was reduced; the buttons still
+            // started at the panel edge, making the column visibly off-center.
+            let action_width = (ui.available_width() - 48.0).max(120.0);
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(0.0, action_gap);
+                    for (idx, action) in item.actions.iter().enumerate() {
+                        let is_primary = idx == 0;
+                        let fill = if is_primary {
+                            palette.capsule_bg
+                        } else {
+                            palette.capsule_alt_bg
+                        };
+                        let text_col = if action.is_destructive {
+                            palette.danger
+                        } else if is_primary {
+                            palette.capsule_ink
+                        } else {
+                            palette.capsule_alt_ink
+                        };
+                        let stroke = if action.is_destructive {
+                            Stroke::new(1.0, palette.danger)
+                        } else if is_primary {
+                            Stroke::NONE
+                        } else {
+                            palette.hairline_stroke()
+                        };
 
-                    let label = match &action.shortcut_hint {
-                        Some(h) => format!("{}  ({})", action.label.to_ascii_uppercase(), h),
-                        None => action.label.to_ascii_uppercase(),
-                    };
-                    let btn = egui::Button::new(
-                        RichText::new(label)
-                            .font(FontId::new(11.0, mono_medium_family()))
-                            .color(text_col),
-                    )
-                    .wrap()
-                    .fill(fill)
-                    .stroke(stroke)
-                    .corner_radius(palette.capsule_radius)
-                    .min_size(Vec2::new(action_width, 42.0));
+                        let label = match &action.shortcut_hint {
+                            Some(h) => format!("{}  ({})", action.label.to_ascii_uppercase(), h),
+                            None => action.label.to_ascii_uppercase(),
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(label)
+                                .font(FontId::new(11.0, mono_medium_family()))
+                                .color(text_col),
+                        )
+                        .wrap()
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(palette.capsule_radius)
+                        .min_size(Vec2::new(action_width, 42.0));
 
-                    if ui.add_sized(Vec2::new(action_width, 42.0), btn).clicked() {
-                        cmds.push(LauncherUiCommand::TriggerAction {
-                            result: Box::new(item.clone()),
-                            action: Box::new(action.clone()),
-                        });
+                        if ui.add_sized(Vec2::new(action_width, 42.0), btn).clicked() {
+                            cmds.push(LauncherUiCommand::TriggerAction {
+                                result: Box::new(item.clone()),
+                                action: Box::new(action.clone()),
+                            });
+                        }
                     }
-                }
+                });
             });
             ui.add_space(12.0);
         });

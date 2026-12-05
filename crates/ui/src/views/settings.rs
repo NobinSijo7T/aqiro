@@ -70,6 +70,8 @@ pub enum SettingsCommand {
     IntelliLoadModels,
     IntelliUnloadModels,
     BrowseIntelliFolder,
+    BrowseSearchFolder,
+    BrowseExcludeFolder,
     UpdateAction(UpdateUiAction),
 }
 
@@ -597,7 +599,8 @@ fn render_search_tab(
         let dir_resp = underlined_input(ui, palette, new_dir_input, "Add folder path...", 300.0);
         let enter_dir = dir_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         ui.add_space(8.0);
-        if enter_dir || render_capsule(ui, palette, "ADD PATH", true).clicked() {
+        let browse_clicked = render_capsule(ui, palette, "ADD PATH", true).clicked();
+        if enter_dir {
             let trimmed = new_dir_input.trim().trim_matches(|c| c == '"' || c == '\'');
             if !trimmed.is_empty() {
                 let p = if let Some(rest) = trimmed
@@ -615,12 +618,14 @@ fn render_search_tab(
                 }
                 new_dir_input.clear();
             }
+        } else if browse_clicked {
+            cmds.push(SettingsCommand::BrowseSearchFolder);
         }
     });
 
     ui.add_space(14.0);
     ui.label(
-        RichText::new("EXCLUDED FOLDER NAMES")
+        RichText::new("EXCLUDED FOLDER NAMES & LOCATIONS")
             .font(FontId::new(11.0, broad_sans_family()))
             .color(palette.ink_muted),
     );
@@ -636,6 +641,25 @@ fn render_search_tab(
             config.search.excluded_directories.remove(idx);
         }
     });
+    let mut remove_excluded_path = None;
+    for (idx, path) in config.search.excluded_paths.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(path.display().to_string())
+                        .font(FontId::new(11.0, mono_family()))
+                        .color(palette.ink),
+                )
+                .wrap(),
+            );
+            if render_capsule(ui, palette, "REMOVE", false).clicked() {
+                remove_excluded_path = Some(idx);
+            }
+        });
+    }
+    if let Some(idx) = remove_excluded_path {
+        config.search.excluded_paths.remove(idx);
+    }
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         let excl_resp = underlined_input(
@@ -647,12 +671,14 @@ fn render_search_tab(
         );
         let enter_excl = excl_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         ui.add_space(8.0);
-        if enter_excl || render_capsule(ui, palette, "EXCLUDE", false).clicked() {
+        if enter_excl {
             let trimmed = new_excl_input.trim().to_string();
             if !trimmed.is_empty() && !config.search.excluded_directories.contains(&trimmed) {
                 config.search.excluded_directories.push(trimmed);
                 new_excl_input.clear();
             }
+        } else if render_capsule(ui, palette, "EXCLUDE", false).clicked() {
+            cmds.push(SettingsCommand::BrowseExcludeFolder);
         }
     });
 
@@ -768,13 +794,16 @@ fn render_intelli_indexing_section(
         );
         let enter_dir = dir_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         ui.add_space(8.0);
-        if (enter_dir || render_capsule(ui, palette, "ADD INTELLI PATH", true).clicked())
-            && let Some(p) = normalize_folder_input(new_intelli_dir_input)
-        {
-            if !config.intelli.indexed_directories.contains(&p) {
-                config.intelli.indexed_directories.push(p);
+        let browse_clicked = render_capsule(ui, palette, "ADD INTELLI PATH", true).clicked();
+        if enter_dir {
+            if let Some(p) = normalize_folder_input(new_intelli_dir_input) {
+                if !config.intelli.indexed_directories.contains(&p) {
+                    config.intelli.indexed_directories.push(p);
+                }
+                new_intelli_dir_input.clear();
             }
-            new_intelli_dir_input.clear();
+        } else if browse_clicked {
+            cmds.push(SettingsCommand::BrowseIntelliFolder);
         }
     });
 
