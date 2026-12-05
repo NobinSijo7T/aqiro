@@ -8,6 +8,7 @@
 
 <p align="center">
   <video src="assets/demo.mp4" controls width="720" aria-label="AQIRO demo"></video>
+  https://github.com/user-attachments/assets/8527ce88-ea2b-48a8-b39c-e8fca9bfb837
 </p>
 
 <p align="center">
