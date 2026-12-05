@@ -7,12 +7,56 @@
 > *"Everything, one search away."*
 
 <p align="center">
+  <video src="assets/demo.mp4" controls width="720" aria-label="AQIRO demo"></video>
+</p>
+
+<p align="center">
   <a href="https://github.com/NobinSijo7T/aqiro/releases/latest"><img src="assets/buttons/download.svg" alt="Download AQIRO" height="46"></a>
   &nbsp;&nbsp;
   <a href="https://buymeacoffee.com/nobinsijo3m"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" height="46"></a>
 </p>
 
 A lightweight, customizable Windows 10/11 and Linux productivity search launcher written in Rust (`eframe`/`egui` + `tantivy` + `nucleo-matcher` + `notify` + `SQLite` + native Windows APIs), developed on Fedora Linux.
+
+## Tech Stack
+
+<table>
+  <thead>
+    <tr><th>Logo</th><th>Technology</th><th>Role</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><img src="https://cdn.simpleicons.org/rust" alt="Rust logo" width="32"></td><td>Rust</td><td>Core language</td></tr>
+    <tr><td><img src="https://cdn.simpleicons.org/sqlite" alt="SQLite logo" width="32"></td><td>SQLite</td><td>Local data storage</td></tr>
+    <tr><td><img src="https://cdn.simpleicons.org/ollama" alt="Ollama logo" width="32"></td><td>Ollama</td><td>Optional local LLM runtime for AI chat</td></tr>
+    <tr><td>—</td><td><strong>egui / eframe</strong></td><td>Cross-platform desktop UI</td></tr>
+    <tr><td>—</td><td><strong>Tantivy</strong></td><td>Full-text search indexing</td></tr>
+    <tr><td>—</td><td><strong>nucleo-matcher</strong></td><td>Fuzzy matching for fast search</td></tr>
+    <tr><td>—</td><td><strong>PP-OCRv5</strong> and <strong>All-MiniLM-L6-v2</strong></td><td>On-device OCR and semantic search models</td></tr>
+  </tbody>
+</table>
+
+## Search Speed & Memory
+
+Search time and RAM use depend on the computer, storage speed, file set, and whether local AI models are loaded. The Windows figure below is a published hands-on observation, not a controlled benchmark; AQIRO and Windows File Manager have not yet been compared on the same machine and file set.
+
+| Operation | Windows File Manager | AQIRO |
+|---|---:|---:|
+| File-name search | **A couple of seconds** in one hands-on test ([How-To Geek](https://www.howtogeek.com/windows-11-file-explorer-fixes-not-worth-the-trade-off/)); hardware and test conditions differ | Synthetic 25,000-file benchmark is required to stay under **0.10 seconds** (p95); this is a benchmark target, not a published real-world result |
+
+### AQIRO RAM Usage
+
+| Activity | RAM usage |
+|---|---:|
+| Idle | 8–15 MB |
+| Regular file indexing | 50–85 MB |
+| Intelli Search indexing | Around 150 MB |
+| File search | 60–90 MB |
+| OCR text extraction | 120–160 MB |
+
+<blockquote>
+<strong>NOTE</strong><br><br>
+Intelli Search indexing can take time depending on how many files are in the folders selected for Intelli indexing, since it extracts text and builds OCR and semantic data. Regular file indexing is comparatively fast.
+</blockquote>
 
 ## Privacy-First & On-Device Local AI
 
@@ -109,9 +153,12 @@ Every custom theme uses the `aqiro-theme` bundle format (`schema_version: 2`, ma
 
 ---
 
-### Complete Example Theme JSON
+### CUSTOM THEME
 
-Save this as `kyoto_dusk.json` or paste it directly into **Settings → Appearance → Theme Import & Export**:
+Use this example as a starting point for your own design. Edit the colors, patterns, and other theme settings, then save the JSON and import it in **Settings → Appearance → Theme Import & Export** to customize AQIRO. You can also paste the JSON directly into that screen.
+
+<details>
+<summary>View and customize the example JSON</summary>
 
 ```json
 {
@@ -298,3 +345,5 @@ Save this as `kyoto_dusk.json` or paste it directly into **Settings → Appearan
   }
 }
 ```
+
+</details>
