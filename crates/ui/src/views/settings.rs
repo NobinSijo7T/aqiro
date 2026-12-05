@@ -70,6 +70,7 @@ pub enum SettingsCommand {
     IntelliLoadModels,
     IntelliUnloadModels,
     BrowseIntelliFolder,
+    BrowseSearchFolder,
     UpdateAction(UpdateUiAction),
 }
 
@@ -597,7 +598,8 @@ fn render_search_tab(
         let dir_resp = underlined_input(ui, palette, new_dir_input, "Add folder path...", 300.0);
         let enter_dir = dir_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         ui.add_space(8.0);
-        if enter_dir || render_capsule(ui, palette, "ADD PATH", true).clicked() {
+        let browse_clicked = render_capsule(ui, palette, "ADD PATH", true).clicked();
+        if enter_dir {
             let trimmed = new_dir_input.trim().trim_matches(|c| c == '"' || c == '\'');
             if !trimmed.is_empty() {
                 let p = if let Some(rest) = trimmed
@@ -615,6 +617,8 @@ fn render_search_tab(
                 }
                 new_dir_input.clear();
             }
+        } else if browse_clicked {
+            cmds.push(SettingsCommand::BrowseSearchFolder);
         }
     });
 
@@ -768,13 +772,16 @@ fn render_intelli_indexing_section(
         );
         let enter_dir = dir_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         ui.add_space(8.0);
-        if (enter_dir || render_capsule(ui, palette, "ADD INTELLI PATH", true).clicked())
-            && let Some(p) = normalize_folder_input(new_intelli_dir_input)
-        {
-            if !config.intelli.indexed_directories.contains(&p) {
-                config.intelli.indexed_directories.push(p);
+        let browse_clicked = render_capsule(ui, palette, "ADD INTELLI PATH", true).clicked();
+        if enter_dir {
+            if let Some(p) = normalize_folder_input(new_intelli_dir_input) {
+                if !config.intelli.indexed_directories.contains(&p) {
+                    config.intelli.indexed_directories.push(p);
+                }
+                new_intelli_dir_input.clear();
             }
-            new_intelli_dir_input.clear();
+        } else if browse_clicked {
+            cmds.push(SettingsCommand::BrowseIntelliFolder);
         }
     });
 

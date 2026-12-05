@@ -32,6 +32,7 @@ pub struct UpdateUiState {
     pub last_error: Option<String>,
     pub latest_release: Option<ReleaseMetadata>,
     pub active_notification: Option<UpdateNotification>,
+    pub show_available_modal: bool,
     pub download_state: UpdateDownloadState,
     pub show_release_notes_modal: bool,
     pub confirm_install_modal: bool,
@@ -46,6 +47,7 @@ impl Default for UpdateUiState {
             last_error: None,
             latest_release: None,
             active_notification: None,
+            show_available_modal: false,
             download_state: UpdateDownloadState::Idle,
             show_release_notes_modal: false,
             confirm_install_modal: false,
@@ -63,6 +65,7 @@ pub enum UpdateUiAction {
     CancelDownload,
     ConfirmQuitAndLaunchInstaller,
     DismissInstallPrompt,
+    DismissUpdateNotice,
     RemindLater,
     ViewReleaseNotes,
     CloseReleaseNotes,
@@ -419,6 +422,50 @@ pub fn render_updates_settings_tab(
     }
 
     ui.add_space(12.0);
+    match &state.download_state {
+        UpdateDownloadState::Downloading {
+            version,
+            downloaded_bytes,
+            total_bytes,
+        } => {
+            let fraction = total_bytes
+                .filter(|total| *total > 0)
+                .map(|total| (*downloaded_bytes as f32 / total as f32).clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            let label = total_bytes.map_or_else(
+                || format!("Downloading AQIRO v{version}: {}", format_bytes(*downloaded_bytes)),
+                |total| format!(
+                    "Downloading AQIRO v{version}: {} / {} ({:.0}%)",
+                    format_bytes(*downloaded_bytes),
+                    format_bytes(total),
+                    fraction * 100.0
+                ),
+            );
+            ui.add(egui::ProgressBar::new(fraction).text(label));
+            if update_capsule(ui, palette, "CANCEL DOWNLOAD", false).clicked() {
+                actions.push(UpdateUiAction::CancelDownload);
+            }
+        }
+        UpdateDownloadState::ReadyToInstall { version, .. } => {
+            ui.add(
+                egui::ProgressBar::new(1.0)
+                    .text(format!("AQIRO v{version} downloaded and verified")),
+            );
+            if is_windows && update_capsule(ui, palette, "INSTALL UPDATE", true).clicked() {
+                actions.push(UpdateUiAction::PromptLaunchDownloadedInstaller);
+            }
+        }
+        UpdateDownloadState::Failed(err) => {
+            ui.label(
+                RichText::new(format!("Update download failed: {err}"))
+                    .font(FontId::new(11.0, mono_family()))
+                    .color(palette.danger),
+            );
+        }
+        UpdateDownloadState::Idle => {}
+    }
+
+    ui.add_space(12.0);
     ui.horizontal_wrapped(|ui| {
         ui.label(
             RichText::new("Release channel:")
@@ -523,6 +570,99 @@ pub fn render_update_modals(
     ocr_or_indexing_busy: bool,
 ) -> Vec<UpdateUiAction> {
     let mut actions = Vec::new();
+
+    if state.show_available_modal
+        && !state.confirm_install_modal
+        && let Some(notif) = &state.active_notification
+    {
+        egui::Area::new(egui::Id::unique("aqiro_update_available_modal"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(palette.canvas)
+                    .stroke(Stroke::new(1.5, palette.terracotta))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(20))
+                    .show(ui, |ui| {
+                        ui.set_width(500.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("AQIRO v{} is available", notif.available_version))
+                                    .font(FontId::new(21.0, serif_family()))
+                                    .color(palette.ink),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if update_capsule(ui, palette, "CLOSE", false).clicked() {
+                                    actions.push(UpdateUiAction::DismissUpdateNotice);
+                                }
+                            });
+                        });
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "You’re using v{}. {}",
+                                notif.current_version, notif.release_notes_summary
+                            ))
+                            .font(FontId::new(11.5, mono_family()))
+                            .color(palette.ink_muted),
+                        );
+
+                        match &state.download_state {
+                            UpdateDownloadState::Downloading { version, downloaded_bytes, total_bytes } => {
+                                let fraction = total_bytes
+                                    .filter(|total| *total > 0)
+                                    .map(|total| (*downloaded_bytes as f32 / total as f32).clamp(0.0, 1.0))
+                                    .unwrap_or(0.0);
+                                let label = total_bytes.map_or_else(
+                                    || format!("Downloading v{version}: {}", format_bytes(*downloaded_bytes)),
+                                    |total| format!("Downloading v{version}: {} / {} ({:.0}%)", format_bytes(*downloaded_bytes), format_bytes(total), fraction * 100.0),
+                                );
+                                ui.add_space(10.0);
+                                ui.add(egui::ProgressBar::new(fraction).text(label));
+                            }
+                            UpdateDownloadState::ReadyToInstall { version, .. } => {
+                                ui.add_space(8.0);
+                                ui.label(format!("AQIRO v{version} is downloaded and verified."));
+                            }
+                            UpdateDownloadState::Failed(err) => {
+                                ui.add_space(8.0);
+                                ui.label(RichText::new(err).color(palette.danger));
+                            }
+                            UpdateDownloadState::Idle => {}
+                        }
+
+                        ui.add_space(14.0);
+                        ui.horizontal_wrapped(|ui| {
+                            match &state.download_state {
+                                UpdateDownloadState::Downloading { .. } => {
+                                    if update_capsule(ui, palette, "CANCEL DOWNLOAD", false).clicked() {
+                                        actions.push(UpdateUiAction::CancelDownload);
+                                    }
+                                }
+                                UpdateDownloadState::ReadyToInstall { .. } => {
+                                    if update_capsule(ui, palette, "INSTALL NOW", true).clicked() {
+                                        actions.push(UpdateUiAction::PromptLaunchDownloadedInstaller);
+                                    }
+                                }
+                                _ if cfg!(windows) && notif.recommended_asset.is_some() => {
+                                    if update_capsule(ui, palette, "UPDATE NOW", true).clicked() {
+                                        actions.push(UpdateUiAction::DownloadAndPromptInstall);
+                                    }
+                                }
+                                _ => {
+                                    if update_capsule(ui, palette, "OPEN RELEASE PAGE", true).clicked() {
+                                        actions.push(UpdateUiAction::OpenUrl(notif.release_page_url.clone()));
+                                    }
+                                }
+                            }
+                            if update_capsule(ui, palette, "REMIND ME LATER", false).clicked() {
+                                actions.push(UpdateUiAction::RemindLater);
+                            }
+                        });
+                    });
+            });
+    }
 
     if state.show_release_notes_modal
         && let Some(rel) = &state.latest_release

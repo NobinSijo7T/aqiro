@@ -111,7 +111,7 @@ enum PendingImageTarget {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingPicker {
-    Folder { from_onboarding: bool },
+    Folder { for_intelli: bool },
     Image(PendingImageTarget),
 }
 
@@ -662,7 +662,7 @@ impl LauncherApp {
 
     fn begin_picker_launch(&mut self, ctx: &egui::Context, picker: PendingPicker) {
         match picker {
-            PendingPicker::Folder { from_onboarding } => {
+            PendingPicker::Folder { for_intelli } => {
                 if self.folder_browsing {
                     return;
                 }
@@ -672,15 +672,20 @@ impl LauncherApp {
                 ctx.request_repaint();
                 let guard = PickerSendGuard::new(
                     self.folder_pick_tx.clone(),
-                    (from_onboarding, None),
+                    (for_intelli, None),
                     ctx.clone(),
                 );
                 if let Err(err) = std::thread::Builder::new()
                     .name("aqiro-folder-picker".to_string())
                     .spawn(move || {
                         std::thread::sleep(Duration::from_millis(50));
-                        let picked = pick_directory_path("Select Folder for Intelli Search");
-                        guard.finish((from_onboarding, picked));
+                        let title = if for_intelli {
+                            "Select Folder for Intelli Search"
+                        } else {
+                            "Select Folder for File Search"
+                        };
+                        let picked = pick_directory_path(title);
+                        guard.finish((for_intelli, picked));
                     })
                 {
                     tracing::warn!(%err, "failed to spawn folder picker thread");
@@ -734,8 +739,8 @@ impl LauncherApp {
         }
     }
 
-    fn spawn_folder_picker(&mut self, ctx: &egui::Context, from_onboarding: bool) {
-        self.begin_picker_launch(ctx, PendingPicker::Folder { from_onboarding });
+    fn spawn_folder_picker(&mut self, ctx: &egui::Context, for_intelli: bool) {
+        self.begin_picker_launch(ctx, PendingPicker::Folder { for_intelli });
     }
 
     fn watch_search_config(&self) -> aqiro_core::SearchConfig {
@@ -2133,11 +2138,11 @@ impl LauncherApp {
 
         let mut picked_folders = Vec::new();
         let mut folder_picker_closed = false;
-        while let Ok((_from_onboarding, opt_path)) = self.folder_pick_rx.try_recv() {
+        while let Ok((for_intelli, opt_path)) = self.folder_pick_rx.try_recv() {
             self.folder_browsing = false;
             folder_picker_closed = true;
             if let Some(path) = opt_path {
-                picked_folders.push(path);
+                picked_folders.push((for_intelli, path));
             }
             ctx.request_repaint();
         }
@@ -2146,27 +2151,42 @@ impl LauncherApp {
         }
         if !picked_folders.is_empty() {
             let mut added = false;
+            let mut added_to_intelli = false;
             let mut already_present = false;
             let mut invalid = false;
-            for path in picked_folders {
+            for (for_intelli, path) in picked_folders {
                 if !path.is_dir() {
                     invalid = true;
                     continue;
                 }
-                if !self.config.intelli.indexed_directories.contains(&path) {
-                    self.config.intelli.indexed_directories.push(path);
-                    self.config.intelli.enabled = true;
-                    added = true;
+                if for_intelli {
+                    if !self.config.intelli.indexed_directories.contains(&path) {
+                        self.config.intelli.indexed_directories.push(path);
+                        self.config.intelli.enabled = true;
+                        added = true;
+                        added_to_intelli = true;
+                    } else {
+                        already_present = true;
+                    }
                 } else {
-                    already_present = true;
+                    if !self.config.search.indexed_directories.contains(&path) {
+                        self.config.search.indexed_directories.push(path);
+                        added = true;
+                    } else {
+                        already_present = true;
+                    }
                 }
             }
             if added {
                 let _ = self.config.save();
                 self.sync_after_settings_edit(ctx);
-                self.set_status("Added folder to Intelli Search");
+                self.set_status(if added_to_intelli {
+                    "Added folder to Intelli Search"
+                } else {
+                    "Added folder to search index"
+                });
             } else if already_present {
-                self.set_status("Folder already indexed for Intelli Search");
+                self.set_status("Folder is already indexed");
             } else if invalid {
                 self.set_status("Selected path is not an accessible folder");
             }
@@ -2246,6 +2266,7 @@ impl LauncherApp {
                                         self.update_state.session_notified_version =
                                             Some(notif.available_version.clone());
                                         self.update_state.active_notification = Some(notif.clone());
+                                        self.update_state.show_available_modal = !manual;
                                         if self.config.updates.effective_automatic_downloads()
                                             && notif.recommended_asset.is_some()
                                             && matches!(
@@ -2677,21 +2698,12 @@ impl eframe::App for LauncherApp {
             self.config.layout.remembered_y = Some(outer.min.y);
         }
 
-        let open_anim = if self.config.appearance.show_animations {
-            ctx.animate_bool_responsive(egui::Id::unique("launcher_open_anim"), self.is_visible)
-        } else if self.is_visible {
-            1.0
-        } else {
-            0.0
-        };
-
-        let frame_bg = palette.canvas.gamma_multiply(open_anim.max(0.05));
         let shadow = Shadow::NONE;
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(frame_bg)
+                    .fill(palette.canvas)
                     .stroke(palette.hairline_stroke())
                     .corner_radius(palette.panel_radius)
                     .shadow(shadow)
@@ -3365,6 +3377,9 @@ impl eframe::App for LauncherApp {
                                     self.set_status("Unloaded local OCR & semantic models");
                                 }
                                 SettingsCommand::BrowseIntelliFolder => {
+                                    self.spawn_folder_picker(&ctx, true);
+                                }
+                                SettingsCommand::BrowseSearchFolder => {
                                     self.spawn_folder_picker(&ctx, false);
                                 }
                                 SettingsCommand::UpdateAction(act) => {
@@ -3609,6 +3624,7 @@ impl LauncherApp {
                     self.update_state.download_state,
                     UpdateDownloadState::ReadyToInstall { .. }
                 ) {
+                    self.update_state.show_available_modal = false;
                     self.update_state.confirm_install_modal = true;
                 }
             }
@@ -3654,7 +3670,11 @@ impl LauncherApp {
             UpdateUiAction::DismissInstallPrompt => {
                 self.update_state.confirm_install_modal = false;
             }
+            UpdateUiAction::DismissUpdateNotice => {
+                self.update_state.show_available_modal = false;
+            }
             UpdateUiAction::RemindLater => {
+                self.update_state.show_available_modal = false;
                 if let Some(notif) = self.update_state.active_notification.take() {
                     self.config.updates.dismissed_update_version = Some(notif.available_version);
                     let _ = self.config.save();

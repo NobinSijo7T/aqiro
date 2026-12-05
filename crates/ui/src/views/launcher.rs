@@ -218,14 +218,7 @@ pub fn render_launcher_view(
     ui.add_space(10.0);
     draw_hairline(ui, palette.rule);
 
-    // Search Input Row with smooth mode-adaptive right-side controls
-    let anim_dur = if state.reduced_motion { 0.0 } else { 0.18 };
-    let web_vis = ui.ctx().animate_bool_with_time(
-        egui::Id::unique("mode_web_vis"),
-        state.active_mode == SearchMode::Ai,
-        anim_dur,
-    );
-
+    // Search Input Row with mode-adaptive right-side controls
     ui.add_space(10.0);
     ui.horizontal(|ui| {
         ui.add_space(24.0);
@@ -263,7 +256,7 @@ pub fn render_launcher_view(
         let reserved_right = match state.active_mode {
             SearchMode::Default => 152.0,
             SearchMode::SearchEngine => 32.0,
-            SearchMode::Ai => (310.0 * web_vis.max(0.85)).max(280.0),
+            SearchMode::Ai => 310.0,
             SearchMode::Clipboard => 256.0,
         };
         let input_w = (ui.available_width() - reserved_right).max(160.0);
@@ -480,11 +473,13 @@ fn render_mode_switcher(
     state: &LauncherViewState<'_>,
     cmds: &mut Vec<LauncherUiCommand>,
 ) {
-    let dur = if state.reduced_motion { 0.0 } else { 0.22 };
-    let anim_pos = ui.ctx().animate_value_with_time(
-        egui::Id::unique("launcher_mode_slide"),
+    // Only the painted indicator moves; the switcher and surrounding layout
+    // keep fixed dimensions throughout the short transition.
+    let slide_duration = if state.reduced_motion { 0.0 } else { 0.18 };
+    let active_pos = ui.ctx().animate_value_with_time(
+        ui.make_persistent_id("launcher_mode_slide"),
         state.active_mode.index() as f32,
-        dur,
+        slide_duration,
     );
 
     let item_w = 82.0;
@@ -503,8 +498,8 @@ fn render_mode_switcher(
 
             painter.rect_filled(track_rect, palette.capsule_radius, palette.capsule_alt_bg);
 
-            // Smoothly sliding active mode pill fills the selected segment cleanly
-            let indicator_x = track_rect.left() + anim_pos * item_w;
+            // Active mode pill marks the selected segment.
+            let indicator_x = track_rect.left() + active_pos * item_w;
             let indicator_rect = egui::Rect::from_min_size(
                 egui::pos2(indicator_x, track_rect.top()),
                 Vec2::new(item_w, item_h),
@@ -2336,9 +2331,13 @@ fn render_preview_and_actions(
             ui.add_space(8.0);
 
             let action_gap = 6.0;
-            let action_width = (ui.available_width() - 40.0).max(120.0);
-            ui.vertical(|ui| {
-                ui.add_space(20.0);
+            // Keep the action column on the same inset as the detail content.
+            // Previously only the button width was reduced; the buttons still
+            // started at the panel edge, making the column visibly off-center.
+            let action_width = (ui.available_width() - 48.0).max(120.0);
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(0.0, action_gap);
                 for (idx, action) in item.actions.iter().enumerate() {
                     let is_primary = idx == 0;
@@ -2384,6 +2383,7 @@ fn render_preview_and_actions(
                         });
                     }
                 }
+                });
             });
             ui.add_space(12.0);
         });

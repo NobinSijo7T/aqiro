@@ -5,6 +5,7 @@ use aqiro_semantic::{SEMANTIC_MODEL_VERSION, decode_f16_le_dot, encode_f16_le};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tantivy::collector::TopDocs;
 use tantivy::query::{
@@ -61,6 +62,7 @@ pub struct IntelliStore {
     tantivy: Arc<ContentTantivy>,
     db_path: Option<PathBuf>,
     tantivy_dir: Option<PathBuf>,
+    cached_storage_bytes: Arc<AtomicU64>,
 }
 
 struct ContentTantivy {
@@ -259,8 +261,10 @@ impl IntelliStore {
             tantivy: Arc::new(tantivy),
             db_path: Some(db_path.to_path_buf()),
             tantivy_dir: Some(tantivy_dir.to_path_buf()),
+            cached_storage_bytes: Arc::new(AtomicU64::new(0)),
         };
         store.init_schema()?;
+        store.refresh_storage_bytes();
         Ok(store)
     }
 
@@ -272,6 +276,7 @@ impl IntelliStore {
             tantivy: Arc::new(tantivy),
             db_path: None,
             tantivy_dir: None,
+            cached_storage_bytes: Arc::new(AtomicU64::new(0)),
         };
         store.init_schema()?;
         Ok(store)
@@ -731,6 +736,7 @@ impl IntelliStore {
             .map_err(|e| e.to_string())?;
         }
         self.tantivy.clear_all().map_err(|e| e.to_string())?;
+        self.cached_storage_bytes.store(0, Ordering::Relaxed);
         Ok(())
     }
 
@@ -890,8 +896,17 @@ impl IntelliStore {
     }
 
     pub fn stats(&self) -> DbAggregateStats {
-        let mut s = DbAggregateStats::default();
         let conn = self.conn.lock().expect("intelli db lock");
+        Self::stats_from_conn(&conn)
+    }
+
+    pub fn try_stats(&self) -> Option<DbAggregateStats> {
+        let conn = self.conn.try_lock().ok()?;
+        Some(Self::stats_from_conn(&conn))
+    }
+
+    fn stats_from_conn(conn: &Connection) -> DbAggregateStats {
+        let mut s = DbAggregateStats::default();
         if let Ok((docs, chunks, ocr, last)) = conn.query_row(
             r#"
             SELECT
@@ -961,6 +976,10 @@ impl IntelliStore {
     }
 
     pub fn storage_bytes(&self) -> u64 {
+        self.cached_storage_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn refresh_storage_bytes(&self) {
         let mut total = 0u64;
         if let Some(p) = &self.db_path
             && let Ok(m) = std::fs::metadata(p)
@@ -978,7 +997,7 @@ impl IntelliStore {
                 }
             }
         }
-        total
+        self.cached_storage_bytes.store(total, Ordering::Relaxed);
     }
 }
 

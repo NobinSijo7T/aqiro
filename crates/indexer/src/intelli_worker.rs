@@ -49,6 +49,7 @@ pub struct IntelliWorkerHandle {
     background_indexing_enabled: Arc<AtomicBool>,
     keep_ocr_loaded: Arc<AtomicBool>,
     live_state: Arc<RwLock<WorkerLiveState>>,
+    cached_db_stats: Arc<RwLock<crate::intelli_store::DbAggregateStats>>,
 }
 
 struct WorkerLiveState {
@@ -82,6 +83,7 @@ impl IntelliWorkerHandle {
             Arc::new(AtomicBool::new(intelli_cfg.background_indexing_enabled));
         let keep_ocr_loaded = Arc::new(AtomicBool::new(true));
         let live_state = Arc::new(RwLock::new(WorkerLiveState::default()));
+        let cached_db_stats = Arc::new(RwLock::new(store.stats()));
 
         let store_bg = store.clone();
         let paused_bg = paused.clone();
@@ -116,6 +118,7 @@ impl IntelliWorkerHandle {
             background_indexing_enabled,
             keep_ocr_loaded,
             live_state,
+            cached_db_stats,
         }
     }
 
@@ -188,7 +191,17 @@ impl IntelliWorkerHandle {
     }
 
     pub fn stats_snapshot(&self) -> IntelliStatsSnapshot {
-        let db = self.store.stats();
+        let db = if let Some(fresh) = self.store.try_stats() {
+            if let Ok(mut cached) = self.cached_db_stats.write() {
+                *cached = fresh.clone();
+            }
+            fresh
+        } else {
+            self.cached_db_stats
+                .read()
+                .map(|cached| cached.clone())
+                .unwrap_or_default()
+        };
         let live = self.live_state.read().expect("intelli live state lock");
         let is_paused = self.paused.load(Ordering::Relaxed);
         let stage = if is_paused {
@@ -250,6 +263,7 @@ fn run_worker_loop(
     let mut last_file_epoch: Option<i64> = None;
     let mut tokenizer_cache = None;
     let mut last_resource_check = Instant::now() - Duration::from_secs(60);
+    let mut last_storage_refresh = Instant::now();
     let mut sys_res = SystemResourceState::default();
 
     loop {
@@ -465,6 +479,10 @@ fn run_worker_loop(
                 tokenizer_cache.as_ref(),
                 &live,
             );
+            if last_storage_refresh.elapsed() >= Duration::from_secs(30) {
+                store.refresh_storage_bytes();
+                last_storage_refresh = Instant::now();
+            }
 
             // Inter-job pacing keeps CPU spikes smooth across files
             let sleep_ms = match intelli_cfg.performance_profile {
