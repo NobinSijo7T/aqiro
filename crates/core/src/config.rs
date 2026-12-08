@@ -562,46 +562,71 @@ impl AppConfig {
     }
 
     pub fn load_or_default() -> Self {
-        let path = Self::config_path();
+        Self::load_from(&Self::config_path())
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let backup_path = config_backup_path(path);
         if !path.exists() {
+            if let Some(recovered) = Self::try_read_valid_config(&backup_path) {
+                tracing::warn!(
+                    path = %path.display(),
+                    backup = %backup_path.display(),
+                    "config.toml missing; restored from backup"
+                );
+                let _ = recovered.write_atomic_to(path);
+                return recovered;
+            }
             let cfg = Self {
                 profile_name: "Default".to_string(),
                 ..Self::default()
             };
-            if let Err(err) = cfg.save_to(&path) {
+            if let Err(err) = cfg.save_to(path) {
                 tracing::warn!(?err, "failed to write initial default config");
             }
             return cfg;
         }
 
-        match std::fs::read_to_string(&path) {
-            Ok(raw) => match toml::from_str::<Self>(&raw) {
-                Ok(mut cfg) => {
-                    if cfg.profile_name.is_empty() {
-                        cfg.profile_name = "Default".to_string();
-                    }
-                    if cfg
-                        .ai
-                        .groq
-                        .preferred_model
-                        .as_deref()
-                        .is_some_and(|m| m.eq_ignore_ascii_case("allam-2-7b"))
-                    {
-                        cfg.ai.groq.preferred_model = Some(DEFAULT_GROQ_MODEL.to_string());
-                        let _ = cfg.save_to(&path);
-                    }
-                    cfg
-                }
-                Err(err) => {
-                    tracing::warn!(?err, "invalid config.toml; falling back to defaults");
-                    Self::default()
-                }
-            },
-            Err(err) => {
-                tracing::warn!(?err, "failed to read config.toml; falling back to defaults");
-                Self::default()
+        if let Some(mut cfg) = Self::try_read_valid_config(path) {
+            if cfg.profile_name.is_empty() {
+                cfg.profile_name = "Default".to_string();
             }
+            if cfg
+                .ai
+                .groq
+                .preferred_model
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("allam-2-7b"))
+            {
+                cfg.ai.groq.preferred_model = Some(DEFAULT_GROQ_MODEL.to_string());
+                let _ = cfg.save_to(path);
+            }
+            return cfg;
         }
+
+        if let Some(recovered) = Self::try_read_valid_config(&backup_path) {
+            tracing::warn!(
+                path = %path.display(),
+                backup = %backup_path.display(),
+                "config.toml empty or corrupted; restored from backup"
+            );
+            let _ = recovered.write_atomic_to(path);
+            return recovered;
+        }
+
+        tracing::warn!(
+            path = %path.display(),
+            "config.toml empty or unreadable and no valid backup exists; using defaults"
+        );
+        Self::default()
+    }
+
+    fn try_read_valid_config(path: &Path) -> Option<Self> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        if raw.trim().is_empty() {
+            return None;
+        }
+        toml::from_str::<Self>(&raw).ok()
     }
 
     pub fn save(&self) -> Result<()> {
@@ -612,8 +637,38 @@ impl AppConfig {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        if Self::try_read_valid_config(path).is_some() {
+            let backup_path = config_backup_path(path);
+            let _ = std::fs::copy(path, backup_path);
+        }
+        self.write_atomic_to(path)
+    }
+
+    fn write_atomic_to(&self, path: &Path) -> Result<()> {
+        use std::io::Write;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         let body = toml::to_string_pretty(self)?;
-        std::fs::write(path, body)?;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.toml");
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path =
+            path.with_file_name(format!("{file_name}.tmp.{}.{nonce}", std::process::id()));
+        {
+            let mut f = std::fs::File::create(&tmp_path)?;
+            f.write_all(body.as_bytes())?;
+            f.sync_all()?;
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -630,6 +685,14 @@ impl AppConfig {
         }
         [30, 30, 30]
     }
+}
+
+fn config_backup_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    path.with_file_name(format!("{file_name}.bak"))
 }
 
 pub fn migrate_legacy_data_to(dest: &AppPaths, legacy: &LegacyLocations) -> MigrationReport {
@@ -816,6 +879,43 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dest.config_path()).expect("read dest cfg"),
             "profile_name = \"UserEdited\"\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn corrupted_or_empty_config_recovers_from_backup() {
+        let base =
+            std::env::temp_dir().join(format!("aqiro-config-backup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create temp config dir");
+
+        let cfg_path = base.join("config.toml");
+        let mut cfg = AppConfig::default();
+        cfg.intelli.enabled = true;
+        cfg.intelli
+            .indexed_directories
+            .push(base.join("indexed_docs"));
+        cfg.save_to(&cfg_path).expect("initial save");
+        cfg.save_to(&cfg_path)
+            .expect("second save refreshes backup");
+
+        // Simulate power-loss truncation leaving an empty config.toml on disk.
+        std::fs::write(&cfg_path, "").expect("truncate config");
+        let recovered = AppConfig::load_from(&cfg_path);
+        assert!(recovered.intelli.enabled);
+        assert_eq!(
+            recovered.intelli.indexed_directories,
+            vec![base.join("indexed_docs")]
+        );
+
+        // Simulate corrupted TOML bytes.
+        std::fs::write(&cfg_path, "[broken toml").expect("corrupt config");
+        let recovered = AppConfig::load_from(&cfg_path);
+        assert_eq!(
+            recovered.intelli.indexed_directories,
+            vec![base.join("indexed_docs")]
         );
 
         let _ = std::fs::remove_dir_all(&base);

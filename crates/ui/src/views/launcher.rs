@@ -848,22 +848,36 @@ fn render_default_mode_body(
                 if let Some(detail) = status_hover {
                     index_status.on_hover_text(detail);
                 }
-                if let Some(stats) = state.intelli_stats
-                    && stats.batch_total > 0
-                {
-                    let in_progress = usize::from(stats.active_file.is_some());
-                    let completed = stats.batch_completed.saturating_add(in_progress);
-                    let fraction = (completed as f32 / stats.batch_total as f32).clamp(0.0, 1.0);
-                    ui.add(
-                        egui::ProgressBar::new(fraction)
-                            .desired_width(82.0)
-                            .desired_height(5.0),
-                    )
-                    .on_hover_text(format!(
-                        "{}: {completed} of {} queued files",
-                        stats.stage.label(),
-                        stats.batch_total
-                    ));
+                if let Some(stats) = state.intelli_stats {
+                    let remaining = stats
+                        .queued_jobs
+                        .saturating_add(usize::from(stats.active_file.is_some()));
+                    let completed = stats.batch_completed.max(stats.total_indexed_documents);
+                    let total = stats.batch_total.max(completed.saturating_add(remaining));
+                    let show_bar = total > 0
+                        && (remaining > 0
+                            || matches!(
+                                stats.stage,
+                                aqiro_core::IntelliIndexingStage::Discovering
+                                    | aqiro_core::IntelliIndexingStage::Extracting
+                                    | aqiro_core::IntelliIndexingStage::ProcessingOcr
+                                    | aqiro_core::IntelliIndexingStage::GeneratingEmbeddings
+                                    | aqiro_core::IntelliIndexingStage::UpdatingIndex
+                            ));
+                    if show_bar {
+                        let fraction = (completed.min(total) as f32 / total as f32).clamp(0.0, 1.0);
+                        ui.add(
+                            egui::ProgressBar::new(fraction)
+                                .desired_width(82.0)
+                                .desired_height(5.0),
+                        )
+                        .on_hover_text(format!(
+                            "{}: {} of {} files",
+                            stats.stage.label(),
+                            completed.min(total),
+                            total
+                        ));
+                    }
                 }
                 if let Some(stats) = state.intelli_stats
                     && stats.stage == aqiro_core::IntelliIndexingStage::Failed
@@ -1001,12 +1015,36 @@ fn render_intelli_progress_panel(
                         );
                     }
                 }
-                if ui.small_button("REFRESH").clicked() {
-                    cmds.push(LauncherUiCommand::RefreshIntelliProgressDetails);
-                }
-                if ui.small_button("CLOSE PANEL").clicked() {
-                    cmds.push(LauncherUiCommand::ToggleIntelliProgressDetails);
-                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if render_panel_icon_button(
+                        ui,
+                        palette,
+                        22.0,
+                        "Close progress panel",
+                        "Close panel",
+                        palette.danger,
+                        |painter, center, stroke| paint_close_glyph(painter, center, 3.8, stroke),
+                    )
+                    .clicked()
+                    {
+                        cmds.push(LauncherUiCommand::ToggleIntelliProgressDetails);
+                    }
+                    if render_panel_icon_button(
+                        ui,
+                        palette,
+                        22.0,
+                        "Refresh progress details",
+                        "Refresh",
+                        palette.accent_ink,
+                        |painter, center, stroke| {
+                            paint_refresh_glyph(painter, center, 4.6, stroke);
+                        },
+                    )
+                    .clicked()
+                    {
+                        cmds.push(LauncherUiCommand::RefreshIntelliProgressDetails);
+                    }
+                });
             });
 
             if let Some(stats) = state.intelli_stats {
@@ -1018,15 +1056,18 @@ fn render_intelli_progress_panel(
                     );
                 }
                 ui.horizontal(|ui| {
+                    let remaining = stats
+                        .queued_jobs
+                        .saturating_add(usize::from(stats.active_file.is_some()));
+                    let completed = stats.batch_completed.max(stats.total_indexed_documents);
+                    let total = stats.batch_total.max(completed.saturating_add(remaining));
                     ui.label(
                         RichText::new(format!(
                             "INDEXED: {} docs  •  QUEUED: {}  •  FILE: {}/{}",
                             stats.total_indexed_documents,
                             stats.queued_jobs,
-                            stats
-                                .batch_completed
-                                .saturating_add(usize::from(stats.active_file.is_some())),
-                            stats.batch_total
+                            completed.min(total),
+                            total
                         ))
                         .font(FontId::new(10.0, mono_family()))
                         .color(palette.ink_muted),
@@ -2778,12 +2819,32 @@ fn render_capsule_button(
 }
 
 fn render_close_button(ui: &mut egui::Ui, palette: &ThemePalette) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), egui::Sense::click());
+    render_panel_icon_button(
+        ui,
+        palette,
+        28.0,
+        "Close launcher",
+        "Close (Esc)",
+        palette.danger,
+        |painter, center, stroke| paint_close_glyph(painter, center, 4.5, stroke),
+    )
+}
+
+fn render_panel_icon_button(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    size: f32,
+    accessible_label: &str,
+    tooltip: &str,
+    hover_fg: Color32,
+    paint_glyph: impl FnOnce(&egui::Painter, egui::Pos2, Stroke),
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
     resp.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::accesskit::Role::Button,
             ui.is_enabled(),
-            "Close launcher",
+            accessible_label,
         )
     });
     let fill = if resp.hovered() {
@@ -2792,7 +2853,7 @@ fn render_close_button(ui: &mut egui::Ui, palette: &ThemePalette) -> egui::Respo
         palette.capsule_alt_bg
     };
     let fg = if resp.hovered() {
-        palette.danger
+        hover_fg
     } else {
         palette.ink
     };
@@ -2803,18 +2864,36 @@ fn render_close_button(ui: &mut egui::Ui, palette: &ThemePalette) -> egui::Respo
         palette.hairline_stroke(),
         egui::StrokeKind::Inside,
     );
-    let r = 4.5;
-    let c = rect.center();
-    let stroke = Stroke::new(1.5, fg);
-    ui.painter().line_segment(
+    paint_glyph(ui.painter(), rect.center(), Stroke::new(1.5, fg));
+    resp.on_hover_text(tooltip)
+}
+
+fn paint_close_glyph(painter: &egui::Painter, c: egui::Pos2, r: f32, stroke: Stroke) {
+    painter.line_segment(
         [egui::pos2(c.x - r, c.y - r), egui::pos2(c.x + r, c.y + r)],
         stroke,
     );
-    ui.painter().line_segment(
+    painter.line_segment(
         [egui::pos2(c.x + r, c.y - r), egui::pos2(c.x - r, c.y + r)],
         stroke,
     );
-    resp.on_hover_text("Close (Esc)")
+}
+
+fn paint_refresh_glyph(painter: &egui::Painter, c: egui::Pos2, r: f32, stroke: Stroke) {
+    let steps = 14usize;
+    let start_angle = -0.35_f32 * std::f32::consts::PI;
+    let end_angle = 1.25_f32 * std::f32::consts::PI;
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let a = start_angle + (end_angle - start_angle) * t;
+        pts.push(egui::pos2(c.x + r * a.cos(), c.y + r * a.sin()));
+    }
+    painter.add(egui::Shape::line(pts, stroke));
+    let tip = egui::pos2(c.x + r * start_angle.cos(), c.y + r * start_angle.sin());
+    let head = 2.6_f32;
+    painter.line_segment([tip, egui::pos2(tip.x - head, tip.y - 0.8)], stroke);
+    painter.line_segment([tip, egui::pos2(tip.x - 0.5, tip.y - head)], stroke);
 }
 
 fn paint_ai_spark_mark(ui: &mut egui::Ui, color: Color32, size: f32) {

@@ -88,6 +88,7 @@ pub struct IntelliWorkerHandle {
     live_state: Arc<RwLock<WorkerLiveState>>,
     cached_db_stats: Arc<RwLock<crate::intelli_store::DbAggregateStats>>,
     remote_stats: Arc<RwLock<Option<IntelliStatsSnapshot>>>,
+    remote_stats_live: Arc<AtomicBool>,
     lifetime: Arc<()>,
     next_query_id: Arc<std::sync::atomic::AtomicU64>,
     pending_queries: PendingQueries,
@@ -152,6 +153,7 @@ impl IntelliWorkerHandle {
         let live_state = Arc::new(RwLock::new(WorkerLiveState::default()));
         let cached_db_stats = Arc::new(RwLock::new(store.stats()));
         let remote_stats = Arc::new(RwLock::new(None));
+        let remote_stats_live = Arc::new(AtomicBool::new(false));
         let lifetime = Arc::new(());
         let next_query_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
         let pending_queries: PendingQueries =
@@ -180,12 +182,20 @@ impl IntelliWorkerHandle {
                 .ok();
 
             if let Ok(mut slot) = remote_stats.write() {
-                *slot = Some(IntelliStatsSnapshot {
+                let db = cached_db_stats
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let mut initial = IntelliStatsSnapshot {
                     status_detail: "Starting IntelliSearch worker...".into(),
+                    storage_bytes: store.storage_bytes(),
                     ..IntelliStatsSnapshot::default()
-                });
+                };
+                apply_db_stats_to_snapshot(&mut initial, db, store.storage_bytes());
+                *slot = Some(initial);
             }
             let manager_status = remote_stats.clone();
+            let manager_live = remote_stats_live.clone();
             let manager_pending = pending_queries.clone();
             let event_tx = manager_tx.clone();
             std::thread::Builder::new()
@@ -195,6 +205,7 @@ impl IntelliWorkerHandle {
                         manager_rx,
                         event_tx,
                         manager_status,
+                        manager_live,
                         manager_pending,
                     );
                 })
@@ -209,6 +220,7 @@ impl IntelliWorkerHandle {
                 live_state,
                 cached_db_stats,
                 remote_stats,
+                remote_stats_live,
                 lifetime,
                 next_query_id,
                 pending_queries,
@@ -251,6 +263,7 @@ impl IntelliWorkerHandle {
             live_state,
             cached_db_stats,
             remote_stats,
+            remote_stats_live,
             lifetime,
             next_query_id,
             pending_queries,
@@ -370,20 +383,15 @@ impl IntelliWorkerHandle {
     }
 
     pub fn stats_snapshot(&self) -> IntelliStatsSnapshot {
-        if let Some(snapshot) = self.remote_stats.read().ok().and_then(|s| s.clone()) {
+        if let Some(mut snapshot) = self.remote_stats.read().ok().and_then(|s| s.clone()) {
+            let has_live_ipc = self.remote_stats_live.load(Ordering::Relaxed);
+            if !has_live_ipc || snapshot.stage == IntelliIndexingStage::Failed {
+                let db = self.read_or_cached_db_stats();
+                apply_db_stats_to_snapshot(&mut snapshot, db, self.store.storage_bytes());
+            }
             return snapshot;
         }
-        let db = if let Some(fresh) = self.store.try_stats() {
-            if let Ok(mut cached) = self.cached_db_stats.write() {
-                *cached = fresh.clone();
-            }
-            fresh
-        } else {
-            self.cached_db_stats
-                .read()
-                .map(|cached| cached.clone())
-                .unwrap_or_default()
-        };
+        let db = self.read_or_cached_db_stats();
         let live = self.live_state.read().expect("intelli live state lock");
         let is_paused = self.paused.load(Ordering::Relaxed);
         let stage = if is_paused {
@@ -391,13 +399,20 @@ impl IntelliWorkerHandle {
         } else {
             live.stage
         };
+        let active = usize::from(live.active_file.is_some());
+        let batch_completed = live.batch_completed.max(db.total_indexed_documents);
+        let batch_total = live.batch_total.max(
+            batch_completed
+                .saturating_add(db.queued_jobs)
+                .saturating_add(active),
+        );
         IntelliStatsSnapshot {
             stage,
             is_paused,
             total_discovered_files: live.total_discovered_files,
             active_file: live.active_file.clone(),
-            batch_completed: live.batch_completed,
-            batch_total: live.batch_total,
+            batch_completed,
+            batch_total,
             total_indexed_documents: db.total_indexed_documents,
             images_processed: db.images_processed,
             pdfs_processed: db.pdfs_processed,
@@ -414,7 +429,42 @@ impl IntelliWorkerHandle {
             status_detail: live.status_detail.clone(),
         }
     }
+
+    fn read_or_cached_db_stats(&self) -> crate::intelli_store::DbAggregateStats {
+        if let Some(fresh) = self.store.try_stats() {
+            if let Ok(mut cached) = self.cached_db_stats.write() {
+                *cached = fresh.clone();
+            }
+            fresh
+        } else {
+            self.cached_db_stats
+                .read()
+                .map(|cached| cached.clone())
+                .unwrap_or_default()
+        }
+    }
 }
+
+fn apply_db_stats_to_snapshot(
+    snapshot: &mut IntelliStatsSnapshot,
+    db: crate::intelli_store::DbAggregateStats,
+    storage_bytes: u64,
+) {
+    snapshot.total_indexed_documents = db.total_indexed_documents;
+    snapshot.images_processed = db.images_processed;
+    snapshot.pdfs_processed = db.pdfs_processed;
+    snapshot.text_files_processed = db.text_files_processed;
+    snapshot.ocr_jobs_completed = db.ocr_jobs_completed;
+    snapshot.semantic_chunks_created = db.semantic_chunks_created;
+    snapshot.queued_jobs = db.queued_jobs;
+    snapshot.last_indexed_epoch = db.last_indexed_epoch;
+    snapshot.failures = db.failures;
+    if storage_bytes > 0 || snapshot.storage_bytes == 0 {
+        snapshot.storage_bytes = storage_bytes;
+    }
+}
+
+const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn spawn_indexer_process() -> Result<
     (
@@ -427,14 +477,19 @@ fn spawn_indexer_process() -> Result<
 > {
     use std::process::{Command, Stdio};
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut child = Command::new(exe)
-        .arg("--intelli-worker")
+    let mut cmd = Command::new(exe);
+    cmd.arg("--intelli-worker")
         .env("AQIRO_INTELLI_WORKER_CHILD", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let stdin = child
         .stdin
         .take()
@@ -513,7 +568,7 @@ fn start_managed_indexer_process(
             format!("failed to start worker error reader: {err}")
         })?;
 
-    let startup_deadline = Instant::now() + Duration::from_secs(4);
+    let startup_deadline = Instant::now() + WORKER_STARTUP_TIMEOUT;
     loop {
         match ready_rx.try_recv() {
             Ok(()) => {
@@ -544,7 +599,15 @@ fn start_managed_indexer_process(
     }
     let _ = child.kill();
     let _ = child.wait();
-    Err("worker did not publish startup status".into())
+    let stderr = startup_stderr
+        .lock()
+        .map(|lines| lines.join("; "))
+        .unwrap_or_default();
+    if stderr.is_empty() {
+        Err("worker did not publish startup status".into())
+    } else {
+        Err(format!("worker did not publish startup status: {stderr}"))
+    }
 }
 
 fn launch_with_lock_retry(
@@ -552,17 +615,27 @@ fn launch_with_lock_retry(
     manager_tx: &Sender<WorkerManagerEvent>,
 ) -> Result<RunningIndexerProcess, String> {
     let mut last_error = None;
+    let mut timeout_retries = 0_u8;
     for attempt in 0..8 {
         match start_managed_indexer_process(generation, manager_tx) {
             Ok(process) => return Ok(process),
             Err(err) => {
                 let is_lock_busy =
                     err.contains("LockBusy") || err.contains("Failed to acquire index lock");
+                let is_startup_timeout = err.contains("worker did not publish startup status");
+                let can_retry = if is_lock_busy {
+                    true
+                } else if is_startup_timeout && timeout_retries < 1 {
+                    timeout_retries += 1;
+                    true
+                } else {
+                    false
+                };
                 last_error = Some(err);
-                if !is_lock_busy || attempt == 7 {
+                if !can_retry || attempt == 7 {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(250));
             }
         }
     }
@@ -571,9 +644,11 @@ fn launch_with_lock_retry(
 
 fn set_remote_worker_status(
     status: &Arc<RwLock<Option<IntelliStatsSnapshot>>>,
+    live: &Arc<AtomicBool>,
     stage: IntelliIndexingStage,
     detail: String,
 ) {
+    live.store(false, Ordering::Relaxed);
     if let Ok(mut slot) = status.write() {
         let mut snapshot = slot.clone().unwrap_or_default();
         snapshot.stage = stage;
@@ -606,6 +681,7 @@ fn run_worker_process_manager(
     event_rx: Receiver<WorkerManagerEvent>,
     event_tx: Sender<WorkerManagerEvent>,
     status: Arc<RwLock<Option<IntelliStatsSnapshot>>>,
+    live: Arc<AtomicBool>,
     pending: PendingQueries,
 ) {
     use std::io::Write;
@@ -617,6 +693,7 @@ fn run_worker_process_manager(
         Err(err) => {
             set_remote_worker_status(
                 &status,
+                &live,
                 IntelliIndexingStage::Failed,
                 format!("Indexer process failed to start: {err}"),
             );
@@ -659,6 +736,7 @@ fn run_worker_process_manager(
                 last_error = None;
                 set_remote_worker_status(
                     &status,
+                    &live,
                     IntelliIndexingStage::Idle,
                     "Restarting IntelliSearch worker...".into(),
                 );
@@ -666,6 +744,7 @@ fn run_worker_process_manager(
                     Ok(process) => running = Some(process),
                     Err(err) => set_remote_worker_status(
                         &status,
+                        &live,
                         IntelliIndexingStage::Failed,
                         format!("Indexer retry failed: {err}"),
                     ),
@@ -685,6 +764,7 @@ fn run_worker_process_manager(
                         running = None;
                         set_remote_worker_status(
                             &status,
+                            &live,
                             IntelliIndexingStage::Failed,
                             detail.clone(),
                         );
@@ -697,6 +777,7 @@ fn run_worker_process_manager(
                 message,
             }) if event_generation == generation => match message {
                 WorkerIpcMessage::Status(snapshot) => {
+                    live.store(true, Ordering::Relaxed);
                     if let Ok(mut slot) = status.write() {
                         *slot = Some(snapshot);
                     }
@@ -728,6 +809,7 @@ fn run_worker_process_manager(
                 .unwrap_or_default();
             set_remote_worker_status(
                 &status,
+                &live,
                 IntelliIndexingStage::Failed,
                 format!("Indexer process exited with {exit_status}{detail}"),
             );
@@ -743,6 +825,7 @@ pub fn run_worker_process() -> Result<(), String> {
     let config = aqiro_core::AppConfig::load_or_default();
     let paths = aqiro_core::AppConfig::paths();
     let store = IntelliStore::open(&paths.intelli_db_path(), &paths.intelli_tantivy_dir())?;
+    let shutdown_store = store.clone();
     // FileIndex is not used for discovery by the Intelli worker; its selected
     // folders are walked directly. Avoid opening the UI's filename Tantivy index.
     let file_index = FileIndex::new();
@@ -761,9 +844,6 @@ pub fn run_worker_process() -> Result<(), String> {
         .name("aqiro-intelli-ipc-publish".into())
         .spawn(move || {
             loop {
-                if shutdown_rx.recv_timeout(Duration::from_millis(500)).is_ok() {
-                    break;
-                }
                 let snapshot = status_handle.stats_snapshot();
                 let Ok(mut out) = status_out.lock() else {
                     break;
@@ -772,6 +852,10 @@ pub fn run_worker_process() -> Result<(), String> {
                     || out.write_all(b"\n").is_err()
                     || out.flush().is_err()
                 {
+                    break;
+                }
+                drop(out);
+                if shutdown_rx.recv_timeout(Duration::from_millis(500)).is_ok() {
                     break;
                 }
             }
@@ -810,8 +894,10 @@ pub fn run_worker_process() -> Result<(), String> {
             }
         }
     }
+    let _ = handle.cmd_tx.send(WorkerCmd::Shutdown);
     let _ = shutdown_tx.send(());
     let _ = status_thread.join();
+    shutdown_store.checkpoint_wal();
     Ok(())
 }
 
@@ -863,18 +949,22 @@ fn run_worker_loop(
                     set_live(&live, IntelliIndexingStage::Idle, "Resuming...", None);
                 }
                 WorkerCmd::UpdateConfig { search, intelli } => {
+                    let had_dirs = !intelli_cfg.indexed_directories.is_empty();
                     search_cfg = *search;
                     intelli_cfg = *intelli;
+                    if had_dirs && intelli_cfg.indexed_directories.is_empty() {
+                        clear_store_and_reset_progress(&store, &live);
+                    }
                     did_initial_sync = false;
                 }
                 WorkerCmd::ClearIndex => {
-                    let _ = store.clear_all();
+                    clear_store_and_reset_progress(&store, &live);
                     OcrService::unload_now();
                     SemanticService::unload_now();
                     set_live(&live, IntelliIndexingStage::Idle, "Index cleared", None);
                 }
                 WorkerCmd::RebuildAll => {
-                    let _ = store.clear_all();
+                    clear_store_and_reset_progress(&store, &live);
                     needs_refill = sync_file_index_into_queue(
                         &store,
                         &file_index,
@@ -956,9 +1046,6 @@ fn run_worker_loop(
                     "No Intelli Search folders selected",
                     Some(0),
                 );
-                if !store.list_all_indexed_paths().is_empty() {
-                    let _ = store.clear_all();
-                }
             }
             match cmd_rx.recv_timeout(Duration::from_secs(2)) {
                 Ok(WorkerCmd::Shutdown) => return,
@@ -970,12 +1057,16 @@ fn run_worker_loop(
                         set_live(&live, IntelliIndexingStage::Idle, "Resuming...", None);
                     }
                     WorkerCmd::UpdateConfig { search, intelli } => {
+                        let had_dirs = !intelli_cfg.indexed_directories.is_empty();
                         search_cfg = *search;
                         intelli_cfg = *intelli;
+                        if had_dirs && intelli_cfg.indexed_directories.is_empty() {
+                            clear_store_and_reset_progress(&store, &live);
+                        }
                         did_initial_sync = false;
                     }
                     WorkerCmd::ClearIndex => {
-                        let _ = store.clear_all();
+                        clear_store_and_reset_progress(&store, &live);
                         OcrService::unload_now();
                         SemanticService::unload_now();
                         tokenizer_cache = None;
@@ -983,7 +1074,7 @@ fn run_worker_loop(
                         set_live(&live, IntelliIndexingStage::Idle, "Index cleared", None);
                     }
                     WorkerCmd::RebuildAll => {
-                        let _ = store.clear_all();
+                        clear_store_and_reset_progress(&store, &live);
                         needs_refill = sync_file_index_into_queue(
                             &store,
                             &file_index,
@@ -1116,7 +1207,7 @@ fn run_worker_loop(
                             set_live(&live, IntelliIndexingStage::Paused, "Paused by user", None);
                         }
                         WorkerCmd::RebuildAll => {
-                            let _ = store.clear_all();
+                            clear_store_and_reset_progress(&store, &live);
                             needs_refill = sync_file_index_into_queue(
                                 &store,
                                 &file_index,
@@ -1137,14 +1228,18 @@ fn run_worker_loop(
                             last_scan = Instant::now();
                         }
                         WorkerCmd::ClearIndex => {
-                            let _ = store.clear_all();
+                            clear_store_and_reset_progress(&store, &live);
                             OcrService::unload_now();
                             SemanticService::unload_now();
                             set_live(&live, IntelliIndexingStage::Idle, "Index cleared", None);
                         }
                         WorkerCmd::UpdateConfig { search, intelli } => {
+                            let had_dirs = !intelli_cfg.indexed_directories.is_empty();
                             search_cfg = *search;
                             intelli_cfg = *intelli;
+                            if had_dirs && intelli_cfg.indexed_directories.is_empty() {
+                                clear_store_and_reset_progress(&store, &live);
+                            }
                         }
                         WorkerCmd::LoadModels {
                             load_ocr,
@@ -1219,9 +1314,6 @@ fn sync_file_index_into_queue(
     live: &Arc<RwLock<WorkerLiveState>>,
 ) -> bool {
     if intelli_cfg.indexed_directories.is_empty() {
-        if !store.list_all_indexed_paths().is_empty() {
-            let _ = store.clear_all();
-        }
         set_live(
             live,
             IntelliIndexingStage::Idle,
@@ -1239,8 +1331,17 @@ fn sync_file_index_into_queue(
     );
 
     let queue_cap = intelli_cfg.max_queued_jobs.max(1);
-    let available_slots = queue_cap.saturating_sub(store.stats().queued_jobs);
+    let initial_stats = store.stats();
+    let available_slots = queue_cap.saturating_sub(initial_stats.queued_jobs);
     if available_slots == 0 {
+        if let Ok(mut state) = live.write() {
+            state.batch_completed = state
+                .batch_completed
+                .max(initial_stats.total_indexed_documents);
+            state.batch_total = state
+                .batch_completed
+                .saturating_add(initial_stats.queued_jobs);
+        }
         return true;
     }
 
@@ -1322,11 +1423,16 @@ fn sync_file_index_into_queue(
     // Queue a bounded batch. Once it drains, the worker repeats this scan and
     // skips completed documents until every eligible path has been visited.
     let enqueued = store.enqueue_jobs(&to_enqueue, queue_cap).unwrap_or(0);
-    if enqueued > 0
+    let updated_stats = store.stats();
+    if (enqueued > 0 || updated_stats.queued_jobs > 0)
         && let Ok(mut state) = live.write()
     {
-        state.batch_completed = 0;
-        state.batch_total = store.stats().queued_jobs;
+        state.batch_completed = state
+            .batch_completed
+            .max(updated_stats.total_indexed_documents);
+        state.batch_total = state
+            .batch_completed
+            .saturating_add(updated_stats.queued_jobs);
     }
     stopped_early || enqueued < to_enqueue.len()
 }
@@ -1616,6 +1722,15 @@ pub fn is_path_eligible(
     true
 }
 
+fn clear_store_and_reset_progress(store: &IntelliStore, live: &Arc<RwLock<WorkerLiveState>>) {
+    let _ = store.clear_all();
+    if let Ok(mut g) = live.write() {
+        g.batch_completed = 0;
+        g.batch_total = 0;
+        g.active_file = None;
+    }
+}
+
 fn set_live(
     live: &Arc<RwLock<WorkerLiveState>>,
     stage: IntelliIndexingStage,
@@ -1687,6 +1802,173 @@ mod tests {
             sync_file_index_into_queue(&store, &file_index, &search_cfg, &intelli_cfg, &live);
         assert!(!needs_refill);
         assert_eq!(store.stats().queued_jobs, 8);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_indexed_directories_on_startup_does_not_wipe_existing_store() {
+        let store = IntelliStore::open_in_memory().expect("intelli store");
+        let doc_path = PathBuf::from("/tmp/aqiro-persisted-doc.txt");
+        let chunk = ChunkToPersist {
+            chunk_index: 0,
+            source_kind: ContentSourceKind::TextFile,
+            page_number: None,
+            line_start: Some(1),
+            content_text: "persisted reboot content".to_string(),
+            embedding: vec![0.1, 0.2, 0.3],
+        };
+        store
+            .commit_indexed_document(
+                &doc_path,
+                "text",
+                32,
+                1_700_000_000,
+                "fp",
+                1,
+                1,
+                0,
+                &[chunk],
+            )
+            .expect("commit doc");
+        assert_eq!(store.stats().total_indexed_documents, 1);
+
+        let search_cfg = SearchConfig::default();
+        let intelli_cfg = IntelliSearchConfig::default();
+        let live = Arc::new(RwLock::new(WorkerLiveState::default()));
+        let file_index = FileIndex::new();
+
+        let needs_refill =
+            sync_file_index_into_queue(&store, &file_index, &search_cfg, &intelli_cfg, &live);
+        assert!(!needs_refill);
+        assert_eq!(store.stats().total_indexed_documents, 1);
+    }
+
+    #[test]
+    fn remote_failed_status_preserves_on_disk_db_stats() {
+        let store = IntelliStore::open_in_memory().expect("intelli store");
+        let doc_path = PathBuf::from("/tmp/aqiro-failed-worker-doc.txt");
+        let chunk = ChunkToPersist {
+            chunk_index: 0,
+            source_kind: ContentSourceKind::TextFile,
+            page_number: None,
+            line_start: Some(1),
+            content_text: "hello reboot".to_string(),
+            embedding: vec![0.1, 0.2, 0.3],
+        };
+        store
+            .commit_indexed_document(
+                &doc_path,
+                "text",
+                16,
+                1_700_000_000,
+                "fp",
+                1,
+                1,
+                0,
+                &[chunk],
+            )
+            .expect("commit doc");
+
+        let (cmd_tx, _cmd_rx) = channel::<WorkerCmd>();
+        let remote_stats = Arc::new(RwLock::new(Some(IntelliStatsSnapshot::default())));
+        let remote_stats_live = Arc::new(AtomicBool::new(true));
+        set_remote_worker_status(
+            &remote_stats,
+            &remote_stats_live,
+            IntelliIndexingStage::Failed,
+            "Indexer retry failed: worker did not publish startup status".into(),
+        );
+
+        let handle = IntelliWorkerHandle {
+            store: store.clone(),
+            cmd_tx,
+            paused: Arc::new(AtomicBool::new(false)),
+            background_indexing_enabled: Arc::new(AtomicBool::new(true)),
+            keep_ocr_loaded: Arc::new(AtomicBool::new(true)),
+            live_state: Arc::new(RwLock::new(WorkerLiveState::default())),
+            cached_db_stats: Arc::new(RwLock::new(store.stats())),
+            remote_stats,
+            remote_stats_live,
+            lifetime: Arc::new(()),
+            next_query_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            pending_queries: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            restart_tx: None,
+        };
+
+        let snap = handle.stats_snapshot();
+        assert_eq!(snap.stage, IntelliIndexingStage::Failed);
+        assert_eq!(snap.total_indexed_documents, 1);
+        assert_eq!(snap.text_files_processed, 1);
+        assert_eq!(snap.semantic_chunks_created, 1);
+    }
+
+    #[test]
+    fn batch_progress_tracks_total_indexed_docs_across_sync_and_full_queue() {
+        let root = std::env::temp_dir().join(format!("aqiro-intelli-prog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create folder");
+        for i in 0..5 {
+            std::fs::write(root.join(format!("doc-{i}.txt")), "hello progress").expect("write doc");
+        }
+
+        let store = IntelliStore::open_in_memory().expect("intelli store");
+        for i in 0..2 {
+            let p = root.join(format!("doc-{i}.txt"));
+            let meta = std::fs::metadata(&p).expect("meta");
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let chunk = ChunkToPersist {
+                chunk_index: 0,
+                source_kind: ContentSourceKind::TextFile,
+                page_number: None,
+                line_start: Some(1),
+                content_text: "hello progress".to_string(),
+                embedding: vec![0.1, 0.2, 0.3],
+            };
+            store
+                .commit_indexed_document(
+                    &p,
+                    "text",
+                    meta.len(),
+                    mtime,
+                    &format!("fp-{i}"),
+                    INTELLI_EXTRACTION_VERSION,
+                    1,
+                    0,
+                    &[chunk],
+                )
+                .expect("commit completed doc");
+        }
+
+        let search_cfg = SearchConfig::default();
+        let intelli_cfg = IntelliSearchConfig {
+            indexed_directories: vec![root.clone()],
+            max_queued_jobs: 3,
+            ..IntelliSearchConfig::default()
+        };
+        let live = Arc::new(RwLock::new(WorkerLiveState::default()));
+        let file_index = FileIndex::new();
+
+        // First sync enqueues the remaining 3 files while preserving the 2 completed docs.
+        sync_file_index_into_queue(&store, &file_index, &search_cfg, &intelli_cfg, &live);
+        {
+            let guard = live.read().expect("live lock");
+            assert_eq!(guard.batch_completed, 2);
+            assert_eq!(guard.batch_total, 5);
+        }
+
+        // Second sync with available_slots == 0 still preserves progress.
+        sync_file_index_into_queue(&store, &file_index, &search_cfg, &intelli_cfg, &live);
+        {
+            let guard = live.read().expect("live lock");
+            assert_eq!(guard.batch_completed, 2);
+            assert_eq!(guard.batch_total, 5);
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

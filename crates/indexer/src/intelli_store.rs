@@ -114,29 +114,58 @@ impl ContentTantivy {
         let f_content = sb.add_text_field("content_text", TEXT | STORED);
         let schema = sb.build();
 
-        let index = if read_only {
-            let d = dir.ok_or_else(|| {
-                tantivy::TantivyError::InvalidArgument(
-                    "read-only Intelli index path is missing".into(),
-                )
-            })?;
-            Index::open(tantivy::directory::MmapDirectory::open(d)?)?
-        } else {
-            match dir {
-                Some(d) if std::fs::create_dir_all(d).is_ok() => Index::open_or_create(
+        let mut last_err = None;
+        let mut opened = None;
+        for attempt in 0..5 {
+            let res: tantivy::Result<(Index, Option<IndexWriter>)> = if read_only {
+                let d = dir.ok_or_else(|| {
+                    tantivy::TantivyError::InvalidArgument(
+                        "read-only Intelli index path is missing".into(),
+                    )
+                })?;
+                Index::open(tantivy::directory::MmapDirectory::open(d)?).map(|idx| (idx, None))
+            } else if let Some(d) = dir {
+                std::fs::create_dir_all(d).map_err(|e| {
+                    tantivy::TantivyError::SystemError(format!(
+                        "failed to create Intelli Tantivy directory: {e}"
+                    ))
+                })?;
+                let idx = Index::open_or_create(
                     tantivy::directory::MmapDirectory::open(d)?,
                     schema.clone(),
-                )
-                .unwrap_or_else(|_| Index::create_in_ram(schema.clone())),
-                _ => Index::create_in_ram(schema.clone()),
+                )?;
+                let writer = idx.writer_with_num_threads(1, 15_000_000)?;
+                Ok((idx, Some(writer)))
+            } else {
+                let idx = Index::create_in_ram(schema.clone());
+                let writer = idx.writer_with_num_threads(1, 15_000_000)?;
+                Ok((idx, Some(writer)))
+            };
+            match res {
+                Ok(pair) => {
+                    opened = Some(pair);
+                    break;
+                }
+                Err(err) => {
+                    let retryable = matches!(
+                        err,
+                        tantivy::TantivyError::LockFailure(_, _)
+                            | tantivy::TantivyError::IoError(_)
+                    );
+                    last_err = Some(err);
+                    if !retryable || attempt == 4 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                }
             }
-        };
-
-        let writer = if read_only {
-            None
-        } else {
-            Some(Mutex::new(index.writer_with_num_threads(1, 15_000_000)?))
-        };
+        }
+        let (index, writer) = opened.ok_or_else(|| {
+            last_err.unwrap_or_else(|| {
+                tantivy::TantivyError::SystemError("failed to open Intelli Tantivy index".into())
+            })
+        })?;
+        let writer = writer.map(Mutex::new);
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
@@ -316,6 +345,7 @@ impl IntelliStore {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
         let tantivy =
             ContentTantivy::open_or_ram(Some(tantivy_dir), false).map_err(|e| e.to_string())?;
         let store = Self {
@@ -337,6 +367,7 @@ impl IntelliStore {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(|e| e.to_string())?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
         let tantivy =
             ContentTantivy::open_or_ram(Some(tantivy_dir), true).map_err(|e| e.to_string())?;
         let store = Self {
@@ -348,6 +379,16 @@ impl IntelliStore {
         };
         store.refresh_storage_bytes();
         Ok(store)
+    }
+
+    /// Flushes WAL frames back into the primary SQLite database file on clean shutdown.
+    pub fn checkpoint_wal(&self) {
+        if self.db_path.is_none() {
+            return;
+        }
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
     }
 
     pub fn open_in_memory() -> Result<Self, String> {
@@ -1135,4 +1176,57 @@ pub fn merge_chunk_hits_by_file(
         map.entry(hit.path.clone()).or_default().push(hit.clone());
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persisted_documents_survive_reopen_after_checkpoint() {
+        let base =
+            std::env::temp_dir().join(format!("aqiro-intelli-reopen-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let db_path = base.join("intelli.db");
+        let tantivy_dir = base.join("intelli_tantivy");
+
+        let doc_path = base.join("report.txt");
+        let chunk = ChunkToPersist {
+            chunk_index: 0,
+            source_kind: ContentSourceKind::TextFile,
+            page_number: None,
+            line_start: Some(1),
+            content_text: "quarterly earnings summary".to_string(),
+            embedding: vec![0.1, 0.2, 0.3],
+        };
+
+        {
+            let store = IntelliStore::open(&db_path, &tantivy_dir).expect("open store");
+            store
+                .commit_indexed_document(
+                    &doc_path,
+                    "text",
+                    64,
+                    1_700_000_000,
+                    "fp1",
+                    1,
+                    1,
+                    0,
+                    &[chunk],
+                )
+                .expect("commit doc");
+            store.checkpoint_wal();
+        }
+
+        let ro = IntelliStore::open_read_only(&db_path, &tantivy_dir).expect("open read only");
+        assert_eq!(ro.stats().total_indexed_documents, 1);
+        assert_eq!(ro.search_content_tantivy("earnings", 5).len(), 1);
+        drop(ro);
+
+        let rw = IntelliStore::open(&db_path, &tantivy_dir).expect("reopen rw");
+        assert_eq!(rw.stats().total_indexed_documents, 1);
+        assert_eq!(rw.search_content_tantivy("quarterly", 5).len(), 1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
