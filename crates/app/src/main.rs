@@ -119,9 +119,12 @@ fn main() -> eframe::Result<()> {
         tracing::info!(?migration, "migrated legacy AQIRO user data");
     }
 
+    let is_headless_check = args.iter().any(|a| a == "--check-headless");
+    let _instance_lock = (!is_headless_check).then(acquire_single_instance_lock);
+
     let config = AppConfig::load_or_default();
 
-    if !args.iter().any(|a| a == "--check-headless")
+    if !is_headless_check
         && let Err(err) = sync_launch_at_login_if_enabled(config.behavior.start_on_login)
     {
         tracing::warn!(?err, "failed to sync Windows startup registration path");
@@ -138,17 +141,10 @@ fn main() -> eframe::Result<()> {
     let index_dir = AppConfig::index_dir();
     let file_index = FileIndex::with_index_dir(Some(&index_dir));
     let paths = AppConfig::paths();
-    let intelli_store = if args.iter().any(|a| a == "--check-headless") {
+    let intelli_store = if is_headless_check {
         IntelliStore::open(&paths.intelli_db_path(), &paths.intelli_tantivy_dir())
     } else {
-        // Create the on-disk schema before opening a read-only UI connection.
-        // The writer is dropped here; the child process becomes the only writer.
-        IntelliStore::open(&paths.intelli_db_path(), &paths.intelli_tantivy_dir()).and_then(
-            |store| {
-                drop(store);
-                IntelliStore::open_read_only(&paths.intelli_db_path(), &paths.intelli_tantivy_dir())
-            },
-        )
+        open_ui_intelli_store(&paths.intelli_db_path(), &paths.intelli_tantivy_dir())
     }
     .unwrap_or_else(|err| {
         tracing::warn!(
@@ -176,7 +172,7 @@ fn main() -> eframe::Result<()> {
             .expect("failed to build tokio runtime"),
     );
 
-    if args.iter().any(|a| a == "--check-headless") {
+    if is_headless_check {
         app_provider.refresh_sync();
         file_index.rebuild_sync(&config.search);
         let resp = runtime.block_on(search_engine.search_once("", CategoryFilter::All, &config));
@@ -189,8 +185,6 @@ fn main() -> eframe::Result<()> {
         );
         return Ok(());
     }
-
-    let _instance_lock = acquire_single_instance_lock();
 
     let intelli_worker = IntelliWorkerHandle::start(
         intelli_store.clone(),
@@ -314,6 +308,40 @@ fn main() -> eframe::Result<()> {
     }
 
     res
+}
+
+fn open_ui_intelli_store(
+    db_path: &std::path::Path,
+    tantivy_dir: &std::path::Path,
+) -> Result<IntelliStore, String> {
+    if db_path.exists()
+        && tantivy_dir.exists()
+        && let Ok(store) = IntelliStore::open_read_only(db_path, tantivy_dir)
+    {
+        return Ok(store);
+    }
+
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match IntelliStore::open(db_path, tantivy_dir) {
+            Ok(store) => {
+                drop(store);
+                return IntelliStore::open_read_only(db_path, tantivy_dir);
+            }
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            }
+        }
+    }
+
+    IntelliStore::open_read_only(db_path, tantivy_dir).map_err(|ro_err| {
+        last_err
+            .map(|open_err| format!("{open_err}; read-only fallback also failed: {ro_err}"))
+            .unwrap_or(ro_err)
+    })
 }
 
 fn init_tray_icon() -> (Option<TrayIcon>, Option<(MenuId, MenuId, MenuId)>) {

@@ -779,9 +779,6 @@ fn render_intelli_indexing_section(
                 config.intelli.indexed_directories.push(path);
             }
         }
-        if render_capsule(ui, palette, "BROWSE FOLDER", false).clicked() {
-            cmds.push(SettingsCommand::BrowseIntelliFolder);
-        }
     });
     ui.add_space(6.0);
     ui.horizontal(|ui| {
